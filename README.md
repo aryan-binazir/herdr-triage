@@ -195,13 +195,21 @@ time. It speaks MCP over stdin and stdout; there is no daemon, port or login. In
 
 ### Connect a client
 
-For Claude Desktop, the ChatGPT desktop app and the Codex command, quit the apps, run the
-plugin's **Connect the MCP server to Claude Desktop, ChatGPT and Codex** action once per machine,
-and start them again:
+Once per machine, run the line for each client you use, then restart it:
 
 ```sh
-herdr plugin action invoke connect-mcp --plugin ar.triage
+server="${XDG_STATE_HOME:-$HOME/.local/state}/herdr/plugins/ar.triage/herdr-triage"
+
+claude mcp add --scope user herdr -- "$server" mcp          # Claude Code
+pi mcp add herdr -- "$server" mcp                           # Pi
+agy mcp add herdr "$server" mcp                             # Antigravity
+herdr plugin action invoke connect-mcp --plugin ar.triage   # Codex, ChatGPT desktop, Claude Desktop
 ```
+
+`claude mcp list`, `pi mcp list` and `agy mcp list` show the `herdr` server once it is added.
+
+The last line is the plugin's **Connect the MCP server to Claude Desktop, ChatGPT and Codex**
+action. Quit the desktop apps before running it and start them again after.
 
 It adds a `herdr` server to each one whose settings folder is on the machine (open a newly
 installed app once first) and leaves the rest of the settings as they were: `mcpServers` in
@@ -223,8 +231,8 @@ Herdr also shows it as a notification if you have turned its toasts on; they are
 The server is the plugin's own binary. Each plugin update installs it in a new directory, so
 Herdr's hooks keep a link to the current one at `~/.local/state/herdr/plugins/ar.triage/herdr-triage`
 (under `$XDG_STATE_HOME` if you set it to an absolute path; a relative one is ignored, so leave
-it out of the command below). It appears the first time one of the plugin's hooks runs
-after an install, such as when you switch panes. The action points the apps at that link, so
+it out of the commands above). It appears the first time one of the plugin's hooks runs
+after an install, such as when you switch panes. Every client is pointed at that link, so
 they keep working across updates.
 
 These apps start a server with little of your environment, so the action also writes where the
@@ -235,11 +243,9 @@ through, and `tool_timeout_sec = 300`, which leaves room for a large repository'
 checkout (Codex allows 60 seconds otherwise; a launch takes at most four minutes). An entry that
 already sets either keeps its own.
 
-For Claude Code, register it once:
-
-```sh
-claude mcp add --scope user herdr -- "${XDG_STATE_HOME:-$HOME/.local/state}/herdr/plugins/ar.triage/herdr-triage" mcp
-```
+Claude Code, Pi and Antigravity start the server with the environment they run in, so their
+entries need nothing more: `mcpServers` in `~/.claude.json`, `~/.pi/agent/mcp.json` and
+`~/.gemini/config/mcp_config.json`.
 
 Any client that starts a stdio MCP server works the same way. These environment variables matter:
 
