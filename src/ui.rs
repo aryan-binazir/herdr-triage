@@ -1188,55 +1188,63 @@ mod tests {
         );
     }
 
-    /// What pressing `key` on the selected row did: its effect, else the prompt it opened or
-    /// the notice it gave.
-    fn outcome(picker: &mut Picker, key: KeyCode) -> String {
-        let effect = picker.key(KeyEvent::new(key, KeyModifiers::NONE), NOW, &chrono::Utc);
-        if effect != Effect::None {
-            return format!("{effect:?}");
-        }
-        let seen = if picker.close_prompt().is_some() {
-            "asks to close for good"
-        } else if picker.snooze_prompt().is_some() {
-            "asks how long to snooze"
-        } else if picker.rename_prompt().is_some() {
-            "asks for a title"
-        } else if picker.forget_prompt().is_some() {
-            "asks to forget"
-        } else {
-            picker.message().unwrap_or("nothing")
-        };
-        seen.to_owned()
+    #[derive(Debug, PartialEq)]
+    enum Pressed {
+        Does(Effect),
+        Asks(&'static str),
+        Says(&'static str),
     }
 
-    /// For each `(hint, outcome)`: the footer of the row titled `label` shows the hint — or
-    /// leaves the key out when the hint is only a key — and pressing the key has the outcome.
-    fn assert_keys(items: &[Item], label: &str, keys: &[(&str, String)]) {
+    fn applies(pane: &str, action: Action) -> Pressed {
+        let key = format!("k-{pane}");
+        Pressed::Does(Effect::Apply { key, action })
+    }
+
+    /// For each `(key, hint, pressed)` on the row titled `label`: the footer names the key
+    /// with that hint, or leaves it out for `None`, and pressing it does `pressed`.
+    fn assert_keys(items: &[Item], label: &str, keys: &[(KeyCode, Option<&str>, Pressed)]) {
         let open = BTreeSet::from([Section::Working, Section::Snoozed, Section::Settled]);
-        for (hint, expected) in keys {
+        for (key, hint, pressed) in keys {
             let mut picker = Picker::new(items.to_vec(), None, &open);
-            while picker.selected().map(|item| item.row.label()) != Some(label) {
+            let at = picker
+                .rows()
+                .iter()
+                .position(|row| matches!(row, ListRow::Agent(item) if item.row.label() == label))
+                .unwrap_or_else(|| panic!("no row {label}"));
+            for _ in 0..at {
                 press(&mut picker, KeyCode::Char('j'));
             }
             let (lines, _) = render(&mut picker, 200, 14);
             let footer = format!("{} ", lines[13].trim_end());
-            let key = hint.split(' ').next().unwrap();
-            if *hint == key {
-                assert!(!footer.contains(&format!(" {key} ")), "{label}: {footer}");
-            } else {
-                assert!(footer.contains(&format!(" {hint} ")), "{label}: {footer}");
-            }
-            let code = match key {
-                "enter" => KeyCode::Enter,
-                key => KeyCode::Char(key.chars().next().unwrap()),
+            let name = match key {
+                KeyCode::Char(c) => c.to_string(),
+                _ => "enter".into(),
             };
-            assert_eq!(outcome(&mut picker, code), *expected, "{label}: {hint}");
+            match hint {
+                Some(hint) => assert!(footer.contains(&format!(" {name} {hint} ")), "{footer}"),
+                None => assert!(!footer.contains(&format!(" {name} ")), "{footer}"),
+            }
+            let effect = picker.key(KeyEvent::new(*key, KeyModifiers::NONE), NOW, &chrono::Utc);
+            let seen = if effect != Effect::None {
+                Pressed::Does(effect)
+            } else if picker.close_prompt().is_some() {
+                Pressed::Asks("close for good")
+            } else if picker.snooze_prompt().is_some() {
+                Pressed::Asks("snooze")
+            } else if picker.rename_prompt().is_some() {
+                Pressed::Asks("rename")
+            } else if picker.forget_prompt().is_some() {
+                Pressed::Asks("forget")
+            } else {
+                let said = picker.message().unwrap_or_default();
+                assert!(
+                    matches!(pressed, Pressed::Says(expected) if *expected == said),
+                    "{label}: {name} said {said:?}, not {pressed:?}"
+                );
+                continue;
+            };
+            assert_eq!(seen, *pressed, "{label}: {name}");
         }
-    }
-
-    fn applies(pane: &str, action: Action) -> String {
-        let key = format!("k-{pane}");
-        format!("{:?}", Effect::Apply { key, action })
     }
 
     #[test]
@@ -1244,9 +1252,9 @@ mod tests {
         let fixture = Fixture::new(
             NOW,
             &[
-                ("p1", "release notes", Status::Idle),
-                ("p2", "bench run", Status::Idle),
-                ("p3", "terraform plan", Status::Idle),
+                ("p1", "settled", Status::Idle),
+                ("p2", "snoozed", Status::Idle),
+                ("p3", "pinned and snoozed", Status::Idle),
             ],
         )
         .act("p1", Action::ToggleSettle)
@@ -1254,30 +1262,43 @@ mod tests {
         .act("p3", Action::TogglePin)
         .act("p3", Action::Snooze(NOW + 60));
         let items = listed(&fixture);
+        let key = KeyCode::Char;
         assert_keys(
             &items,
-            "release notes",
+            "settled",
             &[
-                ("enter focus", format!("{:?}", Effect::Focus("p1".into()))),
-                ("s unsettle", applies("p1", Action::ToggleSettle)),
-                ("z snooze", "asks how long to snooze".into()),
+                (
+                    KeyCode::Enter,
+                    Some("focus"),
+                    Pressed::Does(Effect::Focus("p1".into())),
+                ),
+                (
+                    key('s'),
+                    Some("unsettle"),
+                    applies("p1", Action::ToggleSettle),
+                ),
+                (key('z'), Some("snooze"), Pressed::Asks("snooze")),
             ],
         );
         assert_keys(
             &items,
-            "bench run",
+            "snoozed",
             &[
-                ("s settle", applies("p2", Action::ToggleSettle)),
-                ("z wake", applies("p2", Action::Wake)),
-                ("p pin", applies("p2", Action::TogglePin)),
+                (
+                    key('s'),
+                    Some("settle"),
+                    applies("p2", Action::ToggleSettle),
+                ),
+                (key('z'), Some("wake"), applies("p2", Action::Wake)),
+                (key('p'), Some("pin"), applies("p2", Action::TogglePin)),
             ],
         );
         assert_keys(
             &items,
-            "terraform plan",
+            "pinned and snoozed",
             &[
-                ("z wake", applies("p3", Action::Wake)),
-                ("p unpin", applies("p3", Action::TogglePin)),
+                (key('z'), Some("wake"), applies("p3", Action::Wake)),
+                (key('p'), Some("unpin"), applies("p3", Action::TogglePin)),
             ],
         );
     }
@@ -1287,11 +1308,11 @@ mod tests {
         let fixture = Fixture::new(
             NOW,
             &[
-                ("p1", "fix flaky test", Status::Done),
-                ("p2", "api refactor", Status::Working),
-                ("p3", "schema review", Status::Blocked),
-                ("p4", "old spike", Status::Idle),
-                ("p5", "docs pass", Status::Idle),
+                ("p1", "done and pinned", Status::Done),
+                ("p2", "settling", Status::Working),
+                ("p3", "blocked", Status::Blocked),
+                ("p4", "closed", Status::Idle),
+                ("p5", "idle", Status::Idle),
             ],
         )
         .act("p1", Action::TogglePin)
@@ -1300,55 +1321,69 @@ mod tests {
         .close("p4")
         .act("p4", Action::ToggleUnread);
         let mut items = listed(&fixture);
+        let key = KeyCode::Char;
         assert_keys(
             &items,
-            "fix flaky test",
+            "done and pinned",
             &[
-                ("u read", applies("p1", Action::ToggleUnread)),
-                ("p unpin", applies("p1", Action::TogglePin)),
+                (key('u'), Some("read"), applies("p1", Action::ToggleUnread)),
+                (key('p'), Some("unpin"), applies("p1", Action::TogglePin)),
+            ],
+        );
+        let cancels = applies("p2", Action::ToggleSettle);
+        assert_keys(
+            &items,
+            "settling",
+            &[(key('s'), Some("cancel settle"), cancels)],
+        );
+        let settles = applies("p3", Action::ToggleSettle);
+        assert_keys(&items, "blocked", &[(key('s'), Some("settle"), settles)]);
+        assert_keys(
+            &items,
+            "closed",
+            &[
+                (
+                    KeyCode::Enter,
+                    Some("reopen"),
+                    applies("p4", Action::Reopen),
+                ),
+                (
+                    key('u'),
+                    Some("unread"),
+                    applies("p4", Action::ToggleUnread),
+                ),
+                (key('r'), Some("rename"), Pressed::Asks("rename")),
+                (key('D'), Some("forget"), Pressed::Asks("forget")),
             ],
         );
         assert_keys(
             &items,
-            "api refactor",
-            &[("s cancel settle", applies("p2", Action::ToggleSettle))],
-        );
-        assert_keys(
-            &items,
-            "schema review",
-            &[("s settle", applies("p3", Action::ToggleSettle))],
-        );
-        assert_keys(
-            &items,
-            "old spike",
+            "idle",
             &[
-                ("enter reopen", applies("p4", Action::Reopen)),
-                ("u unread", applies("p4", Action::ToggleUnread)),
-                ("r rename", "asks for a title".into()),
-                ("D forget", "asks to forget".into()),
+                (
+                    key('s'),
+                    Some("settle"),
+                    applies("p5", Action::ToggleSettle),
+                ),
+                (key('z'), Some("snooze"), Pressed::Asks("snooze")),
+                (
+                    key('u'),
+                    Some("unread"),
+                    applies("p5", Action::ToggleUnread),
+                ),
+                (key('p'), Some("pin"), applies("p5", Action::TogglePin)),
+                (key('r'), Some("rename"), Pressed::Asks("rename")),
+                (
+                    key('D'),
+                    None,
+                    Pressed::Says("only closed threads can be forgotten"),
+                ),
             ],
         );
-        assert_keys(
-            &items,
-            "docs pass",
-            &[
-                ("s settle", applies("p5", Action::ToggleSettle)),
-                ("z snooze", "asks how long to snooze".into()),
-                ("u unread", applies("p5", Action::ToggleUnread)),
-                ("p pin", applies("p5", Action::TogglePin)),
-                ("r rename", "asks for a title".into()),
-                ("D", "only closed threads can be forgotten".into()),
-            ],
-        );
-        let unresumable = items
-            .iter_mut()
-            .find(|item| item.row.label() == "docs pass");
+        let unresumable = items.iter_mut().find(|item| item.row.label() == "idle");
         unresumable.unwrap().row.thread.session = None;
-        assert_keys(
-            &items,
-            "docs pass",
-            &[("s settle", "asks to close for good".into())],
-        );
+        let asks = Pressed::Asks("close for good");
+        assert_keys(&items, "idle", &[(key('s'), Some("settle"), asks)]);
     }
 
     #[test]
@@ -1372,51 +1407,59 @@ mod tests {
             threads: vec![
                 crate::t3::T3Thread {
                     unseen: true,
-                    ..thread("fresh")
+                    ..thread("unseen")
                 },
                 thread("seen"),
                 crate::t3::T3Thread {
                     pinned: true,
-                    ..thread("kept")
+                    ..thread("pinned")
                 },
                 crate::t3::T3Thread {
                     snoozed_until: Some(NOW + 600),
-                    ..thread("later")
+                    ..thread("snoozed")
                 },
                 crate::t3::T3Thread {
                     settled: true,
-                    ..thread("finished")
+                    ..thread("settled")
                 },
             ],
         };
         let items = crate::t3::items(&snapshot, NOW);
         let t3 = |thread: &str, op: Op| {
             let thread = thread.to_owned();
-            format!("{:?}", Effect::T3 { thread, op })
+            Pressed::Does(Effect::T3 { thread, op })
         };
+        let key = KeyCode::Char;
+        let opens = Effect::OpenT3("t3code://threads/env/unseen".into());
+        let t3_only = "rename or forget T3 threads in T3";
         assert_keys(
             &items,
-            "fresh",
+            "unseen",
             &[
+                (KeyCode::Enter, Some("open in T3"), Pressed::Does(opens)),
+                (key('s'), Some("settle"), t3("unseen", Op::Settle)),
+                (key('z'), Some("snooze"), Pressed::Asks("snooze")),
                 (
-                    "enter open in T3",
-                    format!("{:?}", Effect::OpenT3("t3code://threads/env/fresh".into())),
+                    key('u'),
+                    None,
+                    Pressed::Says("T3 marks a thread read when you open it"),
                 ),
-                ("s settle", t3("fresh", Op::Settle)),
-                ("z snooze", "asks how long to snooze".into()),
-                ("u", "T3 marks a thread read when you open it".into()),
-                ("p pin", t3("fresh", Op::Pin)),
-                ("r", "rename or forget T3 threads in T3".into()),
-                ("D", "rename or forget T3 threads in T3".into()),
+                (key('p'), Some("pin"), t3("unseen", Op::Pin)),
+                (key('r'), None, Pressed::Says(t3_only)),
+                (key('D'), None, Pressed::Says(t3_only)),
             ],
         );
-        assert_keys(&items, "seen", &[("u unread", t3("seen", Op::MarkUnread))]);
-        assert_keys(&items, "kept", &[("p unpin", t3("kept", Op::Unpin))]);
-        assert_keys(&items, "later", &[("z wake", t3("later", Op::Unsnooze))]);
+        let unread = t3("seen", Op::MarkUnread);
+        assert_keys(&items, "seen", &[(key('u'), Some("unread"), unread)]);
+        let unpins = t3("pinned", Op::Unpin);
+        assert_keys(&items, "pinned", &[(key('p'), Some("unpin"), unpins)]);
+        let wakes = t3("snoozed", Op::Unsnooze);
+        assert_keys(&items, "snoozed", &[(key('z'), Some("wake"), wakes)]);
+        let unsettles = t3("settled", Op::Unsettle);
         assert_keys(
             &items,
-            "finished",
-            &[("s unsettle", t3("finished", Op::Unsettle))],
+            "settled",
+            &[(key('s'), Some("unsettle"), unsettles)],
         );
     }
 
@@ -1424,18 +1467,18 @@ mod tests {
     fn the_footer_names_what_enter_does_on_a_section_header() {
         let fixture = Fixture::new(NOW, &[("p1", "release notes", Status::Idle)])
             .act("p1", Action::ToggleSettle);
-        let toggles = format!("{:?}", Effect::ToggleSection(Section::Settled));
         for (open, hint) in [
             (BTreeSet::new(), "enter expand"),
             (BTreeSet::from([Section::Settled]), "enter collapse"),
         ] {
             let mut picker = Picker::new(listed(&fixture), None, &open);
-            while picker.selected().is_some() {
-                press(&mut picker, KeyCode::Char('k'));
-            }
+            assert!(picker.selected().is_none(), "the header is selected");
             let (lines, _) = render(&mut picker, 200, 14);
             assert!(lines[13].contains(hint), "{}", lines[13]);
-            assert_eq!(outcome(&mut picker, KeyCode::Enter), toggles);
+            assert_eq!(
+                picker.key(KeyEvent::from(KeyCode::Enter), NOW, &chrono::Utc),
+                Effect::ToggleSection(Section::Settled)
+            );
         }
     }
 

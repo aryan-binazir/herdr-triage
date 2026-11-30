@@ -106,10 +106,9 @@ pub struct SnoozePrompt {
     shown_at: i64,
 }
 
-/// What one key does on the selected row, and what the footer calls it.
 struct Binding {
     key: &'static str,
-    /// `None` leaves the key out of the footer: it only says why it does nothing here.
+    /// What the footer calls the key; `None` keeps it out of the footer.
     hint: Option<&'static str>,
     press: Press,
 }
@@ -371,7 +370,7 @@ impl Picker {
         Effect::None
     }
 
-    /// The keys that act on the selected row or section header, in footer order.
+    /// In footer order.
     fn bindings(&self) -> Vec<Binding> {
         let bound = |key, hint, press| Binding {
             key,
@@ -423,23 +422,23 @@ impl Picker {
         let (enter, opened) = Self::open(item);
         vec![
             bound("enter", enter, Press::Do(opened)),
-            bound(
-                "s",
-                if settled {
-                    "unsettle"
-                } else if row.settle_pending {
-                    "cancel settle"
-                } else {
-                    "settle"
-                },
-                if settled {
-                    act(T3Op::Unsettle, Action::ToggleSettle)
-                } else if t3.is_none() && row.can_close_for_good() {
-                    Press::Ask(Ask::Close)
-                } else {
-                    act(T3Op::Settle, Action::ToggleSettle)
-                },
-            ),
+            if settled {
+                bound("s", "unsettle", act(T3Op::Unsettle, Action::ToggleSettle))
+            } else {
+                bound(
+                    "s",
+                    if row.settle_pending {
+                        "cancel settle"
+                    } else {
+                        "settle"
+                    },
+                    if t3.is_none() && row.can_close_for_good() {
+                        Press::Ask(Ask::Close)
+                    } else {
+                        act(T3Op::Settle, Action::ToggleSettle)
+                    },
+                )
+            },
             if snoozed {
                 bound("z", "wake", act(T3Op::Unsnooze, Action::Wake))
             } else {
@@ -464,15 +463,18 @@ impl Picker {
             } else {
                 bound("r", "rename", Press::Ask(Ask::Rename))
             },
-            match row.refusal(Action::Forget) {
-                _ if t3.is_some() => refused("D", T3_ONLY),
-                Some(Refusal(why)) => refused("D", &why),
-                None => bound("D", "forget", Press::Ask(Ask::Forget)),
+            if t3.is_some() {
+                refused("D", T3_ONLY)
+            } else if let Some(Refusal(why)) = row.refusal(Action::Forget) {
+                refused("D", &why)
+            } else {
+                bound("D", "forget", Press::Ask(Ask::Forget))
             },
         ]
     }
 
-    /// What the footer offers for the selected row or section header, as `(key, what it does)`.
+    /// What the footer offers for the selected row or section header, as `(key, what it does)`
+    /// in footer order, `enter` first.
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
         self.bindings()
             .into_iter()
@@ -548,7 +550,6 @@ impl Picker {
         }
     }
 
-    /// What opening `item` is called and does.
     fn open(item: &Item) -> (&'static str, Effect) {
         match &item.target {
             Target::Pane(pane) => ("focus", Effect::Focus(pane.clone())),
