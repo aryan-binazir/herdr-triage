@@ -520,13 +520,11 @@ fn projects(workspaces: &[Workspace]) -> Vec<Project<'_>> {
     projects
 }
 
-/// `unopened` takes a path in a Git checkout with no workspace open as a project of its own, which
-/// a launch then has Herdr open.
 fn find_project<'a>(
     call: &mut Call,
     workspaces: &'a [Workspace],
     query: &str,
-    unopened: bool,
+    launching: bool,
 ) -> Result<Project<'a>, Failure> {
     let mut all = projects(workspaces);
     let known: Vec<String> = all.iter().map(|project| project.name.clone()).collect();
@@ -544,7 +542,7 @@ fn find_project<'a>(
             .position(|project| Some(&project.key) == found.repo_key.as_ref());
         return match (open, found.repo_key, found.repo_name, found.repo_root) {
             (Some(at), ..) => Ok(all.swap_remove(at)),
-            (None, Some(key), Some(name), Some(root)) if unopened => Ok(Project {
+            (None, Some(key), Some(name), Some(root)) if launching => Ok(Project {
                 key,
                 name,
                 root: Some(root),
