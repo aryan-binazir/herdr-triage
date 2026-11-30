@@ -97,6 +97,15 @@ pub struct ClosePrompt {
     seq: u64,
 }
 
+#[derive(Debug)]
+pub enum Prompt {
+    NewAgent(NewAgentPrompt),
+    Rename(RenamePrompt),
+    Forget(ForgetPrompt),
+    Close(ClosePrompt),
+    Snooze(SnoozePrompt),
+}
+
 #[derive(Debug, Clone)]
 pub struct SnoozePrompt {
     pub key: String,
@@ -148,11 +157,7 @@ pub struct Picker {
     entries: Vec<Entry>,
     matched: usize,
     selected: usize,
-    snooze: Option<SnoozePrompt>,
-    forget: Option<ForgetPrompt>,
-    close: Option<ClosePrompt>,
-    rename: Option<RenamePrompt>,
-    new_agent: Option<NewAgentPrompt>,
+    prompt: Option<Prompt>,
     undo: Option<(&'static str, String)>,
     message: Option<String>,
     message_is_error: bool,
@@ -183,11 +188,7 @@ impl Picker {
             entries: Vec::new(),
             matched: 0,
             selected: 0,
-            snooze: None,
-            forget: None,
-            close: None,
-            rename: None,
-            new_agent: None,
+            prompt: None,
             undo: None,
             message: None,
             message_is_error: false,
@@ -226,7 +227,7 @@ impl Picker {
         });
         self.items = items;
         // Herdr rekeys a thread once it learns its session; the pane stays the same.
-        if let Some(prompt) = &mut self.rename
+        if let Some(Prompt::Rename(prompt)) = &mut self.prompt
             && !self.items.iter().any(|item| item.row.key == prompt.key)
             && let Some(item) = self.items.iter().find(|item| {
                 item.pane_id().is_some() && item.pane_id() == prompt.pane_id.as_deref()
@@ -258,81 +259,34 @@ impl Picker {
             return Effect::Close;
         }
         self.presses += 1;
-        if !self.prompt_open() {
-            self.message = None;
-        }
-        if self.rename.is_some() {
-            return self.rename_key(key, ctrl);
-        }
-        if self.new_agent.is_some() {
-            return self.new_agent_key(key, ctrl);
-        }
-        if let Some(prompt) = self.close.take() {
-            let action = match key.code {
-                KeyCode::Char('y') if key.modifiers.is_empty() => {
-                    Action::CloseForGood { seq: prompt.seq }
+        if let Some(prompt) = self.prompt.take() {
+            return match prompt {
+                Prompt::NewAgent(prompt) => self.new_agent_key(prompt, key, ctrl),
+                Prompt::Rename(prompt) => self.rename_key(prompt, key, ctrl),
+                Prompt::Forget(prompt) => match key.code {
+                    KeyCode::Char('y') => Effect::Apply {
+                        key: prompt.key,
+                        action: Action::Forget,
+                    },
+                    _ => Effect::None,
+                },
+                Prompt::Close(prompt) => {
+                    let action = match key.code {
+                        KeyCode::Char('y') if key.modifiers.is_empty() => {
+                            Action::CloseForGood { seq: prompt.seq }
+                        }
+                        KeyCode::Char('n') if key.modifiers.is_empty() => Action::SettleKeepingOpen,
+                        _ => return Effect::None,
+                    };
+                    Effect::Apply {
+                        key: prompt.key,
+                        action,
+                    }
                 }
-                KeyCode::Char('n') if key.modifiers.is_empty() => Action::SettleKeepingOpen,
-                _ => return Effect::None,
-            };
-            return Effect::Apply {
-                key: prompt.key,
-                action,
+                Prompt::Snooze(prompt) => self.snooze_key(prompt, key, now, tz),
             };
         }
-        if let Some(prompt) = self.forget.take() {
-            return match key.code {
-                KeyCode::Char('y') => Effect::Apply {
-                    key: prompt.key,
-                    action: Action::Forget,
-                },
-                _ => Effect::None,
-            };
-        }
-        if let Some(prompt) = &self.snooze {
-            let choice = match key.code {
-                KeyCode::Char(c @ '1'..='9') => c as usize - '1' as usize,
-                KeyCode::Esc | KeyCode::Char('q') => {
-                    self.snooze = None;
-                    return Effect::None;
-                }
-                _ => return Effect::None,
-            };
-            let Some(&(preset, offered)) = prompt.presets.get(choice) else {
-                return Effect::None;
-            };
-            let from = match preset {
-                SnoozePreset::OneHour | SnoozePreset::ThreeHours => now,
-                SnoozePreset::ThisEvening
-                | SnoozePreset::TomorrowMorning
-                | SnoozePreset::NextWeek => prompt.shown_at,
-            };
-            let until = preset.until(from, tz);
-            let refused = if !offered {
-                Some("is under 30 minutes away")
-            } else if until <= now {
-                Some("has passed")
-            } else {
-                None
-            };
-            if let Some(why) = refused {
-                self.notify(format!("{} {why}", preset.label()));
-                self.snooze = None;
-                return Effect::None;
-            }
-            let effect = match &prompt.t3_thread {
-                Some(thread) => Effect::T3 {
-                    thread: thread.clone(),
-                    op: T3Op::Snooze { until },
-                },
-                None => Effect::Apply {
-                    key: prompt.key.clone(),
-                    action: Action::Snooze(until),
-                },
-            };
-            self.snooze = None;
-            return effect;
-        }
+        self.message = None;
         if key.code == KeyCode::Enter {
             return self.press("enter", now, tz);
         }
@@ -362,7 +316,7 @@ impl Picker {
                     .map_or(Effect::None, |&i| Self::open(&self.items[i]).1);
             }
             KeyCode::Char('U') => return Effect::Undo,
-            KeyCode::Char('n') => self.new_agent = Some(self.prompt_for_new_agent()),
+            KeyCode::Char('n') => self.prompt = Some(Prompt::NewAgent(self.prompt_for_new_agent())),
             KeyCode::Char(c) => return self.press(c.encode_utf8(&mut [0; 4]), now, tz),
             _ => {}
         }
@@ -496,31 +450,29 @@ impl Picker {
         };
         let key = item.row.key.clone();
         let label = item.row.label().to_owned();
-        match ask {
-            Ask::Close => {
-                let seq = item.row.seq;
-                self.close = Some(ClosePrompt { key, label, seq });
-            }
-            Ask::Snooze => {
-                let t3_thread = match &item.target {
+        self.prompt = Some(match ask {
+            Ask::Close => Prompt::Close(ClosePrompt {
+                key,
+                label,
+                seq: item.row.seq,
+            }),
+            Ask::Snooze => Prompt::Snooze(SnoozePrompt {
+                key,
+                t3_thread: match &item.target {
                     Target::T3 { thread, .. } => Some(thread.clone()),
                     Target::Pane(_) | Target::Closed => None,
-                };
-                self.snooze = Some(SnoozePrompt {
-                    key,
-                    t3_thread,
-                    label,
-                    presets: snooze_presets(now, tz),
-                    shown_at: now,
-                });
-            }
-            Ask::Rename => {
-                let pane_id = item.pane_id().map(str::to_owned);
-                let text = label;
-                self.rename = Some(RenamePrompt { key, pane_id, text });
-            }
-            Ask::Forget => self.forget = Some(ForgetPrompt { key, label }),
-        }
+                },
+                label,
+                presets: snooze_presets(now, tz),
+                shown_at: now,
+            }),
+            Ask::Rename => Prompt::Rename(RenamePrompt {
+                key,
+                pane_id: item.pane_id().map(str::to_owned),
+                text: label,
+            }),
+            Ask::Forget => Prompt::Forget(ForgetPrompt { key, label }),
+        });
         Effect::None
     }
 
@@ -690,14 +642,6 @@ impl Picker {
         }
     }
 
-    fn prompt_open(&self) -> bool {
-        self.snooze.is_some()
-            || self.rename.is_some()
-            || self.forget.is_some()
-            || self.close.is_some()
-            || self.new_agent.is_some()
-    }
-
     /// After `key` was parked, selects the first live row that needs you most, else stays at
     /// the row it left, `from`.
     pub fn move_on_from(&mut self, key: &str, from: usize) {
@@ -782,10 +726,7 @@ impl Picker {
         }
     }
 
-    fn new_agent_key(&mut self, key: KeyEvent, ctrl: bool) -> Effect {
-        let Some(prompt) = &mut self.new_agent else {
-            return Effect::None;
-        };
+    fn new_agent_key(&mut self, mut prompt: NewAgentPrompt, key: KeyEvent, ctrl: bool) -> Effect {
         if let Some(text) = &mut prompt.typing_branch {
             match key.code {
                 KeyCode::Enter => {
@@ -799,54 +740,40 @@ impl Picker {
                 KeyCode::Char(c) if !ctrl && !c.is_whitespace() => text.push(c),
                 _ => {}
             }
-            return Effect::None;
+        } else {
+            match key.code {
+                KeyCode::Char(c @ '1'..='9') => {
+                    if let Some(&command) = NEW_AGENTS.get(c as usize - '1' as usize) {
+                        return Effect::NewAgent(NewAgent {
+                            workspace_id: prompt.workspace_id,
+                            cwd: prompt.cwd,
+                            branch: prompt.branch,
+                            command,
+                        });
+                    }
+                }
+                KeyCode::Char('w') => {
+                    prompt.typing_branch = Some(prompt.branch.clone().unwrap_or_default());
+                }
+                KeyCode::Esc | KeyCode::Char('q') => return Effect::None,
+                _ => {}
+            }
         }
-        match key.code {
-            KeyCode::Char(c @ '1'..='9') => {
-                let Some(&command) = NEW_AGENTS.get(c as usize - '1' as usize) else {
-                    return Effect::None;
-                };
-                let Some(prompt) = self.new_agent.take() else {
-                    return Effect::None;
-                };
-                Effect::NewAgent(NewAgent {
-                    workspace_id: prompt.workspace_id,
-                    cwd: prompt.cwd,
-                    branch: prompt.branch,
-                    command,
-                })
-            }
-            KeyCode::Char('w') => {
-                prompt.typing_branch = Some(prompt.branch.clone().unwrap_or_default());
-                Effect::None
-            }
-            KeyCode::Esc | KeyCode::Char('q') => {
-                self.new_agent = None;
-                Effect::None
-            }
-            _ => Effect::None,
-        }
+        self.prompt = Some(Prompt::NewAgent(prompt));
+        Effect::None
     }
 
-    pub fn new_agent_prompt(&self) -> Option<&NewAgentPrompt> {
-        self.new_agent.as_ref()
-    }
-
-    fn rename_key(&mut self, key: KeyEvent, ctrl: bool) -> Effect {
-        let Some(prompt) = &mut self.rename else {
-            return Effect::None;
-        };
+    fn rename_key(&mut self, mut prompt: RenamePrompt, key: KeyEvent, ctrl: bool) -> Effect {
         match key.code {
             KeyCode::Enter => {
-                let key = prompt.key.clone();
                 let title = Some(prompt.text.trim().to_owned()).filter(|t| !t.is_empty());
-                self.rename = None;
-                return Effect::Rename { key, title };
+                return Effect::Rename {
+                    key: prompt.key,
+                    title,
+                };
             }
-            KeyCode::Esc => self.rename = None,
-            KeyCode::Backspace => {
-                prompt.text.pop();
-            }
+            KeyCode::Esc => return Effect::None,
+            KeyCode::Backspace => drop(prompt.text.pop()),
             KeyCode::Char('u') if ctrl => prompt.text.clear(),
             KeyCode::Char('w') if ctrl => {
                 let kept = without_last_word(&prompt.text).len();
@@ -855,7 +782,54 @@ impl Picker {
             KeyCode::Char(c) if !ctrl => prompt.text.push(c),
             _ => {}
         }
+        self.prompt = Some(Prompt::Rename(prompt));
         Effect::None
+    }
+
+    fn snooze_key(
+        &mut self,
+        prompt: SnoozePrompt,
+        key: KeyEvent,
+        now: i64,
+        tz: &impl TimeZone,
+    ) -> Effect {
+        let chosen = match key.code {
+            KeyCode::Char(c @ '1'..='9') => prompt.presets.get(c as usize - '1' as usize).copied(),
+            KeyCode::Esc | KeyCode::Char('q') => return Effect::None,
+            _ => None,
+        };
+        let Some((preset, offered)) = chosen else {
+            self.prompt = Some(Prompt::Snooze(prompt));
+            return Effect::None;
+        };
+        let from = match preset {
+            SnoozePreset::OneHour | SnoozePreset::ThreeHours => now,
+            SnoozePreset::ThisEvening | SnoozePreset::TomorrowMorning | SnoozePreset::NextWeek => {
+                prompt.shown_at
+            }
+        };
+        let until = preset.until(from, tz);
+        let refused = if !offered {
+            Some("is under 30 minutes away")
+        } else if until <= now {
+            Some("has passed")
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            self.notify(format!("{} {why}", preset.label()));
+            return Effect::None;
+        }
+        match prompt.t3_thread {
+            Some(thread) => Effect::T3 {
+                thread,
+                op: T3Op::Snooze { until },
+            },
+            None => Effect::Apply {
+                key: prompt.key,
+                action: Action::Snooze(until),
+            },
+        }
     }
 
     pub fn set_undo(&mut self, undo: Option<(&'static str, String)>) {
@@ -868,20 +842,8 @@ impl Picker {
             .map(|(verb, label)| (*verb, label.as_str()))
     }
 
-    pub fn rename_prompt(&self) -> Option<&RenamePrompt> {
-        self.rename.as_ref()
-    }
-
-    pub fn forget_prompt(&self) -> Option<&ForgetPrompt> {
-        self.forget.as_ref()
-    }
-
-    pub fn close_prompt(&self) -> Option<&ClosePrompt> {
-        self.close.as_ref()
-    }
-
-    pub fn snooze_prompt(&self) -> Option<&SnoozePrompt> {
-        self.snooze.as_ref()
+    pub fn prompt(&self) -> Option<&Prompt> {
+        self.prompt.as_ref()
     }
 
     pub fn message_is_error(&self) -> bool {
@@ -1137,10 +1099,10 @@ mod tests {
     fn snooze_prompts_for_a_preset_and_keeps_its_target_while_rows_move() {
         let mut picker = Picker::new(items(), Some("p2"), &closed_sections());
         assert_eq!(press(&mut picker, KeyCode::Char('z')), Effect::None);
-        assert!(picker.snooze_prompt().is_some());
+        assert!(matches!(picker.prompt(), Some(Prompt::Snooze(_))));
         assert_eq!(press(&mut picker, KeyCode::Char('j')), Effect::None);
         assert!(
-            picker.snooze_prompt().is_some(),
+            matches!(picker.prompt(), Some(Prompt::Snooze(_))),
             "stray keys keep the prompt open"
         );
 
@@ -1161,7 +1123,7 @@ mod tests {
                 action: Action::Snooze(later + 3_600)
             }
         );
-        assert!(picker.snooze_prompt().is_none());
+        assert!(picker.prompt().is_none());
     }
 
     #[test]
@@ -1180,14 +1142,14 @@ mod tests {
         let mut picker = Picker::new(blocked, Some("p1"), &closed_sections());
         assert_eq!(press(&mut picker, KeyCode::Char('z')), Effect::None);
         assert!(
-            picker.snooze_prompt().is_some(),
+            matches!(picker.prompt(), Some(Prompt::Snooze(_))),
             "a blocked agent can be snoozed"
         );
 
         let mut picker = Picker::new(items(), Some("p1"), &closed_sections());
         press(&mut picker, KeyCode::Char('z'));
         assert!(
-            picker.snooze_prompt().is_some(),
+            matches!(picker.prompt(), Some(Prompt::Snooze(_))),
             "a working agent can be snoozed"
         );
     }
@@ -1201,8 +1163,10 @@ mod tests {
             shown_at,
             &chrono::Utc,
         );
-        let presets = &picker.snooze_prompt().unwrap().presets;
-        assert_eq!(presets[2].0.label(), "today 18:00");
+        let Some(Prompt::Snooze(prompt)) = picker.prompt() else {
+            panic!("no snooze prompt");
+        };
+        assert_eq!(prompt.presets[2].0.label(), "today 18:00");
         let confirm = KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE);
         let confirmed_at = shown_at + 20 * 60;
         assert_eq!(
@@ -1230,7 +1194,7 @@ mod tests {
         );
         picker.key(key('z'), evening, &chrono::Utc);
         assert_eq!(picker.key(key('3'), evening, &chrono::Utc), Effect::None);
-        assert!(picker.snooze_prompt().is_none());
+        assert!(picker.prompt().is_none());
         assert_eq!(
             picker.message(),
             Some("today 18:00 is under 30 minutes away")
@@ -1260,12 +1224,13 @@ mod tests {
         let settle = |answer| {
             let mut picker = Picker::new(sessionless(), Some("p2"), &closed_sections());
             assert_eq!(press(&mut picker, KeyCode::Char('s')), Effect::None);
-            assert_eq!(
-                picker.close_prompt().map(|p| p.label.as_str()),
-                Some("fix flaky test")
+            assert!(
+                matches!(picker.prompt(), Some(Prompt::Close(p)) if p.label == "fix flaky test"),
+                "{:?}",
+                picker.prompt()
             );
             let effect = press(&mut picker, answer);
-            assert!(picker.close_prompt().is_none());
+            assert!(picker.prompt().is_none());
             effect
         };
         let apply = |action| Effect::Apply {
@@ -1294,9 +1259,10 @@ mod tests {
         items[1].row.thread.cwd = Some("/work/api".into());
         let mut picker = Picker::new(items, Some("p2"), &closed_sections());
         assert_eq!(press(&mut picker, KeyCode::Char('n')), Effect::None);
-        assert_eq!(
-            picker.new_agent_prompt().map(|p| p.label.as_str()),
-            Some("acme-api")
+        assert!(
+            matches!(picker.prompt(), Some(Prompt::NewAgent(p)) if p.label == "acme-api"),
+            "{:?}",
+            picker.prompt()
         );
         assert_eq!(press(&mut picker, KeyCode::Char('9')), Effect::None);
         assert_eq!(
@@ -1308,7 +1274,7 @@ mod tests {
                 command: "claude",
             })
         );
-        assert!(picker.new_agent_prompt().is_none());
+        assert!(picker.prompt().is_none());
     }
 
     #[test]
@@ -1319,12 +1285,13 @@ mod tests {
         for c in "fix/a b".chars() {
             press(&mut picker, KeyCode::Char(c));
         }
-        assert_eq!(
-            picker
-                .new_agent_prompt()
-                .and_then(|p| p.typing_branch.as_deref()),
-            Some("fix/ab"),
-            "a branch has no spaces"
+        assert!(
+            matches!(
+                picker.prompt(),
+                Some(Prompt::NewAgent(p)) if p.typing_branch.as_deref() == Some("fix/ab")
+            ),
+            "a branch has no spaces: {:?}",
+            picker.prompt()
         );
         press(&mut picker, KeyCode::Enter);
         assert_eq!(
@@ -1341,13 +1308,122 @@ mod tests {
         press(&mut picker, KeyCode::Char('w'));
         press(&mut picker, KeyCode::Char('x'));
         press(&mut picker, KeyCode::Esc);
-        let prompt = picker.new_agent_prompt().unwrap();
+        let Some(Prompt::NewAgent(prompt)) = picker.prompt() else {
+            panic!("no new agent prompt");
+        };
         assert!(
             prompt.typing_branch.is_none() && prompt.branch.is_none(),
             "esc goes back"
         );
         assert_eq!(press(&mut picker, KeyCode::Char('q')), Effect::None);
-        assert!(picker.new_agent_prompt().is_none());
+        assert!(picker.prompt().is_none());
+    }
+
+    #[test]
+    fn keys_in_an_open_prompt_never_move_the_cursor() {
+        let mut sessionless = items();
+        for item in &mut sessionless {
+            item.row.thread.session = None;
+        }
+        for (items, opener) in [
+            (items(), 'n'),
+            (items(), 'r'),
+            (items(), 'z'),
+            (sessionless, 's'),
+        ] {
+            let mut picker = Picker::new(items, Some("p2"), &closed_sections());
+            press(&mut picker, KeyCode::Char(opener));
+            assert_eq!(press(&mut picker, KeyCode::Char('j')), Effect::None);
+            assert_eq!(
+                picker.selected().map(|item| item.row.label()),
+                Some("fix flaky test"),
+                "{opener}"
+            );
+            assert!(
+                matches!(
+                    (opener, picker.prompt()),
+                    ('n', Some(Prompt::NewAgent(_)))
+                        | ('r', Some(Prompt::Rename(_)))
+                        | ('z', Some(Prompt::Snooze(_)))
+                        | ('s', None)
+                ),
+                "{opener}: only a confirmation goes away, got {:?}",
+                picker.prompt()
+            );
+        }
+        let mut picker = Picker::new(with_closed(), None, &closed_sections());
+        press(&mut picker, KeyCode::Char('j'));
+        press(&mut picker, KeyCode::Char('D'));
+        press(&mut picker, KeyCode::Char('k'));
+        assert_eq!(
+            picker.selected().map(|item| item.row.label()),
+            Some("old spike")
+        );
+        assert!(picker.prompt().is_none());
+    }
+
+    #[test]
+    fn ctrl_c_or_ctrl_g_closes_the_picker_even_mid_prompt() {
+        for c in ['c', 'g'] {
+            let mut picker = Picker::new(items(), Some("p2"), &closed_sections());
+            press(&mut picker, KeyCode::Char('r'));
+            assert_eq!(
+                picker.key(
+                    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+                    NOW,
+                    &chrono::Utc
+                ),
+                Effect::Close,
+                "{c}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_modified_y_answers_forget_but_not_close() {
+        let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        let mut sessionless = items();
+        for item in &mut sessionless {
+            item.row.thread.session = None;
+        }
+        let mut picker = Picker::new(sessionless, Some("p2"), &closed_sections());
+        press(&mut picker, KeyCode::Char('s'));
+        assert_eq!(picker.key(ctrl_y, NOW, &chrono::Utc), Effect::None);
+        assert!(picker.prompt().is_none());
+
+        let mut picker = Picker::new(with_closed(), None, &closed_sections());
+        press(&mut picker, KeyCode::Char('j'));
+        press(&mut picker, KeyCode::Char('D'));
+        assert_eq!(
+            picker.key(ctrl_y, NOW, &chrono::Utc),
+            Effect::Apply {
+                key: "k-p2".into(),
+                action: Action::Forget
+            }
+        );
+    }
+
+    #[test]
+    fn closing_for_good_answers_for_the_pane_it_asked_about() {
+        let mut sessionless = items();
+        for item in &mut sessionless {
+            item.row.thread.session = None;
+        }
+        let mut picker = Picker::new(sessionless.clone(), Some("p2"), &closed_sections());
+        press(&mut picker, KeyCode::Char('s'));
+        sessionless.remove(1);
+        picker.refresh(sessionless, &closed_sections());
+        assert_ne!(
+            picker.selected().map(|item| item.row.label()),
+            Some("fix flaky test")
+        );
+        assert_eq!(
+            press(&mut picker, KeyCode::Char('y')),
+            Effect::Apply {
+                key: "k-p2".into(),
+                action: Action::CloseForGood { seq: 2 }
+            }
+        );
     }
 
     #[test]
@@ -1355,9 +1431,10 @@ mod tests {
         let mut picker = Picker::new(with_t3(), None, &closed_sections());
         select(&mut picker, "t3-done");
         press(&mut picker, KeyCode::Char('n'));
-        assert_eq!(
-            picker.new_agent_prompt().map(|p| p.label.as_str()),
-            Some("this workspace")
+        assert!(
+            matches!(picker.prompt(), Some(Prompt::NewAgent(p)) if p.label == "this workspace"),
+            "{:?}",
+            picker.prompt()
         );
         assert_eq!(
             press(&mut picker, KeyCode::Char('4')),
@@ -1406,7 +1483,7 @@ mod tests {
             let mut picker = Picker::new(items(), Some("p2"), &closed_sections());
             press(&mut picker, KeyCode::Char('z'));
             assert_eq!(press(&mut picker, cancel), Effect::None);
-            assert!(picker.snooze_prompt().is_none());
+            assert!(picker.prompt().is_none());
             assert_eq!(press(&mut picker, KeyCode::Esc), Effect::Close);
         }
     }
@@ -1703,12 +1780,13 @@ mod tests {
 
         press(&mut picker, KeyCode::Char('j'));
         press(&mut picker, KeyCode::Char('D'));
-        assert_eq!(
-            picker.forget_prompt().map(|p| p.label.as_str()),
-            Some("old spike")
+        assert!(
+            matches!(picker.prompt(), Some(Prompt::Forget(p)) if p.label == "old spike"),
+            "{:?}",
+            picker.prompt()
         );
         assert_eq!(press(&mut picker, KeyCode::Char('n')), Effect::None);
-        assert!(picker.forget_prompt().is_none());
+        assert!(picker.prompt().is_none());
 
         press(&mut picker, KeyCode::Char('D'));
         assert_eq!(
@@ -1725,9 +1803,9 @@ mod tests {
         let mut picker = Picker::new(with_closed(), None, &closed_sections());
         press(&mut picker, KeyCode::Char('j'));
         press(&mut picker, KeyCode::Char('D'));
-        assert!(picker.forget_prompt().is_some());
+        assert!(matches!(picker.prompt(), Some(Prompt::Forget(_))));
         assert_eq!(press(&mut picker, KeyCode::Char('q')), Effect::None);
-        assert!(picker.forget_prompt().is_none());
+        assert!(picker.prompt().is_none());
         assert_eq!(press(&mut picker, KeyCode::Char('q')), Effect::Close);
     }
 
@@ -1753,9 +1831,10 @@ mod tests {
             press(&mut picker, KeyCode::Char(c));
         }
         picker.key(ctrl('w'), NOW, &chrono::Utc);
-        assert_eq!(
-            picker.rename_prompt().map(|p| p.text.as_str()),
-            Some("foo\u{3000}")
+        assert!(
+            matches!(picker.prompt(), Some(Prompt::Rename(p)) if p.text == "foo\u{3000}"),
+            "{:?}",
+            picker.prompt()
         );
 
         press(&mut picker, KeyCode::Esc);
@@ -1793,14 +1872,16 @@ mod tests {
     fn r_renames_the_selected_thread_in_a_footer_prompt() {
         let mut picker = Picker::new(items(), Some("p2"), &closed_sections());
         press(&mut picker, KeyCode::Char('r'));
-        assert_eq!(
-            picker.rename_prompt().map(|p| p.text.as_str()),
-            Some("fix flaky test")
+        assert!(
+            matches!(picker.prompt(), Some(Prompt::Rename(p)) if p.text == "fix flaky test"),
+            "{:?}",
+            picker.prompt()
         );
         press(&mut picker, KeyCode::Char('u'));
-        assert_eq!(
-            picker.rename_prompt().map(|p| p.text.as_str()),
-            Some("fix flaky testu")
+        assert!(
+            matches!(picker.prompt(), Some(Prompt::Rename(p)) if p.text == "fix flaky testu"),
+            "{:?}",
+            picker.prompt()
         );
         picker.key(
             KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
@@ -1817,11 +1898,11 @@ mod tests {
                 title: Some("quick fix".into())
             }
         );
-        assert!(picker.rename_prompt().is_none());
+        assert!(picker.prompt().is_none());
 
         press(&mut picker, KeyCode::Char('r'));
         assert_eq!(press(&mut picker, KeyCode::Esc), Effect::None);
-        assert!(picker.rename_prompt().is_none());
+        assert!(picker.prompt().is_none());
     }
 
     fn with_t3() -> Vec<Item> {
@@ -1925,7 +2006,7 @@ mod tests {
             t3_op("t3-done", Op::Pin)
         );
         assert_eq!(press(&mut picker, KeyCode::Char('z')), Effect::None);
-        assert!(picker.snooze_prompt().is_some());
+        assert!(matches!(picker.prompt(), Some(Prompt::Snooze(_))));
         assert_eq!(
             press(&mut picker, KeyCode::Char('1')),
             t3_op("t3-done", Op::Snooze { until: NOW + 3_600 })
@@ -1975,7 +2056,7 @@ mod tests {
                 Some("rename or forget T3 threads in T3"),
                 "{key}"
             );
-            assert!(picker.rename_prompt().is_none() && picker.forget_prompt().is_none());
+            assert!(picker.prompt().is_none());
         }
         assert_eq!(press(&mut picker, KeyCode::Char('U')), Effect::Undo);
         press(&mut picker, KeyCode::Char('/'));
@@ -2133,7 +2214,7 @@ mod tests {
             t3_op("t3-done", crate::t3::Op::Settle)
         );
         assert_eq!(ctrl(&mut picker, 'r'), Effect::None);
-        assert!(picker.rename_prompt().is_none());
+        assert!(picker.prompt().is_none());
         ctrl(&mut picker, 'p');
         assert_eq!(
             picker.selected().map(|item| item.row.label()),

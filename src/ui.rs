@@ -8,7 +8,7 @@ use ratatui::widgets::{
     Block, BorderType, Cell, HighlightSpacing, Padding, Paragraph, Row, Table, TableState,
 };
 
-use crate::picker::{Item, ListRow, Mode, NEW_AGENTS, NewAgentPrompt, Picker, Target};
+use crate::picker::{Item, ListRow, Mode, NEW_AGENTS, NewAgentPrompt, Picker, Prompt, Target};
 use crate::triage::{Attention, Display, Section};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -642,64 +642,63 @@ fn new_agent_line(prompt: &NewAgentPrompt, width: usize) -> (Line<'static>, Opti
 
 /// The footer prompt, if one is open, and where the typing cursor sits in it.
 fn prompt_line(picker: &Picker, width: usize) -> Option<(Line<'static>, Option<usize>)> {
-    if let Some(prompt) = picker.new_agent_prompt() {
-        return Some(new_agent_line(prompt, width));
-    }
-    if let Some(prompt) = picker.rename_prompt() {
-        let room = width.saturating_sub(cells(" rename: ") + cells("  enter save  esc cancel"));
-        let text = tail(&prompt.text, room);
-        let cursor = cells(" rename: ") + cells(&text);
-        return Some((rename_line(&text, room), Some(cursor)));
-    }
-    if let Some(prompt) = picker.forget_prompt() {
-        let options = vec![Span::raw("  y"), Span::from(" yes").dim()];
-        let verb = Span::from("forget").red().bold();
-        return Some((
-            labelled_prompt(verb, &prompt.label, "?", options, width),
-            None,
-        ));
-    }
-    if let Some(prompt) = picker.close_prompt() {
-        let options = vec![
-            Span::raw("  y"),
-            Span::from(" close").dim(),
-            Span::raw("  n"),
-            Span::from(" settle, keep it open").dim(),
-        ];
-        let verb = Span::from("close").red().bold();
-        return Some((
-            labelled_prompt(
-                verb,
-                &prompt.label,
-                " for good? (can't resume)",
-                options,
-                width,
-            ),
-            None,
-        ));
-    }
-    if let Some(prompt) = picker.snooze_prompt() {
-        let options = prompt
-            .presets
-            .iter()
-            .enumerate()
-            .flat_map(|(i, &(preset, offered))| {
-                let digit = Span::raw(format!("  {}", i + 1));
-                let label = Span::from(format!(" {}", preset.label())).dim();
-                if offered {
-                    [digit, label]
-                } else {
-                    [digit.dim().crossed_out(), label.crossed_out()]
-                }
-            })
-            .collect();
-        let verb = Span::from("snooze").yellow().bold();
-        return Some((
-            labelled_prompt(verb, &prompt.label, "", options, width),
-            None,
-        ));
-    }
-    None
+    Some(match picker.prompt()? {
+        Prompt::NewAgent(prompt) => new_agent_line(prompt, width),
+        Prompt::Rename(prompt) => {
+            let room = width.saturating_sub(cells(" rename: ") + cells("  enter save  esc cancel"));
+            let text = tail(&prompt.text, room);
+            let cursor = cells(" rename: ") + cells(&text);
+            (rename_line(&text, room), Some(cursor))
+        }
+        Prompt::Forget(prompt) => {
+            let options = vec![Span::raw("  y"), Span::from(" yes").dim()];
+            let verb = Span::from("forget").red().bold();
+            (
+                labelled_prompt(verb, &prompt.label, "?", options, width),
+                None,
+            )
+        }
+        Prompt::Close(prompt) => {
+            let options = vec![
+                Span::raw("  y"),
+                Span::from(" close").dim(),
+                Span::raw("  n"),
+                Span::from(" settle, keep it open").dim(),
+            ];
+            let verb = Span::from("close").red().bold();
+            (
+                labelled_prompt(
+                    verb,
+                    &prompt.label,
+                    " for good? (can't resume)",
+                    options,
+                    width,
+                ),
+                None,
+            )
+        }
+        Prompt::Snooze(prompt) => {
+            let options = prompt
+                .presets
+                .iter()
+                .enumerate()
+                .flat_map(|(i, &(preset, offered))| {
+                    let digit = Span::raw(format!("  {}", i + 1));
+                    let label = Span::from(format!(" {}", preset.label())).dim();
+                    if offered {
+                        [digit, label]
+                    } else {
+                        [digit.dim().crossed_out(), label.crossed_out()]
+                    }
+                })
+                .collect();
+            let verb = Span::from("snooze").yellow().bold();
+            (
+                labelled_prompt(verb, &prompt.label, "", options, width),
+                None,
+            )
+        }
+    })
 }
 
 fn footer_line(picker: &Picker, width: usize) -> (Line<'static>, Option<usize>) {
@@ -1225,14 +1224,14 @@ mod tests {
             let effect = picker.key(KeyEvent::new(*key, KeyModifiers::NONE), NOW, &chrono::Utc);
             let seen = if effect != Effect::None {
                 Pressed::Does(effect)
-            } else if picker.close_prompt().is_some() {
-                Pressed::Asks("close for good")
-            } else if picker.snooze_prompt().is_some() {
-                Pressed::Asks("snooze")
-            } else if picker.rename_prompt().is_some() {
-                Pressed::Asks("rename")
-            } else if picker.forget_prompt().is_some() {
-                Pressed::Asks("forget")
+            } else if let Some(prompt) = picker.prompt() {
+                Pressed::Asks(match prompt {
+                    Prompt::NewAgent(_) => "new agent",
+                    Prompt::Rename(_) => "rename",
+                    Prompt::Forget(_) => "forget",
+                    Prompt::Close(_) => "close for good",
+                    Prompt::Snooze(_) => "snooze",
+                })
             } else {
                 let said = picker.message().unwrap_or_default();
                 assert!(
@@ -1955,6 +1954,7 @@ mod tests {
         let mut picker = picker();
         press(&mut picker, KeyCode::Char('z'));
         picker.inform("done in T3".into());
+        press(&mut picker, KeyCode::Char('x'));
         let (lines, _) = render(&mut picker, 120, 14);
         assert!(
             lines[13].contains("snooze “fix flaky test”"),
@@ -1964,5 +1964,8 @@ mod tests {
         press(&mut picker, KeyCode::Esc);
         let (lines, _) = render(&mut picker, 120, 14);
         assert!(lines[13].contains("done in T3"), "{}", lines[13]);
+        press(&mut picker, KeyCode::Char('j'));
+        let (lines, _) = render(&mut picker, 120, 14);
+        assert!(!lines[13].contains("done in T3"), "{}", lines[13]);
     }
 }
