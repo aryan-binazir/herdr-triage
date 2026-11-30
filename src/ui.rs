@@ -1955,6 +1955,7 @@ mod tests {
         let mut picker = picker();
         press(&mut picker, KeyCode::Char('z'));
         picker.inform("done in T3".into());
+        press(&mut picker, KeyCode::Char('x'));
         let (lines, _) = render(&mut picker, 120, 14);
         assert!(
             lines[13].contains("snooze “fix flaky test”"),
@@ -1964,5 +1965,8 @@ mod tests {
         press(&mut picker, KeyCode::Esc);
         let (lines, _) = render(&mut picker, 120, 14);
         assert!(lines[13].contains("done in T3"), "{}", lines[13]);
+        press(&mut picker, KeyCode::Char('j'));
+        let (lines, _) = render(&mut picker, 120, 14);
+        assert!(!lines[13].contains("done in T3"), "{}", lines[13]);
     }
 }

@@ -1370,6 +1370,11 @@ mod tests {
                 Some("fix flaky test"),
                 "{opener}"
             );
+            let still_open = picker.new_agent_prompt().is_some()
+                || picker.rename_prompt().is_some()
+                || picker.snooze_prompt().is_some();
+            assert_eq!(still_open, opener != 's', "only a confirmation goes away");
+            assert!(picker.close_prompt().is_none(), "{opener}");
         }
         let mut picker = Picker::new(with_closed(), None, &closed_sections());
         press(&mut picker, KeyCode::Char('j'));
@@ -1378,6 +1383,53 @@ mod tests {
         assert_eq!(
             picker.selected().map(|item| item.row.label()),
             Some("old spike")
+        );
+        assert!(picker.forget_prompt().is_none());
+    }
+
+    #[test]
+    fn a_modified_y_answers_forget_but_not_close() {
+        let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        let mut sessionless = items();
+        for item in &mut sessionless {
+            item.row.thread.session = None;
+        }
+        let mut picker = Picker::new(sessionless, Some("p2"), &closed_sections());
+        press(&mut picker, KeyCode::Char('s'));
+        assert_eq!(picker.key(ctrl_y, NOW, &chrono::Utc), Effect::None);
+        assert!(picker.close_prompt().is_none());
+
+        let mut picker = Picker::new(with_closed(), None, &closed_sections());
+        press(&mut picker, KeyCode::Char('j'));
+        press(&mut picker, KeyCode::Char('D'));
+        assert_eq!(
+            picker.key(ctrl_y, NOW, &chrono::Utc),
+            Effect::Apply {
+                key: "k-p2".into(),
+                action: Action::Forget
+            }
+        );
+    }
+
+    #[test]
+    fn closing_for_good_answers_for_the_pane_it_asked_about() {
+        let sessionless = |seq| {
+            let mut items = items();
+            for item in &mut items {
+                item.row.thread.session = None;
+            }
+            items[1].row.seq = seq;
+            items
+        };
+        let mut picker = Picker::new(sessionless(2), Some("p2"), &closed_sections());
+        press(&mut picker, KeyCode::Char('s'));
+        picker.refresh(sessionless(9), &closed_sections());
+        assert_eq!(
+            press(&mut picker, KeyCode::Char('y')),
+            Effect::Apply {
+                key: "k-p2".into(),
+                action: Action::CloseForGood { seq: 2 }
+            }
         );
     }
 
