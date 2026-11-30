@@ -376,8 +376,8 @@ fn thread_tools() -> Vec<Tool> {
             description: "The most recent text on an open thread's terminal, newest last, with the thread's state. It is the screen, not a transcript: ask for more `lines` to see further back.",
             properties: json!({
                 "thread": thread,
-                "lines": {"type": "integer", "minimum": 0, "description": format!("Rows to read. Default {READ_DEFAULT_LINES}, at most {READ_MAX_LINES}.")},
-                "max_chars": {"type": "integer", "minimum": 0, "description": format!("Keep this much of the end. Default {READ_DEFAULT_CHARS}, at most {READ_MAX_CHARS}.")},
+                "lines": {"type": "integer", "minimum": 0, "description": format!("Rows to read. Default {READ_DEFAULT_LINES}; kept between 1 and {READ_MAX_LINES}.")},
+                "max_chars": {"type": "integer", "minimum": 0, "description": format!("Keep this much of the end. Default {READ_DEFAULT_CHARS}; kept between 1 and {READ_MAX_CHARS}.")},
             }),
             required: &["thread"],
             read_only: true,
@@ -390,7 +390,7 @@ fn thread_tools() -> Vec<Tool> {
             description: "Wait until an open thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn.",
             properties: json!({
                 "thread": thread,
-                "timeout_ms": {"type": "integer", "minimum": 0, "description": format!("Default {WAIT_DEFAULT_MS}, at most {WAIT_MAX_MS}.")},
+                "timeout_ms": {"type": "integer", "minimum": 0, "description": format!("Default {WAIT_DEFAULT_MS}; kept between 1 and {WAIT_MAX_MS}.")},
             }),
             required: &["thread"],
             read_only: true,
@@ -405,7 +405,7 @@ fn thread_tools() -> Vec<Tool> {
                 "project": {"type": "string", "description": "Only this project's threads."},
                 "mine": {"type": "boolean", "description": "Only threads you launched."},
                 "include_settled": {"type": "boolean"},
-                "limit": {"type": "integer", "minimum": 0, "description": format!("Default {LIST_DEFAULT}.")},
+                "limit": {"type": "integer", "minimum": 0, "description": format!("Default {LIST_DEFAULT}; 0 counts as 1.")},
             }),
             required: &[],
             read_only: true,

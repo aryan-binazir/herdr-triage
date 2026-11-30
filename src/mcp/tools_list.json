@@ -136,12 +136,12 @@
           "lines": {
             "type": "integer",
             "minimum": 0,
-            "description": "Rows to read. Default 100, at most 2000."
+            "description": "Rows to read. Default 100; kept between 1 and 2000."
           },
           "max_chars": {
             "type": "integer",
             "minimum": 0,
-            "description": "Keep this much of the end. Default 12000, at most 60000."
+            "description": "Keep this much of the end. Default 12000; kept between 1 and 60000."
           }
         },
         "required": [
@@ -170,7 +170,7 @@
           "timeout_ms": {
             "type": "integer",
             "minimum": 0,
-            "description": "Default 30000, at most 50000."
+            "description": "Default 30000; kept between 1 and 50000."
           }
         },
         "required": [
@@ -206,7 +206,7 @@
           "limit": {
             "type": "integer",
             "minimum": 0,
-            "description": "Default 50."
+            "description": "Default 50; 0 counts as 1."
           }
         },
         "required": [],

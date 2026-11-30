@@ -1232,6 +1232,12 @@ mod tests {
             let error = rig.failure("herdr_organize", arguments);
             assert_eq!(error["code"], "invalid_arguments", "{extra}");
         }
+        let on_no_thread = json!({"action": "snooze", "thread": "w9:p9", "minutes": 0});
+        let error = rig.failure("herdr_organize", on_no_thread);
+        assert_eq!(
+            error["code"], "invalid_arguments",
+            "arguments are checked first"
+        );
         let snoozed = rig.ok(
             "herdr_organize",
             json!({"action": "snooze", "thread": "w1:p1", "until": "2030-06-01T09:00:00-04:00"}),
