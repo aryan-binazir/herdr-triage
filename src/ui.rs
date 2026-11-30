@@ -9,7 +9,7 @@ use ratatui::widgets::{
 };
 
 use crate::picker::{Item, ListRow, Mode, NEW_AGENTS, NewAgentPrompt, Picker, Target};
-use crate::triage::{Action, Attention, Display, Section};
+use crate::triage::{Attention, Display, Section};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const HIGHLIGHT: &str = "▎ ";
@@ -541,22 +541,6 @@ fn fitted_hints(mut pairs: Vec<Hint>, droppable: &[&str], width: usize) -> Line<
     hints(&pairs)
 }
 
-fn enter_hint(picker: &Picker) -> Option<(&'static str, &'static str)> {
-    let row = picker.selected_row()?;
-    match picker.selected() {
-        Some(item) => Some(match item.target {
-            Target::Pane(_) => ("enter", "focus"),
-            Target::Closed => ("enter", "reopen"),
-            Target::T3 { .. } => ("enter", "open in T3"),
-        }),
-        None if picker.filter().is_empty() => match picker.rows().get(row) {
-            Some(ListRow::Section { open: true, .. }) => Some(("enter", "collapse")),
-            _ => Some(("enter", "expand")),
-        },
-        None => None,
-    }
-}
-
 /// Cells as the buffer lays them out, grapheme by grapheme; a whole-string width can differ.
 fn cells(text: &str) -> usize {
     Span::raw(text)
@@ -733,7 +717,11 @@ fn footer_line(picker: &Picker, width: usize) -> (Line<'static>, Option<usize>) 
         };
         return (Line::from(mark), None);
     }
-    let mut pairs: Vec<(&str, &str)> = enter_hint(picker).into_iter().collect();
+    let mut row_hints = picker.hints().into_iter().peekable();
+    let mut pairs: Vec<(&str, &str)> = row_hints
+        .next_if(|(key, _)| *key == "enter")
+        .into_iter()
+        .collect();
     let owned = |pairs: Vec<(&'static str, &'static str)>| -> Vec<Hint> {
         pairs
             .into_iter()
@@ -743,42 +731,7 @@ fn footer_line(picker: &Picker, width: usize) -> (Line<'static>, Option<usize>) 
     let line = match picker.mode() {
         Mode::Navigate => {
             pairs.extend([("j/k", "move"), ("/", "search")]);
-            if let Some(item) = picker.selected() {
-                let t3 = matches!(item.target, Target::T3 { .. });
-                let parked = |section| item.row.park.is_some_and(|park| park.section() == section);
-                pairs.extend([
-                    (
-                        "s",
-                        if parked(Section::Settled) {
-                            "unsettle"
-                        } else if item.row.settle_pending {
-                            "cancel settle"
-                        } else {
-                            "settle"
-                        },
-                    ),
-                    (
-                        "z",
-                        if parked(Section::Snoozed) {
-                            "wake"
-                        } else {
-                            "snooze"
-                        },
-                    ),
-                ]);
-                match (t3, item.row.display.unseen()) {
-                    (true, true) => {}
-                    (false, true) => pairs.push(("u", "read")),
-                    (_, false) => pairs.push(("u", "unread")),
-                }
-                pairs.push(("p", if item.row.pinned { "unpin" } else { "pin" }));
-                if !t3 {
-                    pairs.push(("r", "rename"));
-                    if item.row.refusal(Action::Forget).is_none() {
-                        pairs.push(("D", "forget"));
-                    }
-                }
-            }
+            pairs.extend(row_hints);
             let undo_at = pairs.len();
             if picker.filter().is_empty() {
                 pairs.push(("esc/q", "close"));
@@ -815,7 +768,7 @@ fn footer_line(picker: &Picker, width: usize) -> (Line<'static>, Option<usize>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::picker::{Item, Picker};
+    use crate::picker::{Effect, Item, Picker};
     use std::collections::BTreeSet;
 
     use crate::triage::{Action, Fixture, Section, Status};
@@ -1235,28 +1188,254 @@ mod tests {
         );
     }
 
+    /// What pressing `key` on the selected row did: its effect, else the prompt it opened or
+    /// the notice it gave.
+    fn outcome(picker: &mut Picker, key: KeyCode) -> String {
+        let effect = picker.key(KeyEvent::new(key, KeyModifiers::NONE), NOW, &chrono::Utc);
+        if effect != Effect::None {
+            return format!("{effect:?}");
+        }
+        let seen = if picker.close_prompt().is_some() {
+            "asks to close for good"
+        } else if picker.snooze_prompt().is_some() {
+            "asks how long to snooze"
+        } else if picker.rename_prompt().is_some() {
+            "asks for a title"
+        } else if picker.forget_prompt().is_some() {
+            "asks to forget"
+        } else {
+            picker.message().unwrap_or("nothing")
+        };
+        seen.to_owned()
+    }
+
+    /// For each `(hint, outcome)`: the footer of the row titled `label` shows the hint — or
+    /// leaves the key out when the hint is only a key — and pressing the key has the outcome.
+    fn assert_keys(items: &[Item], label: &str, keys: &[(&str, String)]) {
+        let open = BTreeSet::from([Section::Working, Section::Snoozed, Section::Settled]);
+        for (hint, expected) in keys {
+            let mut picker = Picker::new(items.to_vec(), None, &open);
+            while picker.selected().map(|item| item.row.label()) != Some(label) {
+                press(&mut picker, KeyCode::Char('j'));
+            }
+            let (lines, _) = render(&mut picker, 200, 14);
+            let footer = format!("{} ", lines[13].trim_end());
+            let key = hint.split(' ').next().unwrap();
+            if *hint == key {
+                assert!(!footer.contains(&format!(" {key} ")), "{label}: {footer}");
+            } else {
+                assert!(footer.contains(&format!(" {hint} ")), "{label}: {footer}");
+            }
+            let code = match key {
+                "enter" => KeyCode::Enter,
+                key => KeyCode::Char(key.chars().next().unwrap()),
+            };
+            assert_eq!(outcome(&mut picker, code), *expected, "{label}: {hint}");
+        }
+    }
+
+    fn applies(pane: &str, action: Action) -> String {
+        let key = format!("k-{pane}");
+        format!("{:?}", Effect::Apply { key, action })
+    }
+
     #[test]
-    fn toggle_hints_name_what_the_key_will_do() {
+    fn the_footer_names_what_each_key_does_on_a_parked_herdr_row() {
         let fixture = Fixture::new(
             NOW,
             &[
                 ("p1", "release notes", Status::Idle),
                 ("p2", "bench run", Status::Idle),
-                ("p3", "fix flaky test", Status::Done),
+                ("p3", "terraform plan", Status::Idle),
             ],
         )
         .act("p1", Action::ToggleSettle)
         .act("p2", Action::Snooze(NOW + 60))
-        .act("p3", Action::TogglePin);
-        let open = BTreeSet::from([Section::Snoozed, Section::Settled]);
-        for (focus, expected) in [
-            ("p1", "s unsettle"),
-            ("p2", "z wake"),
-            ("p3", "u read  p unpin"),
+        .act("p3", Action::TogglePin)
+        .act("p3", Action::Snooze(NOW + 60));
+        let items = listed(&fixture);
+        assert_keys(
+            &items,
+            "release notes",
+            &[
+                ("enter focus", format!("{:?}", Effect::Focus("p1".into()))),
+                ("s unsettle", applies("p1", Action::ToggleSettle)),
+                ("z snooze", "asks how long to snooze".into()),
+            ],
+        );
+        assert_keys(
+            &items,
+            "bench run",
+            &[
+                ("s settle", applies("p2", Action::ToggleSettle)),
+                ("z wake", applies("p2", Action::Wake)),
+                ("p pin", applies("p2", Action::TogglePin)),
+            ],
+        );
+        assert_keys(
+            &items,
+            "terraform plan",
+            &[
+                ("z wake", applies("p3", Action::Wake)),
+                ("p unpin", applies("p3", Action::TogglePin)),
+            ],
+        );
+    }
+
+    #[test]
+    fn the_footer_names_what_each_key_does_on_an_unparked_herdr_row() {
+        let fixture = Fixture::new(
+            NOW,
+            &[
+                ("p1", "fix flaky test", Status::Done),
+                ("p2", "api refactor", Status::Working),
+                ("p3", "schema review", Status::Blocked),
+                ("p4", "old spike", Status::Idle),
+                ("p5", "docs pass", Status::Idle),
+            ],
+        )
+        .act("p1", Action::TogglePin)
+        .act("p2", Action::ToggleSettle)
+        .act("p4", Action::ToggleUnread)
+        .close("p4")
+        .act("p4", Action::ToggleUnread);
+        let mut items = listed(&fixture);
+        assert_keys(
+            &items,
+            "fix flaky test",
+            &[
+                ("u read", applies("p1", Action::ToggleUnread)),
+                ("p unpin", applies("p1", Action::TogglePin)),
+            ],
+        );
+        assert_keys(
+            &items,
+            "api refactor",
+            &[("s cancel settle", applies("p2", Action::ToggleSettle))],
+        );
+        assert_keys(
+            &items,
+            "schema review",
+            &[("s settle", applies("p3", Action::ToggleSettle))],
+        );
+        assert_keys(
+            &items,
+            "old spike",
+            &[
+                ("enter reopen", applies("p4", Action::Reopen)),
+                ("u unread", applies("p4", Action::ToggleUnread)),
+                ("r rename", "asks for a title".into()),
+                ("D forget", "asks to forget".into()),
+            ],
+        );
+        assert_keys(
+            &items,
+            "docs pass",
+            &[
+                ("s settle", applies("p5", Action::ToggleSettle)),
+                ("z snooze", "asks how long to snooze".into()),
+                ("u unread", applies("p5", Action::ToggleUnread)),
+                ("p pin", applies("p5", Action::TogglePin)),
+                ("r rename", "asks for a title".into()),
+                ("D", "only closed threads can be forgotten".into()),
+            ],
+        );
+        let unresumable = items
+            .iter_mut()
+            .find(|item| item.row.label() == "docs pass");
+        unresumable.unwrap().row.thread.session = None;
+        assert_keys(
+            &items,
+            "docs pass",
+            &[("s settle", "asks to close for good".into())],
+        );
+    }
+
+    #[test]
+    fn the_footer_names_what_each_key_does_on_a_t3_row() {
+        use crate::t3::Op;
+        let thread = |id: &str| crate::t3::T3Thread {
+            id: id.into(),
+            project_id: "p".into(),
+            title: id.into(),
+            status: "completed".into(),
+            provider: "codex".into(),
+            settled: false,
+            snoozed_until: None,
+            pinned: false,
+            unseen: false,
+            updated_at: NOW - 120,
+        };
+        let snapshot = crate::t3::Snapshot {
+            environment_id: "env".into(),
+            projects: std::collections::BTreeMap::new(),
+            threads: vec![
+                crate::t3::T3Thread {
+                    unseen: true,
+                    ..thread("fresh")
+                },
+                thread("seen"),
+                crate::t3::T3Thread {
+                    pinned: true,
+                    ..thread("kept")
+                },
+                crate::t3::T3Thread {
+                    snoozed_until: Some(NOW + 600),
+                    ..thread("later")
+                },
+                crate::t3::T3Thread {
+                    settled: true,
+                    ..thread("finished")
+                },
+            ],
+        };
+        let items = crate::t3::items(&snapshot, NOW);
+        let t3 = |thread: &str, op: Op| {
+            let thread = thread.to_owned();
+            format!("{:?}", Effect::T3 { thread, op })
+        };
+        assert_keys(
+            &items,
+            "fresh",
+            &[
+                (
+                    "enter open in T3",
+                    format!("{:?}", Effect::OpenT3("t3code://threads/env/fresh".into())),
+                ),
+                ("s settle", t3("fresh", Op::Settle)),
+                ("z snooze", "asks how long to snooze".into()),
+                ("u", "T3 marks a thread read when you open it".into()),
+                ("p pin", t3("fresh", Op::Pin)),
+                ("r", "rename or forget T3 threads in T3".into()),
+                ("D", "rename or forget T3 threads in T3".into()),
+            ],
+        );
+        assert_keys(&items, "seen", &[("u unread", t3("seen", Op::MarkUnread))]);
+        assert_keys(&items, "kept", &[("p unpin", t3("kept", Op::Unpin))]);
+        assert_keys(&items, "later", &[("z wake", t3("later", Op::Unsnooze))]);
+        assert_keys(
+            &items,
+            "finished",
+            &[("s unsettle", t3("finished", Op::Unsettle))],
+        );
+    }
+
+    #[test]
+    fn the_footer_names_what_enter_does_on_a_section_header() {
+        let fixture = Fixture::new(NOW, &[("p1", "release notes", Status::Idle)])
+            .act("p1", Action::ToggleSettle);
+        let toggles = format!("{:?}", Effect::ToggleSection(Section::Settled));
+        for (open, hint) in [
+            (BTreeSet::new(), "enter expand"),
+            (BTreeSet::from([Section::Settled]), "enter collapse"),
         ] {
-            let mut picker = Picker::new(listed(&fixture), Some(focus), &open);
-            let (lines, _) = render(&mut picker, 140, 14);
-            assert!(lines[13].contains(expected), "{focus}: {}", lines[13]);
+            let mut picker = Picker::new(listed(&fixture), None, &open);
+            while picker.selected().is_some() {
+                press(&mut picker, KeyCode::Char('k'));
+            }
+            let (lines, _) = render(&mut picker, 200, 14);
+            assert!(lines[13].contains(hint), "{}", lines[13]);
+            assert_eq!(outcome(&mut picker, KeyCode::Enter), toggles);
         }
     }
 

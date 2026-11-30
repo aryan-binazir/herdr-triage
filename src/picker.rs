@@ -106,6 +106,27 @@ pub struct SnoozePrompt {
     shown_at: i64,
 }
 
+/// What one key does on the selected row, and what the footer calls it.
+struct Binding {
+    key: &'static str,
+    /// `None` leaves the key out of the footer: it only says why it does nothing here.
+    hint: Option<&'static str>,
+    press: Press,
+}
+
+enum Press {
+    Do(Effect),
+    Refuse(String),
+    Ask(Ask),
+}
+
+enum Ask {
+    Close,
+    Snooze,
+    Rename,
+    Forget,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Entry {
     Agent(usize),
@@ -315,12 +336,7 @@ impl Picker {
             return effect;
         }
         if key.code == KeyCode::Enter {
-            return match self.entries.get(self.selected) {
-                Some(Entry::Agent(i)) => self.open(*i),
-                Some(Entry::Section { .. }) if !self.filter.is_empty() => Effect::None,
-                Some(Entry::Section { section, .. }) => Effect::ToggleSection(*section),
-                None => Effect::None,
-            };
+            return self.press("enter", now, tz);
         }
         match self.mode {
             Mode::Navigate => self.navigate_key(key, ctrl, now, tz),
@@ -332,17 +348,6 @@ impl Picker {
     }
 
     fn navigate_key(&mut self, key: KeyEvent, ctrl: bool, now: i64, tz: &impl TimeZone) -> Effect {
-        if let Some(effect) = self.t3_key(key, ctrl, now, tz) {
-            return effect;
-        }
-        let apply = |picker: &Self, action| {
-            picker
-                .selected()
-                .map_or(Effect::None, |item| Effect::Apply {
-                    key: item.row.key.clone(),
-                    action,
-                })
-        };
         match key.code {
             KeyCode::Esc if !self.filter.is_empty() => self.set_filter(String::new()),
             KeyCode::Esc | KeyCode::Char('q') => return Effect::Close,
@@ -356,113 +361,167 @@ impl Picker {
                 return self
                     .agents_on_screen()
                     .get(row)
-                    .map_or(Effect::None, |&i| self.open(i));
+                    .map_or(Effect::None, |&i| Self::open(&self.items[i]).1);
             }
-            KeyCode::Char('s') => {
-                if let Some(item) = self.selected()
-                    && item.row.can_close_for_good()
-                {
-                    self.close = Some(ClosePrompt {
-                        key: item.row.key.clone(),
-                        label: item.row.label().to_owned(),
-                        seq: item.row.seq,
-                    });
-                    return Effect::None;
-                }
-                return apply(self, Action::ToggleSettle);
-            }
-            KeyCode::Char('u') => return apply(self, Action::ToggleUnread),
-            KeyCode::Char('p') => return apply(self, Action::TogglePin),
             KeyCode::Char('U') => return Effect::Undo,
-            KeyCode::Char('r') => {
-                if let Some(item) = self.selected() {
-                    self.rename = Some(RenamePrompt {
-                        key: item.row.key.clone(),
-                        pane_id: item.pane_id().map(str::to_owned),
-                        text: item.row.label().to_owned(),
-                    });
-                }
-            }
             KeyCode::Char('n') => self.new_agent = Some(self.prompt_for_new_agent()),
-            KeyCode::Char('D') => {
-                let Some(item) = self.selected() else {
-                    return Effect::None;
-                };
-                match item.row.refusal(Action::Forget) {
-                    Some(Refusal(why)) => self.notify(why),
-                    None => {
-                        self.forget = Some(ForgetPrompt {
-                            key: item.row.key.clone(),
-                            label: item.row.label().to_owned(),
-                        });
-                    }
-                }
-            }
-            KeyCode::Char('z') => {
-                let Some(item) = self.selected() else {
-                    return Effect::None;
-                };
-                if matches!(item.row.park, Some(Park::Snoozed { .. })) {
-                    return apply(self, Action::Wake);
-                }
-                if let Some(Refusal(why)) = item.row.refusal(Action::Snooze(now)) {
-                    self.notify(why);
-                    return Effect::None;
-                }
-                self.snooze = Some(SnoozePrompt {
-                    key: item.row.key.clone(),
-                    t3_thread: None,
-                    label: item.row.label().to_owned(),
-                    presets: snooze_presets(now, tz),
-                    shown_at: now,
-                });
-            }
+            KeyCode::Char(c) => return self.press(c.encode_utf8(&mut [0; 4]), now, tz),
             _ => {}
         }
         Effect::None
     }
 
-    fn t3_key(
-        &mut self,
-        key: KeyEvent,
-        ctrl: bool,
-        now: i64,
-        tz: &impl TimeZone,
-    ) -> Option<Effect> {
-        let item = self.selected()?;
-        let Target::T3 { thread, .. } = &item.target else {
-            return None;
+    /// The keys that act on the selected row or section header, in footer order.
+    fn bindings(&self) -> Vec<Binding> {
+        let bound = |key, hint, press| Binding {
+            key,
+            hint: Some(hint),
+            press,
         };
-        let thread = thread.clone();
-        let parked = item.row.park;
-        let op = match key.code {
-            KeyCode::Char('s') if parked == Some(Park::Settled) => T3Op::Unsettle,
-            KeyCode::Char('s') => T3Op::Settle,
-            KeyCode::Char('z') if matches!(parked, Some(Park::Snoozed { .. })) => T3Op::Unsnooze,
-            KeyCode::Char('z') => {
+        let refused = |key, why: &str| Binding {
+            key,
+            hint: None,
+            press: Press::Refuse(why.to_owned()),
+        };
+        let Some(item) = self.selected() else {
+            return match self.entries.get(self.selected) {
+                Some(&Entry::Section { section, .. }) if self.filter.is_empty() => {
+                    let hint = if self.open_sections.contains(&section) {
+                        "collapse"
+                    } else {
+                        "expand"
+                    };
+                    vec![bound(
+                        "enter",
+                        hint,
+                        Press::Do(Effect::ToggleSection(section)),
+                    )]
+                }
+                _ => Vec::new(),
+            };
+        };
+        let row = &item.row;
+        let t3 = match &item.target {
+            Target::T3 { thread, .. } => Some(thread),
+            Target::Pane(_) | Target::Closed => None,
+        };
+        let act = |op: T3Op, action: Action| {
+            Press::Do(match t3 {
+                Some(thread) => Effect::T3 {
+                    thread: thread.clone(),
+                    op,
+                },
+                None => Effect::Apply {
+                    key: row.key.clone(),
+                    action,
+                },
+            })
+        };
+        let settled = row.park == Some(Park::Settled);
+        let snoozed = matches!(row.park, Some(Park::Snoozed { .. }));
+        let unseen = row.display.unseen();
+        let (enter, opened) = Self::open(item);
+        vec![
+            bound("enter", enter, Press::Do(opened)),
+            bound(
+                "s",
+                if settled {
+                    "unsettle"
+                } else if row.settle_pending {
+                    "cancel settle"
+                } else {
+                    "settle"
+                },
+                if settled {
+                    act(T3Op::Unsettle, Action::ToggleSettle)
+                } else if t3.is_none() && row.can_close_for_good() {
+                    Press::Ask(Ask::Close)
+                } else {
+                    act(T3Op::Settle, Action::ToggleSettle)
+                },
+            ),
+            if snoozed {
+                bound("z", "wake", act(T3Op::Unsnooze, Action::Wake))
+            } else {
+                bound("z", "snooze", Press::Ask(Ask::Snooze))
+            },
+            if t3.is_some() && unseen {
+                refused("u", T3_READ)
+            } else {
+                bound(
+                    "u",
+                    if unseen { "read" } else { "unread" },
+                    act(T3Op::MarkUnread, Action::ToggleUnread),
+                )
+            },
+            if row.pinned {
+                bound("p", "unpin", act(T3Op::Unpin, Action::TogglePin))
+            } else {
+                bound("p", "pin", act(T3Op::Pin, Action::TogglePin))
+            },
+            if t3.is_some() {
+                refused("r", T3_ONLY)
+            } else {
+                bound("r", "rename", Press::Ask(Ask::Rename))
+            },
+            match row.refusal(Action::Forget) {
+                _ if t3.is_some() => refused("D", T3_ONLY),
+                Some(Refusal(why)) => refused("D", &why),
+                None => bound("D", "forget", Press::Ask(Ask::Forget)),
+            },
+        ]
+    }
+
+    /// What the footer offers for the selected row or section header, as `(key, what it does)`.
+    pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        self.bindings()
+            .into_iter()
+            .filter_map(|binding| Some((binding.key, binding.hint?)))
+            .collect()
+    }
+
+    fn press(&mut self, key: &str, now: i64, tz: &impl TimeZone) -> Effect {
+        let bound = self.bindings().into_iter().find(|b| b.key == key);
+        let ask = match bound.map(|binding| binding.press) {
+            Some(Press::Do(effect)) => return effect,
+            Some(Press::Refuse(why)) => {
+                self.notify(why);
+                return Effect::None;
+            }
+            Some(Press::Ask(ask)) => ask,
+            None => return Effect::None,
+        };
+        let Some(item) = self.selected() else {
+            return Effect::None;
+        };
+        let key = item.row.key.clone();
+        let label = item.row.label().to_owned();
+        match ask {
+            Ask::Close => {
+                let seq = item.row.seq;
+                self.close = Some(ClosePrompt { key, label, seq });
+            }
+            Ask::Snooze => {
+                let t3_thread = match &item.target {
+                    Target::T3 { thread, .. } => Some(thread.clone()),
+                    Target::Pane(_) | Target::Closed => None,
+                };
                 self.snooze = Some(SnoozePrompt {
-                    key: item.row.key.clone(),
-                    t3_thread: Some(thread),
-                    label: item.row.label().to_owned(),
+                    key,
+                    t3_thread,
+                    label,
                     presets: snooze_presets(now, tz),
                     shown_at: now,
                 });
-                return Some(Effect::None);
             }
-            KeyCode::Char('p') if !ctrl && item.row.pinned => T3Op::Unpin,
-            KeyCode::Char('p') if !ctrl => T3Op::Pin,
-            KeyCode::Char('u') if item.row.display.unseen() => {
-                self.notify(T3_READ.into());
-                return Some(Effect::None);
+            Ask::Rename => {
+                let pane_id = item.pane_id().map(str::to_owned);
+                let text = label;
+                self.rename = Some(RenamePrompt { key, pane_id, text });
             }
-            KeyCode::Char('u') => T3Op::MarkUnread,
-            KeyCode::Char('r' | 'D') => {
-                self.notify(T3_ONLY.into());
-                return Some(Effect::None);
-            }
-            _ => return None,
-        };
-        Some(Effect::T3 { thread, op })
+            Ask::Forget => self.forget = Some(ForgetPrompt { key, label }),
+        }
+        Effect::None
     }
 
     fn search_key(&mut self, key: KeyEvent, ctrl: bool) {
@@ -489,15 +548,18 @@ impl Picker {
         }
     }
 
-    fn open(&self, index: usize) -> Effect {
-        let item = &self.items[index];
+    /// What opening `item` is called and does.
+    fn open(item: &Item) -> (&'static str, Effect) {
         match &item.target {
-            Target::Pane(pane) => Effect::Focus(pane.clone()),
-            Target::Closed => Effect::Apply {
-                key: item.row.key.clone(),
-                action: Action::Reopen,
-            },
-            Target::T3 { link, .. } => Effect::OpenT3(link.clone()),
+            Target::Pane(pane) => ("focus", Effect::Focus(pane.clone())),
+            Target::Closed => (
+                "reopen",
+                Effect::Apply {
+                    key: item.row.key.clone(),
+                    action: Action::Reopen,
+                },
+            ),
+            Target::T3 { link, .. } => ("open in T3", Effect::OpenT3(link.clone())),
         }
     }
 
