@@ -1,5 +1,6 @@
 mod herdr;
 mod mcp;
+mod paths;
 mod picker;
 mod session;
 mod store;
@@ -85,13 +86,13 @@ fn run_picker() -> io::Result<()> {
         signal_hook::flag::register(signal, Arc::clone(&hung_up))?;
     }
     let mut session = Session::connect()?;
-    let focus = std::env::var("HERDR_TRIAGE_FOCUS").ok();
+    let focus = std::env::var(herdr::PICKER_FOCUS).ok();
     let pin_icon = session::pin_icon();
     let mut shown = Shown {
         herdr: session.view()?,
         t3: None,
     };
-    let t3 = t3::Worker::start(&store::state_root());
+    let t3 = t3::Worker::start(&paths::OF_PROCESS.state_root());
     let mut picker = Picker::new(shown.items(), focus.as_deref(), &shown.herdr.open_sections);
     picker.set_undo(shown.herdr.undo.clone());
 

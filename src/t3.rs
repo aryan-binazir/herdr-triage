@@ -3,7 +3,7 @@ mod db;
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
@@ -15,12 +15,6 @@ use crate::triage::{Display, Park, Row, Status, Thread};
 pub use client::{Client, Done};
 use db::FINISHED;
 
-fn home() -> Option<PathBuf> {
-    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-    set("T3CODE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| set("HOME").map(|home| PathBuf::from(home).join(".t3")))
-}
 pub use db::Reader;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

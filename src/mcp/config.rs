@@ -232,18 +232,8 @@ fn builtin(harness: &str) -> Harness {
 }
 
 pub fn path() -> Option<PathBuf> {
-    Some(xdg_config_home()?.join("herdr-triage").join("mcp.yaml"))
-}
-
-pub fn xdg_config_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join(".config"))
-                .filter(|dir| dir.is_absolute())
-        })
+    let home = crate::paths::OF_PROCESS.mcp_config_home()?;
+    Some(home.join("herdr-triage").join("mcp.yaml"))
 }
 
 pub fn write_template(path: &Path) {

@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 
 use crate::herdr::{self, Herdr};
 use crate::session::Session;
-use crate::store;
 use ops::{Call, Failure, LaunchArgs, Run, Tool};
 
 /// Revisions without JSON-RPC batches, which this server does not take.
@@ -61,7 +60,7 @@ pub fn link_for_clients() {
     let Ok(binary) = std::env::current_exe().and_then(fs::canonicalize) else {
         return;
     };
-    let link = store::state_root().join("herdr-triage");
+    let link = crate::paths::OF_PROCESS.state_root().join("herdr-triage");
     if fs::read_link(&link).is_ok_and(|target| target == binary) {
         return;
     }

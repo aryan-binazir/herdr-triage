@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TomlError, value};
 
-use super::{config, ops};
-use crate::store;
+use super::ops;
 
 const NAME: &str = "herdr";
 const CODEX_ENV_VARS: [&str; 2] = ["HERDR_PANE_ID", "HERDR_SOCKET_PATH"];
@@ -33,7 +32,8 @@ fn apps() -> Vec<App> {
     } else {
         let usual = home.as_ref().map(|home| home.join(".config"));
         let has_claude = |dir: &PathBuf| dir.join("Claude").is_dir();
-        config::xdg_config_home()
+        crate::paths::OF_PROCESS
+            .mcp_config_home()
             .into_iter()
             .chain(usual)
             .find(has_claude)
@@ -65,7 +65,7 @@ pub fn connect() -> Result<String, String> {
         };
         path.to_str().map(str::to_owned).ok_or_else(unusable)
     };
-    let state = store::state_root();
+    let state = crate::paths::OF_PROCESS.state_root();
     let state = std::path::absolute(&state).unwrap_or(state);
     let binary = state.join("herdr-triage");
     let links_to_this_binary = std::env::current_exe()
@@ -81,7 +81,7 @@ pub fn connect() -> Result<String, String> {
         command: text(&binary)?,
         env: vec![("HERDR_PLUGIN_STATE_DIR", text(&state)?)],
     };
-    if let Some(config) = config::xdg_config_home() {
+    if let Some(config) = crate::paths::OF_PROCESS.mcp_config_home() {
         server.env.push(("XDG_CONFIG_HOME", text(&config)?));
     }
 

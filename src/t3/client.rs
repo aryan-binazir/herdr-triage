@@ -81,7 +81,9 @@ fn other(message: impl Into<String>) -> io::Error {
 
 impl Client {
     pub fn from_env(state_root: &Path) -> Option<Self> {
-        super::home().map(|home| Self::new(home, state_root))
+        crate::paths::OF_PROCESS
+            .t3_home()
+            .map(|home| Self::new(home, state_root))
     }
 
     pub fn new(home: PathBuf, state_root: &Path) -> Self {
