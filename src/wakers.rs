@@ -36,8 +36,8 @@ pub fn wake_at(until: i64) -> io::Result<()> {
         let left = u64::try_from(until - now() + 1).unwrap_or(1);
         std::thread::sleep(Duration::from_secs(left.min(WALL_CLOCK_RECHECK_SECS)));
     }
-    let held = lock.unlink();
+    lock.unlink();
     let result = Session::connect().and_then(|mut session| session.sync());
-    drop(held);
+    drop(lock);
     result
 }
