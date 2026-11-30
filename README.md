@@ -186,7 +186,7 @@ time. It speaks MCP over stdin and stdout; there is no daemon, port or login. In
 | --- | --- |
 | `herdr_projects` | The projects open in Herdr, one per repository, with their workspaces and what a launch there starts |
 | `herdr_capabilities` | The agents it can launch and the models and efforts they default to |
-| `herdr_launch` | Start an agent in a new Git worktree (its own workspace) of a project open in Herdr, optionally with its first message |
+| `herdr_launch` | Start an agent in a new Git worktree (its own workspace) of a project open in Herdr or a local Git checkout, optionally with its first message |
 | `herdr_send` | Message an open thread's agent between turns |
 | `herdr_read` | The recent text on a thread's terminal |
 | `herdr_wait` | Wait until a thread's agent stops working |
@@ -371,14 +371,17 @@ missing that you turned the server off.
   takes your focus. Herdr decides where worktrees go (`~/.herdr/worktrees/<repository>/<branch>`
   unless you configured it otherwise), and the new workspace is named after the repository, so the
   picker shows the thread's title beside its project.
-- **The project** must be open in Herdr. It can be a workspace id, a path inside the repository
-  (Herdr resolves it with Git), or a repository name or workspace label; a name two projects
-  answer to is refused rather than guessed.
+- **The project** can be a workspace id, a repository name or workspace label of a project open in
+  Herdr, or a path inside a repository (Herdr resolves it with Git); a name two projects answer to
+  is refused rather than guessed. A path into a local Git checkout with no workspace open works
+  too: Herdr opens a workspace for the checkout alongside the new worktree's. Other tools take
+  only projects already open.
 - **A launch waits for the agent to come up**, usually a few seconds and at most 40. If its
   command exits instead, for example on a flag it does not know, the error carries what the pane
   printed.
-- **A repository Herdr has not been told to trust** is not launched into: Herdr's refusal is passed
-  on, and the server never grants that trust for you.
+- **Git's own checks on a repository still apply**: one Git refuses, such as a checkout owned by
+  another user, is not launched into. Herdr's refusal is passed on, and the server never asks Herdr
+  to trust a repository for you.
 - **An agent that stops at a dialog of its own** before taking input, such as trusting a new
   directory, is reported as launched but not ready, and the message is not sent. The server never
   answers an agent that is blocked on an approval or a question, and tells the calling agent to
