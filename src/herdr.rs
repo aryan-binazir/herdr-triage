@@ -16,6 +16,7 @@ use crate::triage::Status;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const WORKTREE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const PICKER_FOCUS: &str = "HERDR_TRIAGE_FOCUS";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Agent {
@@ -357,10 +358,11 @@ impl Herdr {
     pub fn open_picker(&mut self, focus_pane: Option<&str>) -> io::Result<()> {
         let mut env = Map::new();
         if let Some(pane) = focus_pane {
-            env.insert("HERDR_TRIAGE_FOCUS".into(), pane.into());
+            env.insert(PICKER_FOCUS.into(), pane.into());
         }
+        let plugin_id = crate::paths::OF_PROCESS.plugin_id();
         let params =
-            json!({"plugin_id": plugin_id(), "entrypoint": "picker", "focus": true, "env": env});
+            json!({"plugin_id": plugin_id, "entrypoint": "picker", "focus": true, "env": env});
         self.call("plugin.pane.open", &params).map(drop)
     }
 }
@@ -416,21 +418,10 @@ impl Worktrees {
     }
 }
 
-pub fn plugin_id() -> String {
-    std::env::var("HERDR_PLUGIN_ID").unwrap_or_else(|_| "ar.triage".into())
-}
-
 fn source() -> String {
-    format!("plugin:{}", plugin_id())
+    format!("plugin:{}", crate::paths::OF_PROCESS.plugin_id())
 }
 
 pub fn socket_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("HERDR_SOCKET_PATH") {
-        return path.into();
-    }
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .unwrap_or_default();
-    config.join("herdr").join("herdr.sock")
+    crate::paths::OF_PROCESS.socket_path()
 }

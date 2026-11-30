@@ -45,22 +45,6 @@ CREATE TABLE IF NOT EXISTS threads (
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
-pub fn state_root() -> PathBuf {
-    std::env::var_os("HERDR_PLUGIN_STATE_DIR").map_or_else(
-        || {
-            // An empty or relative XDG_STATE_HOME counts as unset, as the XDG spec says.
-            let state = std::env::var_os("XDG_STATE_HOME")
-                .map(PathBuf::from)
-                .filter(|dir| dir.is_absolute())
-                .unwrap_or_else(|| {
-                    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")
-                });
-            state.join("herdr/plugins/ar.triage")
-        },
-        PathBuf::from,
-    )
-}
-
 pub struct Store {
     dir: PathBuf,
 }
@@ -68,7 +52,7 @@ pub struct Store {
 impl Store {
     /// Herdr shares one plugin state directory across sessions.
     pub fn for_socket(socket: &Path) -> Self {
-        Self::at(state_root().join(format!(
+        Self::at(crate::paths::OF_PROCESS.state_root().join(format!(
             "{:016x}",
             fnv1a(socket.as_os_str().as_encoded_bytes())
         )))

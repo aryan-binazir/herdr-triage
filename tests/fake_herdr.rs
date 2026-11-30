@@ -439,6 +439,39 @@ fn hooks_keep_a_link_to_the_binary_where_mcp_clients_start_it() {
 }
 
 #[test]
+fn without_herdrs_own_variables_the_socket_and_state_are_found_through_xdg_and_home() {
+    let herdr = FakeHerdr::start(vec![agent("w1:p1", "idle", 3)]);
+    let dir = herdr.dir.path();
+    std::fs::create_dir_all(dir.join("xdg/herdr")).unwrap();
+    std::os::unix::fs::symlink(&herdr.socket, dir.join("xdg/herdr/herdr.sock")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_herdr-triage"))
+        .arg("sync")
+        .current_dir(dir)
+        .env_clear()
+        .env("HOME", dir.join("home"))
+        .env("XDG_CONFIG_HOME", "./xdg//.")
+        .env("XDG_STATE_HOME", "state")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert_eq!(herdr.take("pane.report_metadata").len(), 1);
+    assert!(!dir.join("state").exists());
+    let state = dir.join("home/.local/state/herdr/plugins/ar.triage");
+    assert!(state.join("herdr-triage").is_symlink());
+    let store_named_for_the_untidied_socket_path = state.join("b35c552054312c41");
+    assert!(
+        store_named_for_the_untidied_socket_path
+            .join("triage.sqlite3")
+            .is_file()
+    );
+}
+
+#[test]
 fn mcp_serves_a_client_over_stdio_and_leaves_a_settings_file_to_edit() {
     use std::io::Write;
     use std::process::Stdio;

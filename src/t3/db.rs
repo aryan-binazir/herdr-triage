@@ -42,7 +42,7 @@ pub struct Reader {
 
 impl Reader {
     pub fn from_env() -> Option<Self> {
-        super::home().map(Self::new)
+        crate::paths::OF_PROCESS.t3_home().map(Self::new)
     }
 
     pub fn new(home: PathBuf) -> Self {
