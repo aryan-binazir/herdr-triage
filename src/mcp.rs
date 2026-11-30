@@ -416,19 +416,31 @@ mod tests {
     fn the_tool_listing_a_client_reads_is_the_recorded_one_to_the_byte() {
         let mut rig = rig(vec![], None);
         let listed = rig.request("tools/list", json!({}));
-        let recorded: Value = serde_json::from_str(include_str!("mcp/tools_list.json")).unwrap();
-        assert_eq!(listed["result"].to_string(), recorded.to_string());
+        let mut read = serde_json::to_string_pretty(&listed["result"]).unwrap();
+        read.push('\n');
+        assert_eq!(read, include_str!("mcp/tools_list.json"));
+    }
+
+    fn names_serde_takes(said: &str) -> Vec<&str> {
+        let (_, taken) = said.split_once(", ").unwrap();
+        let mut names: Vec<&str> = taken.split('`').skip(1).step_by(2).collect();
+        names.sort_unstable();
+        names
     }
 
     #[test]
     fn every_tool_takes_the_arguments_it_lists_and_no_others() {
         let mut rig = rig(vec![], None);
         let listed = rig.request("tools/list", json!({}));
-        let sample = |property: &Value| match property["type"].as_str().unwrap() {
-            "string" => property["enum"].get(0).cloned().unwrap_or(json!("x")),
-            "integer" => json!(1),
-            "boolean" => json!(true),
-            other => panic!("no sample for a {other}"),
+        let samples = [
+            ("string", json!("x")),
+            ("integer", json!(1)),
+            ("boolean", json!(true)),
+        ];
+        let sample = |property: &Value| {
+            let of_its_type = |(kind, _): &&(&str, Value)| property["type"] == *kind;
+            let (_, plain) = samples.iter().find(of_its_type).unwrap();
+            property["enum"].get(0).unwrap_or(plain).clone()
         };
         for tool in listed["result"]["tools"].as_array().unwrap() {
             let name = tool["name"].as_str().unwrap();
@@ -471,8 +483,9 @@ mod tests {
             let refused = |rig: &mut Rig, arguments: Value, why: &str| {
                 let error = rig.failure(name, arguments.clone());
                 assert_eq!(error["code"], "invalid_arguments", "{name} {arguments}");
-                let said = error["message"].as_str().unwrap();
+                let said = error["message"].as_str().unwrap().to_owned();
                 assert!(said.contains(why), "{name} {arguments}: {said}");
+                said
             };
             for required in required_only.as_object().unwrap().keys() {
                 let mut without = required_only.clone();
@@ -481,14 +494,49 @@ mod tests {
             }
             let mut with_another = required_only.clone();
             with_another["not_listed"] = json!(1);
-            refused(&mut rig, with_another, "unknown field `not_listed`");
-            for property in every.as_object().unwrap().keys() {
-                let mut mistyped = every.clone();
-                mistyped[property] = json!([]);
-                refused(&mut rig, mistyped, "invalid type");
+            let said = refused(&mut rig, with_another, "unknown field `not_listed`");
+            let mut listed: Vec<&str> = every
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            listed.sort_unstable();
+            assert_eq!(names_serde_takes(&said), listed, "{name}: {said}");
+            for (property, described) in schema["properties"].as_object().unwrap() {
+                let of_another_type = samples
+                    .iter()
+                    .filter(|(kind, _)| described["type"] != *kind);
+                for (_, wrong) in of_another_type.chain([&("array", json!([]))]) {
+                    let mut mistyped = every.clone();
+                    mistyped[property] = wrong.clone();
+                    refused(&mut rig, mistyped, "invalid type");
+                }
             }
         }
         assert!(rig.worktrees().is_empty());
+    }
+
+    #[test]
+    fn organize_takes_exactly_the_actions_it_lists() {
+        let mut rig = rig(vec![], None);
+        let listed = rig.request("tools/list", json!({}));
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        let organize = tools.iter().find(|tool| tool["name"] == "herdr_organize");
+        let actions = &organize.unwrap()["inputSchema"]["properties"]["action"]["enum"];
+        let mut actions: Vec<&str> = actions
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        actions.sort_unstable();
+        let error = rig.failure("herdr_organize", json!({"action": "not_listed"}));
+        assert_eq!(error["code"], "invalid_arguments");
+        assert_eq!(
+            names_serde_takes(error["message"].as_str().unwrap()),
+            actions
+        );
     }
 
     #[test]

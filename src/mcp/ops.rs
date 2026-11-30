@@ -306,10 +306,6 @@ pub enum Run {
     Launch(fn(&mut Call, &LaunchArgs, Duration) -> Done),
 }
 
-fn thread_id() -> Value {
-    json!({"type": "string", "description": "A thread id from herdr_threads or herdr_launch, or its pane id."})
-}
-
 pub fn tools() -> Vec<Tool> {
     let mut tools = starting_tools();
     tools.extend(thread_tools());
@@ -362,7 +358,7 @@ fn starting_tools() -> Vec<Tool> {
 }
 
 fn thread_tools() -> Vec<Tool> {
-    let thread = thread_id();
+    let thread = json!({"type": "string", "description": "A thread id from herdr_threads or herdr_launch, or its pane id."});
     vec![
         Tool {
             name: "herdr_send",
