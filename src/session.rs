@@ -15,7 +15,7 @@ use crate::picker::{Item, NewAgent, Target};
 use crate::store::Store;
 use crate::triage::{
     self, Action, After, CLOSED_FOR_GOOD, Close, Closing, Observed, Rank, Reconciled, Refusal,
-    ReopenPlan, Row, Section, SessionRef, State, Thread, UNTITLED,
+    ReopenPlan, Reopening, Row, Section, SessionRef, State, Thread, UNTITLED,
 };
 use crate::wakers;
 
@@ -457,17 +457,17 @@ impl Session {
         self.locked(|held, state| {
             let now = held.now();
             let herdr = &mut *held.herdr;
-            if let Some(pane) = state.launched_reopen(plan, &herdr.server_generation(), now)
-                && Some(pane.as_str()) != launch.focus
-                && herdr.focus_pane(&pane).is_ok()
-            {
-                return Ok(());
-            }
-            if !state.awaits_reopen(plan) {
-                return match herdr.agents()?.iter().find(|a| a.key() == plan.key()) {
-                    Some(agent) => herdr.focus(&agent.pane_id),
-                    None => Ok(()),
-                };
+            let generation = herdr.server_generation();
+            let focus_pane = |pane: &str| herdr.focus_pane(pane).is_ok();
+            match state.confirm_reopen(plan, launch.focus, &generation, now, focus_pane) {
+                Reopening::Focused => return Ok(()),
+                Reopening::FindAgent => {
+                    return match herdr.agents()?.iter().find(|a| a.key() == plan.key()) {
+                        Some(agent) => herdr.focus(&agent.pane_id),
+                        None => Ok(()),
+                    };
+                }
+                Reopening::Launch => {}
             }
             let pane = herdr.create_tab(launch.workspace, cwd, focus)?;
             let launched = match launch.session_to_report {
@@ -1059,6 +1059,84 @@ mod tests {
             1,
             "a pending tab Herdr can no longer focus is launched again"
         );
+    }
+
+    /// A closed thread whose pending reopen sits in a tab Herdr no longer has, with `meanwhile`
+    /// landing in the store after the next reopen is planned and before it holds the lock.
+    fn reopen_overtaken(
+        background: bool,
+        meanwhile: impl FnOnce(&mut State) + Send + 'static,
+    ) -> (FakeHerdr, Session) {
+        let fake = two_resumable_agents();
+        let (mut session, _) = connect(&fake);
+        if background {
+            session = session.in_background();
+        }
+        session.act(KEY, Action::ToggleSettle).unwrap();
+        session.act(KEY, Action::Reopen).unwrap();
+        fake.take("tab.create");
+        let probe = if background { "pane.get" } else { "pane.focus" };
+        let (other, mut meanwhile) = (store(&fake), Some(meanwhile));
+        fake.on(probe, move |agents| {
+            if let Some(meanwhile) = meanwhile.take() {
+                agents.push(resumable_agent("w1:p1", "idle", 9));
+                other.transact(meanwhile).unwrap();
+            }
+        });
+        fake.fail(probe);
+        (fake, session)
+    }
+
+    fn another_reopen_started(pane: &'static str) -> impl FnOnce(&mut State) + Send + 'static {
+        move |state| state.records.get_mut(KEY).unwrap().reopen_pane = Some(pane.into())
+    }
+
+    fn came_back(state: &mut State) {
+        state.records.get_mut(KEY).unwrap().live = true;
+    }
+
+    #[test]
+    fn a_reopen_goes_to_the_thread_that_came_back_meanwhile_instead_of_launching() {
+        let (fake, mut session) = reopen_overtaken(false, came_back);
+        assert_eq!(session.act(KEY, Action::Reopen).unwrap(), Outcome::Reopened);
+        assert_eq!(fake.take("agent.focus"), [json!({"target": "w1:p1"})]);
+        assert!(fake.take("tab.create").is_empty());
+    }
+
+    #[test]
+    fn a_reopen_launches_when_the_tab_another_reopen_started_meanwhile_is_gone_too() {
+        let (fake, mut session) = reopen_overtaken(false, another_reopen_started("w1:p77"));
+        assert_eq!(session.act(KEY, Action::Reopen).unwrap(), Outcome::Reopened);
+        assert_eq!(fake.take("pane.focus").len(), 2);
+        assert_eq!(fake.take("tab.create").len(), 1);
+    }
+
+    /// Today's behaviour, not the intent: a background reopen should leave focus alone.
+    #[test]
+    fn a_background_reopen_overtaken_meanwhile_takes_focus() {
+        let (fake, mut session) = reopen_overtaken(true, another_reopen_started("w1:p77"));
+        assert_eq!(session.act(KEY, Action::Reopen).unwrap(), Outcome::Reopened);
+        assert_eq!(fake.take("pane.focus"), [json!({"pane_id": "w1:p77"})]);
+        assert!(fake.take("tab.create").is_empty());
+
+        let (fake, mut session) = reopen_overtaken(true, came_back);
+        assert_eq!(session.act(KEY, Action::Reopen).unwrap(), Outcome::Reopened);
+        assert_eq!(fake.take("agent.focus"), [json!({"target": "w1:p1"})]);
+        assert!(fake.take("tab.create").is_empty());
+    }
+
+    #[test]
+    fn a_background_reopen_leaves_a_pending_tab_unfocused() {
+        let fake = two_resumable_agents();
+        let (session, _) = connect(&fake);
+        let mut session = session.in_background();
+        session.act(KEY, Action::ToggleSettle).unwrap();
+        session.act(KEY, Action::Reopen).unwrap();
+        fake.take("tab.create");
+        assert_eq!(session.act(KEY, Action::Reopen).unwrap(), Outcome::Reopened);
+        assert_eq!(fake.take("pane.get"), [json!({"pane_id": "w1:p91"})]);
+        assert!(fake.take("pane.focus").is_empty());
+        assert!(fake.take("tab.create").is_empty());
     }
 
     #[test]

@@ -563,6 +563,17 @@ pub enum Closing {
     Skip,
 }
 
+/// What became of a planned reopen by the time the store lock is held, from `State::confirm_reopen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reopening {
+    /// The tab another reopen started took the focus: nothing to launch.
+    Focused,
+    /// The thread is live again, or known under another key: focus its agent if Herdr lists one.
+    FindAgent,
+    /// Launch it, then report the tab's pane with `State::report_reopen`.
+    Launch,
+}
+
 /// Resuming a closed thread's session. `ReopenPlan::launch` says how on the current server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReopenPlan {
@@ -1071,20 +1082,26 @@ impl State {
         }
     }
 
-    pub fn awaits_reopen(&self, plan: &ReopenPlan) -> bool {
-        self.records
-            .get(&plan.key)
-            .is_some_and(|record| !record.live)
-    }
-
-    pub fn launched_reopen(&self, plan: &ReopenPlan, generation: &str, now: i64) -> Option<String> {
-        let record = self.records.get(&plan.key)?;
-        let recent = record
-            .reopen_at
-            .is_some_and(|at| now - at < REOPEN_PENDING_SECS);
-        (recent && record.reopen_generation.as_deref() == Some(generation))
-            .then(|| record.reopen_pane.clone())
-            .flatten()
+    /// Decides, under the store lock, whether a planned reopen still has to launch. `tried` is
+    /// the pending tab the caller already found gone; `focus` says whether Herdr focused a tab.
+    pub fn confirm_reopen(
+        &self,
+        plan: &ReopenPlan,
+        tried: Option<&str>,
+        generation: &str,
+        now: i64,
+        focus: impl FnOnce(&str) -> bool,
+    ) -> Reopening {
+        let record = self.records.get(&plan.key);
+        let started_since = record
+            .filter(|record| record.reopen_generation.as_deref() == Some(generation))
+            .and_then(|record| record.pending_reopen(now))
+            .filter(|pane| Some(*pane) != tried);
+        match (started_since, record) {
+            (Some(pane), _) if focus(pane) => Reopening::Focused,
+            (_, Some(record)) if !record.live => Reopening::Launch,
+            _ => Reopening::FindAgent,
+        }
     }
 
     /// Decides, under the store lock, whether an intended close may still happen.
@@ -1488,21 +1505,26 @@ impl State {
     }
 }
 
+impl Record {
+    /// The tab a reopen started moments ago, on the server of `reopen_generation`.
+    fn pending_reopen(&self, now: i64) -> Option<&str> {
+        self.reopen_pane.as_deref().filter(|_| {
+            self.reopen_at
+                .is_some_and(|at| now - at < REOPEN_PENDING_SECS)
+        })
+    }
+}
+
 fn reopen_plan(key: &str, record: &Record, now: i64) -> Result<After, Refusal> {
     let argv = record
         .thread
         .resume_argv()
         .ok_or_else(|| Refusal("this thread has no session to resume".into()))?;
-    let pending_pane = record.reopen_pane.clone().filter(|_| {
-        record
-            .reopen_at
-            .is_some_and(|at| now - at < REOPEN_PENDING_SECS)
-    });
     Ok(After::Reopen(Box::new(ReopenPlan {
         key: key.to_owned(),
         argv,
         thread: record.thread.clone(),
-        pending_pane,
+        pending_pane: record.pending_reopen(now).map(str::to_owned),
         pending_generation: record.reopen_generation.clone(),
     })))
 }
@@ -3195,15 +3217,17 @@ mod tests {
         assert_eq!(shown(&state, &a), (Display::Idle, None));
     }
 
+    fn reopening(state: &State, plan: &ReopenPlan, now: i64) -> Reopening {
+        state.confirm_reopen(plan, None, GEN, now, |_| true)
+    }
+
     #[test]
     fn a_reopen_plan_is_stale_once_its_thread_was_adopted_under_a_new_session() {
         let kept = resumable("a", Status::Idle, 4);
         let mut state = State::default();
         closed_settled(&mut state, &kept);
-        let Ok(After::Reopen(plan)) = state.apply("a", None, Action::Reopen, NOW + 20) else {
-            panic!("a reopen")
-        };
-        assert!(state.awaits_reopen(&plan));
+        let plan = reopen(&mut state, "a", NOW + 20);
+        assert_eq!(reopening(&state, &plan, NOW + 20), Reopening::Launch);
         state.report_reopen(&plan, "pane-new", GEN, NOW + 20);
         let resumed = Observed {
             pane_id: "pane-new".into(),
@@ -3211,27 +3235,66 @@ mod tests {
         };
         state.reconcile(GEN, std::slice::from_ref(&resumed), NOW + 21);
         assert!(state.records.contains_key("b") && !state.records.contains_key("a"));
-        assert!(
-            !state.awaits_reopen(&plan),
+        assert_eq!(
+            reopening(&state, &plan, NOW + 21),
+            Reopening::FindAgent,
             "adopted under its new session: launch nothing"
         );
     }
 
     #[test]
-    fn a_reopen_already_launched_is_found_under_the_lock() {
+    fn a_reopen_of_a_thread_that_came_back_launches_nothing() {
+        let a = resumable("a", Status::Idle, 4);
+        let mut state = State::default();
+        closed_settled(&mut state, &a);
+        let plan = reopen(&mut state, "a", NOW + 20);
+        state.reconcile(GEN, std::slice::from_ref(&a), NOW + 21);
+        assert_eq!(reopening(&state, &plan, NOW + 21), Reopening::FindAgent);
+
+        state.report_reopen(&plan, "pane-late", GEN, NOW + 21);
+        assert_eq!(reopening(&state, &plan, NOW + 21), Reopening::Focused);
+        let tab_gone = state.confirm_reopen(&plan, None, GEN, NOW + 21, |_| false);
+        assert_eq!(tab_gone, Reopening::FindAgent);
+    }
+
+    #[test]
+    fn a_reopen_another_reopen_overtook_focuses_its_tab_on_this_server_for_a_minute() {
         let kept = resumable("a", Status::Idle, 4);
         let mut state = State::default();
         closed_settled(&mut state, &kept);
-        let Ok(After::Reopen(plan)) = state.apply("a", None, Action::Reopen, NOW) else {
-            panic!("a reopen")
-        };
-        assert_eq!(state.launched_reopen(&plan, GEN, NOW), None);
+        let plan = reopen(&mut state, "a", NOW);
         state.report_reopen(&plan, "pane-new", GEN, NOW);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let confirm = |tried, generation, now, focused| {
+            state.confirm_reopen(&plan, tried, generation, now, |pane| {
+                asked.borrow_mut().push(pane.to_owned());
+                focused
+            })
+        };
+
+        assert_eq!(confirm(None, GEN, NOW + 5, true), Reopening::Focused);
+        let last = NOW + REOPEN_PENDING_SECS - 1;
+        assert_eq!(confirm(None, GEN, last, true), Reopening::Focused);
         assert_eq!(
-            state.launched_reopen(&plan, GEN, NOW + 5),
-            Some("pane-new".into())
+            confirm(None, GEN, NOW + 5, false),
+            Reopening::Launch,
+            "Herdr no longer has the tab"
         );
-        assert_eq!(state.launched_reopen(&plan, "g2", NOW + 5), None);
+        assert_eq!(*asked.borrow(), ["pane-new", "pane-new", "pane-new"]);
+
+        let late = NOW + REOPEN_PENDING_SECS;
+        assert_eq!(confirm(None, GEN, late, true), Reopening::Launch);
+        assert_eq!(
+            confirm(None, "g2", NOW + 5, true),
+            Reopening::Launch,
+            "pane ids are reused across servers"
+        );
+        assert_eq!(
+            confirm(Some("pane-new"), GEN, NOW + 5, true),
+            Reopening::Launch,
+            "the caller already found that tab gone"
+        );
+        assert_eq!(asked.borrow().len(), 3, "only a pending tab is tried");
     }
 
     #[test]
