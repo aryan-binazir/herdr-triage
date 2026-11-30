@@ -106,6 +106,7 @@ impl Store {
         }
     }
 
+    /// Removes the lock files of passed deadlines that no sleeper still holds.
     pub fn prune_wake_locks(&self, now: i64) {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
@@ -117,9 +118,9 @@ impl Store {
                 .and_then(|name| name.strip_prefix("wake-"))
                 .and_then(|name| name.strip_suffix(".lock"))
                 .and_then(|deadline| deadline.parse::<i64>().ok())
-                .is_some_and(|deadline| deadline < now);
-            if expired {
-                let _ = fs::remove_file(entry.path());
+                .filter(|&deadline| deadline < now);
+            if let Some(Ok(Some(lock))) = expired.map(|deadline| self.try_wake_lock(deadline)) {
+                lock.unlink();
             }
         }
     }
@@ -202,11 +203,17 @@ pub struct WakeLock {
 }
 
 impl WakeLock {
-    /// Removes the lock file, if it can, so a new sleeper may claim the deadline. The returned
-    /// file is still locked: sleepers that opened it before the removal stay shut out.
-    pub fn unlink(self) -> fs::File {
-        let _ = fs::remove_file(self.path);
-        self.file
+    /// Removes the lock file, if it can, so a new sleeper may claim the deadline. The claim stays
+    /// held until dropped: sleepers that opened the file before the removal stay shut out.
+    pub fn unlink(&self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// A child spawned meanwhile shares the file until it execs, so closing alone may not release it.
+impl Drop for WakeLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
     }
 }
 
@@ -864,14 +871,14 @@ mod tests {
         let path = dir.path().join("wake-100.lock");
         let lock = store.try_wake_lock(100).unwrap().unwrap();
         let earlier_opener = OpenOptions::new().write(true).open(&path).unwrap();
-        let held = lock.unlink();
+        lock.unlink();
         assert!(!path.exists());
         assert!(store.try_wake_lock(100).unwrap().is_some());
         assert!(matches!(
             earlier_opener.try_lock(),
             Err(fs::TryLockError::WouldBlock)
         ));
-        drop(held);
+        drop(lock);
         earlier_opener.try_lock().unwrap();
     }
 
@@ -885,6 +892,27 @@ mod tests {
         store.prune_wake_locks(100);
         let left = |until: i64| dir.path().join(format!("wake-{until}.lock")).exists();
         assert_eq!([left(99), left(100), left(101)], [false, true, true]);
+    }
+
+    #[test]
+    fn pruning_leaves_a_held_wake_lock_so_no_second_sleeper_claims_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().to_owned());
+        let _sleeper = store.try_wake_lock(99).unwrap().unwrap();
+        store.prune_wake_locks(100);
+        assert!(dir.path().join("wake-99.lock").exists());
+        assert!(store.try_wake_lock(99).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_dropped_wake_lock_is_free_even_while_a_spawning_child_shares_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().to_owned());
+        let lock = store.try_wake_lock(100).unwrap().unwrap();
+        let inherited = lock.file.try_clone().unwrap();
+        drop(lock);
+        assert!(store.try_wake_lock(100).unwrap().is_some());
+        drop(inherited);
     }
 
     #[test]
