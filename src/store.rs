@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::triage::{Park, Record, Section, SessionRef, State, Thread, Unread};
 
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS threads (
@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS threads (
     title TEXT,
     launched_by TEXT,
     settle_requested TEXT,
-    close_requested TEXT
+    close_requested TEXT,
+    seq_changed_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
@@ -236,6 +237,7 @@ const LATER_COLUMNS: &[(&str, &str)] = &[
     ("launched_by", "TEXT"),
     ("settle_requested", "TEXT"),
     ("close_requested", "TEXT"),
+    ("seq_changed_at", "INTEGER"),
 ];
 
 fn add_missing_columns(connection: &Connection) -> rusqlite::Result<()> {
@@ -267,7 +269,7 @@ fn load(tx: &Transaction) -> rusqlite::Result<State> {
          changed_at, touched_at, live, ended, missing_since, label, agent, cwd, \
          workspace_id, workspace_label, session_source, session_kind, session_value, \
          reopen_pane, reopen_at, reopen_generation, restored_at, title, launched_by, \
-         settle_requested, close_requested FROM threads",
+         settle_requested, close_requested, seq_changed_at FROM threads",
     )?;
     let rows = threads.query_map([], |row| {
         let park = match (row.get::<_, Option<String>>(2)?.as_deref(), row.get(3)?) {
@@ -318,6 +320,7 @@ fn load(tx: &Transaction) -> rusqlite::Result<State> {
             launched_by: row.get(26)?,
             settle_requested: row.get(27)?,
             close_requested: row.get(28)?,
+            seq_changed_at: row.get(29)?,
         };
         Ok((row.get::<_, String>(0)?, record))
     })?;
@@ -378,9 +381,9 @@ fn save(tx: &Transaction, state: &State, before: &State) -> rusqlite::Result<()>
          last_seq, changed_at, touched_at, live, ended, missing_since, last_status, label, agent, \
          cwd, workspace_id, workspace_label, session_source, session_kind, session_value, \
          reopen_pane, reopen_at, reopen_generation, restored_at, title, launched_by, settle_requested, \
-         close_requested) \
+         close_requested, seq_changed_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'unknown', ?14, ?15, ?16, ?17, \
-         ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
+         ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
     )?;
     for (key, r) in &state.records {
         if before.records.get(key) == Some(r) {
@@ -427,6 +430,7 @@ fn save(tx: &Transaction, state: &State, before: &State) -> rusqlite::Result<()>
             r.launched_by,
             r.settle_requested,
             r.close_requested,
+            r.seq_changed_at,
         ])?;
     }
     if before.open_sections != state.open_sections {
@@ -494,6 +498,7 @@ mod tests {
             generation: "g1".into(),
             last_seq: 9,
             changed_at: Some(1_000),
+            seq_changed_at: Some(1_010),
             touched_at: 1_100,
             live: false,
             ended: true,
@@ -694,15 +699,19 @@ mod tests {
         .unwrap();
         let written = raw_row(&old);
         let store = Store::at(dir.path().to_owned());
+        let from_v0_2_6 = Record {
+            seq_changed_at: None,
+            ..record()
+        };
         assert_eq!(
             store.transact(|s| s.records["k"].clone()).unwrap(),
-            record()
+            from_v0_2_6
         );
         store
             .transact(|s| s.records.get_mut("k").unwrap().title = None)
             .unwrap();
         store
-            .transact(|s| s.records.insert("k".into(), record()))
+            .transact(|s| s.records.insert("k".into(), from_v0_2_6))
             .unwrap();
         let mut rewritten = raw_row(&old);
         assert_eq!(

@@ -1181,7 +1181,7 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_herdr_restored_after_a_restart_reads_as_changed_when_it_came_back() {
+    fn a_counter_that_moves_while_herdr_restores_an_agent_gets_its_own_time() {
         let mut rig = rig(vec![resumable("w1:p1", "working", 40)], None);
         rig.threads();
         let db = rusqlite::Connection::open(rig.fake.state_dir().join("triage.sqlite3")).unwrap();
@@ -1190,15 +1190,61 @@ mod tests {
         let changed_at = |rig: &mut Rig| {
             let row = &rig.threads()[0];
             let at = DateTime::parse_from_rfc3339(row["changed_at"].as_str().unwrap());
-            (at.unwrap().timestamp(), row["state_change_seq"].clone())
+            at.unwrap().timestamp()
         };
-
         rig.clock.store(NOW + 3_600, Ordering::Relaxed);
         rig.fake.agents.lock().unwrap()[0]["state_change_seq"] = json!(1);
-        assert_eq!(changed_at(&mut rig), (NOW + 3_600, json!(1)));
-        rig.clock.store(NOW + 3_700, Ordering::Relaxed);
+        assert_eq!(changed_at(&mut rig), NOW + 3_600);
+        rig.clock.store(NOW + 3_605, Ordering::Relaxed);
         rig.fake.agents.lock().unwrap()[0]["state_change_seq"] = json!(2);
-        assert_eq!(changed_at(&mut rig), (NOW + 3_700, json!(2)));
+        assert_eq!(
+            changed_at(&mut rig),
+            NOW + 3_605,
+            "inside the restore window too"
+        );
+        rig.clock.store(NOW + 3_700, Ordering::Relaxed);
+        assert_eq!(changed_at(&mut rig), NOW + 3_605, "nothing moved since");
+
+        db.execute(
+            "UPDATE threads SET seq_changed_at = NULL, changed_at = ?1",
+            [NOW - 60],
+        )
+        .unwrap();
+        assert_eq!(
+            changed_at(&mut rig),
+            NOW - 60,
+            "a thread from before this release falls back to its last change"
+        );
+    }
+
+    #[test]
+    fn a_settle_queued_on_the_callers_own_pane_never_closes_it() {
+        for (caller, closed) in [(None, 1), (Some("w1:p1"), 0)] {
+            let mut rig = rig(
+                vec![
+                    resumable("w1:p1", "working", 3),
+                    resumable("w1:p2", "idle", 4),
+                ],
+                caller,
+            );
+            rig.threads();
+            let db =
+                rusqlite::Connection::open(rig.fake.state_dir().join("triage.sqlite3")).unwrap();
+            db.execute(
+                "UPDATE threads SET settle_requested = 't-w1:p1' WHERE key = ?1",
+                [key("w1:p1")],
+            )
+            .unwrap();
+            {
+                let mut agents = rig.fake.agents.lock().unwrap();
+                agents[0]["agent_status"] = json!("idle");
+                agents[0]["state_change_seq"] = json!(4);
+            }
+            let listed = rig.threads();
+            let own = listed.iter().find(|row| row["pane_id"] == "w1:p1");
+            assert_eq!(own.unwrap()["parked"], "settled", "{caller:?}");
+            assert_eq!(rig.fake.take("pane.close").len(), closed, "{caller:?}");
+        }
     }
 
     #[test]

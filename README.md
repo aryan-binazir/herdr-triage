@@ -298,16 +298,16 @@ Every thread row, here and in the tools, carries two fields to compare between p
 - `state_change_seq`: Herdr's counter of the agent's state changes; for a closed thread, the last
   one seen. It starts again when the Herdr server restarts, so look for a different value, not a
   higher one.
-- `changed_at`: when herdr-triage first saw that counter move, or saw Herdr bring the agent back
-  after a restart, as an RFC 3339 time to the second; null if it never has. The plugin's hooks
-  look on every status change and every call looks too, so it trails the change by moments when
-  the plugin runs in that Herdr session, and by up to a poll when it does not.
+- `changed_at`: when herdr-triage last saw that counter take a new value, restarts and reopens
+  included, as an RFC 3339 time to the second. For a thread it has not seen change since this
+  version, it is the last change the picker recorded, and null if there is none. The plugin's
+  hooks look on every status change and every call looks too, so it trails the change by moments
+  when the plugin runs in that Herdr session, and by up to a poll when it does not.
 
 A poll is a snapshot: states an agent passes through between two polls are not seen, only where
 it ended up. A thread's id changes once, when its agent reports its session, and a settled thread
-drops out unless `--include-settled` is given. Like every call to Herdr, it waits on Herdr's
-socket, so a watcher should run it under a timeout (`timeout 20 "$server" threads --json`) in
-case Herdr stops answering.
+drops out unless `--include-settled` is given. A Herdr that stops answering fails the call within
+seconds rather than leaving it waiting.
 
 ### What it launches
 
@@ -400,6 +400,9 @@ missing that you turned the server off.
   one leaves its pane open, so an agent cannot close the pane it is running in. Reopening leaves
   focus alone: it starts a tab in the background only when neither another reopen's tab nor the
   thread itself is already back. `undo` takes back the last change whoever made it, yours included.
+  A settle queued in the picker on the pane the caller runs in still settles the thread when its
+  turn ends, but these calls leave that pane open; a sidebar they could not update does not fail
+  them, and the plugin's hooks report it.
 - **A thread launched into a worktree stays open when settled**, because its pane is the only one
   in its workspace. It leaves the list; closing the workspace and removing the worktree are yours
   to do.

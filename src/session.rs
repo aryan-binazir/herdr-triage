@@ -30,6 +30,8 @@ pub struct Session {
     clock: Box<Clock>,
     waker: Box<dyn FnMut(i64) -> io::Result<()>>,
     focus_reopened: bool,
+    serves_tool_caller: bool,
+    callers_pane: Option<String>,
 }
 
 pub struct View {
@@ -60,6 +62,8 @@ struct Snapshot {
     open_sections: BTreeSet<Section>,
     undo: Option<(&'static str, String)>,
     wake_failed: Option<String>,
+    /// Whether the sidebar took this snapshot; a tool caller's session goes on without it.
+    published: io::Result<()>,
 }
 
 type Synced<R> = io::Result<(Snapshot, R)>;
@@ -88,11 +92,22 @@ impl Session {
             clock: Box::new(clock),
             waker: Box::new(waker),
             focus_reopened: true,
+            serves_tool_caller: false,
+            callers_pane: None,
         }
     }
 
     pub fn in_background(mut self) -> Self {
         self.focus_reopened = false;
+        self
+    }
+
+    /// A session serving the MCP server's caller, which runs in `pane` when inside Herdr: it never
+    /// closes that pane, whatever queued its close, and a sidebar it could not update does not fail
+    /// what it was asked. The `sync` hook still reports the sidebar.
+    pub fn for_tool_caller(mut self, pane: Option<String>) -> Self {
+        self.serves_tool_caller = true;
+        self.callers_pane = pane;
         self
     }
 
@@ -133,7 +148,7 @@ impl Session {
                 Some(key)
             };
             if let Some(synced) = self.sync_once(false, false, stamp)? {
-                let served = self.serve_sync_requests();
+                let served = self.serve_sync_requests(!self.serves_tool_caller);
                 let (_, key) = synced?;
                 served?;
                 return Ok(key);
@@ -152,7 +167,7 @@ impl Session {
     /// sync already running leaves it a request to sync again and exits instead of waiting.
     pub fn sync(&mut self) -> io::Result<()> {
         self.store.request_sync()?;
-        self.serve_sync_requests()
+        self.serve_sync_requests(true)
     }
 
     /// After a Herdr restart nothing remembers the snoozes' wake timers, so all of them start again.
@@ -296,7 +311,7 @@ impl Session {
                 self.reopen(&snapshot, &plan).map(|()| Outcome::Reopened)
             }
         };
-        let served = self.serve_sync_requests();
+        let served = self.serve_sync_requests(!self.serves_tool_caller);
         let outcome = outcome?;
         served?;
         Ok(outcome)
@@ -311,19 +326,26 @@ impl Session {
             .sync_once(true, fetch_tabs, edit)
             .and_then(|synced| synced.ok_or_else(|| io::Error::other("the store was busy")))
             .and_then(|synced| synced);
-        let served = self.serve_sync_requests();
-        let synced = synced?;
+        let served = self.serve_sync_requests(!self.serves_tool_caller);
+        let (mut snapshot, edited) = synced?;
         served?;
-        Ok(synced)
+        if !self.serves_tool_caller {
+            std::mem::replace(&mut snapshot.published, Ok(()))?;
+        }
+        Ok((snapshot, edited))
     }
 
-    fn serve_sync_requests(&mut self) -> io::Result<()> {
+    fn serve_sync_requests(&mut self, sidebar_counts: bool) -> io::Result<()> {
         let mut failure = None;
         while self.store.sync_requested() {
             match self.sync_once(false, false, |_, _, _| ())? {
                 None => break,
                 Some(Err(error)) => drop(failure.get_or_insert(error)),
-                Some(Ok(_)) => {}
+                Some(Ok((snapshot, ()))) => {
+                    if let (true, Err(error)) = (sidebar_counts, snapshot.published) {
+                        failure.get_or_insert(error);
+                    }
+                }
             }
         }
         failure.map_or(Ok(()), Err)
@@ -408,6 +430,9 @@ impl Session {
     }
 
     fn close_session(&mut self, close: &Close) -> io::Result<Option<String>> {
+        if self.callers_pane.as_deref() == Some(close.pane_id()) {
+            return Ok(Some("kept open: it is the pane you are running in".into()));
+        }
         let closing_alone = self.store.close_lock()?;
         let closing = self.locked(|held, state| {
             let generation = held.herdr.server_generation();
@@ -536,6 +561,7 @@ fn sync_locked<R>(
     let rows = state.ordered(&observed);
     let published = publish(held.herdr, &agents, &rows, now);
     let snapshot = Snapshot {
+        published,
         agents,
         workspaces,
         tabs,
@@ -544,7 +570,7 @@ fn sync_locked<R>(
         undo: state.undo_summary(),
         wake_failed: None,
     };
-    (reconciled, published.map(|()| (snapshot, edited)))
+    (reconciled, Ok((snapshot, edited)))
 }
 
 struct HerdrView {
@@ -2140,7 +2166,7 @@ mod tests {
             park,
             pinned: false,
             changed_at: None,
-            restored_at: None,
+            seq_changed_at: None,
             status: triage::Status::Idle,
             settle_pending: false,
             close_pending: false,

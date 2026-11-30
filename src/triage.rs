@@ -125,6 +125,9 @@ pub struct Record {
     pub last_seq: u64,
     #[serde(default)]
     pub changed_at: Option<i64>,
+    /// When the change counter last took a new value; until then, `changed_at` stands in for it.
+    #[serde(default)]
+    pub seq_changed_at: Option<i64>,
     #[serde(default, alias = "last_seen")]
     pub touched_at: i64,
     #[serde(default = "live_by_default")]
@@ -163,6 +166,14 @@ impl Record {
     }
 
     /// Herdr relaunches restored agents after a restart; their churn then is not new activity.
+    /// A restarted Herdr or a reopened agent starts its counter again, which is a change too.
+    fn take_seq(&mut self, seq: u64, now: i64) {
+        if seq != self.last_seq {
+            self.seq_changed_at = Some(now);
+        }
+        self.last_seq = seq;
+    }
+
     fn restoring(&self, now: i64) -> bool {
         self.restored_at
             .is_some_and(|at| now - at < RESTORE_SETTLE_SECS)
@@ -541,6 +552,10 @@ pub struct Close {
 }
 
 impl Close {
+    pub fn pane_id(&self) -> &str {
+        &self.pane_id
+    }
+
     fn of(agent: &Observed, park: Park) -> Self {
         Self {
             key: agent.key.clone(),
@@ -638,8 +653,8 @@ pub struct Row {
     pub park: Option<Park>,
     pub pinned: bool,
     pub changed_at: Option<i64>,
-    /// When Herdr last restored the agent after a restart, which leaves `changed_at` alone.
-    pub restored_at: Option<i64>,
+    /// When the change counter last took a new value; `changed_at` is the picker's recency.
+    pub seq_changed_at: Option<i64>,
     pub status: Status,
     pub settle_pending: bool,
     pub close_pending: bool,
@@ -940,7 +955,7 @@ impl State {
                 }
                 record.changed_at = Some(now);
             }
-            record.last_seq = agent.seq;
+            record.take_seq(agent.seq, now);
             record.thread = agent.thread.clone();
             record.live = true;
             record.ended = false;
@@ -1463,7 +1478,7 @@ impl State {
                 park: record.and_then(|r| r.park),
                 pinned: record.is_some_and(|r| r.pinned),
                 changed_at: record.and_then(|r| r.changed_at),
-                restored_at: record.and_then(|r| r.restored_at),
+                seq_changed_at: record.and_then(|r| r.seq_changed_at),
                 status: agent.status,
                 settle_pending: record.is_some_and(|r| r.settle_requested.is_some()),
                 close_pending: record.is_some_and(|r| r.close_requested.is_some()),
@@ -1485,7 +1500,7 @@ impl State {
                 park: record.park,
                 pinned: record.pinned,
                 changed_at: record.changed_at,
-                restored_at: record.restored_at,
+                seq_changed_at: record.seq_changed_at,
                 status: Status::Unknown,
                 settle_pending: false,
                 close_pending: false,

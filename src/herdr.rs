@@ -139,7 +139,7 @@ impl Herdr {
     }
 
     pub fn at(path: &Path) -> io::Result<Self> {
-        UnixStream::connect(path)?;
+        connect(path, TIMEOUT)?;
         Ok(Self {
             path: path.to_owned(),
             next_id: 0,
@@ -191,7 +191,7 @@ impl Herdr {
         let id = format!("triage-{}", self.next_id);
         let request = json!({"id": id, "method": method, "params": params});
         // Herdr answers one request per connection, then closes it.
-        let mut stream = UnixStream::connect(&self.path)?;
+        let mut stream = connect(&self.path, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         let mut bytes = serde_json::to_vec(&request).map_err(io::Error::other)?;
@@ -365,6 +365,20 @@ impl Herdr {
             json!({"plugin_id": plugin_id, "entrypoint": "picker", "focus": true, "env": env});
         self.call("plugin.pane.open", &params).map(drop)
     }
+}
+
+/// A Herdr that stops accepting connections fills its socket's backlog, where `connect` waits for
+/// ever; the waiting thread is left behind once the time is up.
+fn connect(path: &Path, within: Duration) -> io::Result<UnixStream> {
+    let (sent, connected) = std::sync::mpsc::channel();
+    let path = path.to_owned();
+    std::thread::spawn(move || sent.send(UnixStream::connect(path)));
+    connected.recv_timeout(within).unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("Herdr accepted no connection within {within:?}"),
+        ))
+    })
 }
 
 fn refusal(method: &str, refused: &Refused) -> io::Error {

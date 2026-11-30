@@ -1151,3 +1151,68 @@ fn the_threads_feed_checks_its_flags_before_writing_settings_and_survives_a_clos
     let output = reader.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
 }
+
+#[test]
+fn the_threads_feed_answers_even_when_the_sidebar_cannot_be_updated() {
+    let herdr = FakeHerdr::start(vec![agent("w1:p1", "idle", 3)]);
+    herdr.fail("agent.view.set");
+    let printed = herdr.run(&["threads", "--json"]);
+    let fed: Value = serde_json::from_slice(&printed.stdout).unwrap();
+    assert_eq!(fed["threads"][0]["pane_id"], "w1:p1");
+    let hook = herdr.command(&["sync"]).output().unwrap();
+    assert!(!hook.status.success(), "the hook still reports it");
+}
+
+#[test]
+fn the_threads_feed_gives_up_on_a_herdr_that_accepts_no_connection() {
+    use nix::sys::socket::{AddressFamily, Backlog, SockFlag, SockType, UnixAddr};
+
+    let herdr = FakeHerdr::start(vec![]);
+    let socket = herdr.dir.path().join("stuck.sock");
+    let listener = nix::sys::socket::socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::empty(),
+        None,
+    )
+    .unwrap();
+    nix::sys::socket::bind(
+        std::os::fd::AsRawFd::as_raw_fd(&listener),
+        &UnixAddr::new(&socket).unwrap(),
+    )
+    .unwrap();
+    nix::sys::socket::listen(&listener, Backlog::new(0).unwrap()).unwrap();
+    let queued: Vec<_> = (0..2)
+        .map_while(|_| {
+            let (sender, received) = std::sync::mpsc::channel();
+            let path = socket.clone();
+            std::thread::spawn(move || {
+                let _ = sender.send(std::os::unix::net::UnixStream::connect(path));
+            });
+            received
+                .recv_timeout(std::time::Duration::from_millis(500))
+                .ok()
+        })
+        .collect();
+    assert!(!queued.is_empty(), "the backlog never filled");
+
+    let mut feed = herdr
+        .command(&["threads", "--json"])
+        .env("HERDR_SOCKET_PATH", &socket)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    while feed.try_wait().unwrap().is_none() {
+        if started.elapsed() > std::time::Duration::from_secs(15) {
+            feed.kill().unwrap();
+            panic!("the feed waited on a Herdr that accepts nothing");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let output = feed.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains(socket.to_str().unwrap()), "{said}");
+}
