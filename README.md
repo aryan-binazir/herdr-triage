@@ -364,8 +364,9 @@ missing that you turned the server off.
 - **Triage follows the rules above**, with one difference: the caller names the state it wants, so
   settling a settled thread changes nothing where the picker's key would unsettle it. Settling or
   snoozing can close an agent's pane; settling a working or blocked agent is refused and snoozing
-  one leaves its pane open, so an agent cannot close the pane it is running in. Reopening starts a
-  tab in the background. `undo` takes back the last change whoever made it, yours included.
+  one leaves its pane open, so an agent cannot close the pane it is running in. Reopening leaves
+  focus alone: it starts a tab in the background only when neither another reopen's tab nor the
+  thread itself is already back. `undo` takes back the last change whoever made it, yours included.
 - **A thread launched into a worktree stays open when settled**, because its pane is the only one
   in its workspace. It leaves the list; closing the workspace and removing the worktree are yours
   to do.
