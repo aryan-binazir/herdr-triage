@@ -264,7 +264,7 @@ impl Picker {
                 Prompt::NewAgent(prompt) => self.new_agent_key(prompt, key, ctrl),
                 Prompt::Rename(prompt) => self.rename_key(prompt, key, ctrl),
                 Prompt::Forget(prompt) => match key.code {
-                    KeyCode::Char('y') => Effect::Apply {
+                    KeyCode::Char('y') if key.modifiers.is_empty() => Effect::Apply {
                         key: prompt.key,
                         action: Action::Forget,
                     },
@@ -1380,7 +1380,7 @@ mod tests {
     }
 
     #[test]
-    fn a_modified_y_answers_forget_but_not_close() {
+    fn a_modified_y_answers_neither_close_nor_forget() {
         let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
         let mut sessionless = items();
         for item in &mut sessionless {
@@ -1394,13 +1394,8 @@ mod tests {
         let mut picker = Picker::new(with_closed(), None, &closed_sections());
         press(&mut picker, KeyCode::Char('j'));
         press(&mut picker, KeyCode::Char('D'));
-        assert_eq!(
-            picker.key(ctrl_y, NOW, &chrono::Utc),
-            Effect::Apply {
-                key: "k-p2".into(),
-                action: Action::Forget
-            }
-        );
+        assert_eq!(picker.key(ctrl_y, NOW, &chrono::Utc), Effect::None);
+        assert!(picker.prompt().is_none());
     }
 
     #[test]
