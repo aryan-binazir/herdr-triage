@@ -1340,7 +1340,14 @@ mod tests {
         assert_keys(
             &items,
             "settling",
-            &[(key('s'), Some("cancel settle"), cancels)],
+            &[
+                (key('s'), Some("cancel settle"), cancels),
+                (
+                    key('u'),
+                    None,
+                    Pressed::Says("can't mark unread a working agent"),
+                ),
+            ],
         );
         assert_keys(
             &items,
@@ -1356,7 +1363,6 @@ mod tests {
                     None,
                     Pressed::Says("can't mark unread a blocked agent"),
                 ),
-                (key('z'), Some("snooze"), Pressed::Asks("snooze")),
             ],
         );
         assert_keys(
