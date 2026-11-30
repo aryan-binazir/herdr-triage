@@ -921,6 +921,45 @@ impl Item {
             })
             .collect()
     }
+
+    pub(crate) fn t3_shelf(now: i64) -> Vec<Item> {
+        let thread = |id: &str| crate::t3::T3Thread {
+            id: id.into(),
+            project_id: "p".into(),
+            title: id.into(),
+            status: "completed".into(),
+            provider: "codex".into(),
+            settled: false,
+            snoozed_until: None,
+            pinned: false,
+            unseen: false,
+            updated_at: now - 60,
+        };
+        let snapshot = crate::t3::Snapshot {
+            environment_id: "env".into(),
+            projects: std::collections::BTreeMap::new(),
+            threads: vec![
+                crate::t3::T3Thread {
+                    unseen: true,
+                    ..thread("t3-done")
+                },
+                thread("t3-seen"),
+                crate::t3::T3Thread {
+                    pinned: true,
+                    ..thread("t3-pinned")
+                },
+                crate::t3::T3Thread {
+                    snoozed_until: Some(now + 600),
+                    ..thread("t3-snoozed")
+                },
+                crate::t3::T3Thread {
+                    settled: true,
+                    ..thread("t3-settled")
+                },
+            ],
+        };
+        crate::t3::items(&snapshot, now)
+    }
 }
 
 pub fn combine(herdr: Vec<Item>, t3: Vec<Item>) -> Vec<Item> {
@@ -1871,40 +1910,12 @@ mod tests {
         }
     }
 
-    fn t3_shelf() -> Vec<Item> {
-        let thread = |id: &str, status: &str, unseen: bool| crate::t3::T3Thread {
-            unseen,
-            ..t3_thread(id, status)
-        };
-        let snapshot = crate::t3::Snapshot {
-            environment_id: "env".into(),
-            projects: std::collections::BTreeMap::new(),
-            threads: vec![
-                thread("t3-done", "completed", true),
-                thread("t3-seen", "completed", false),
-                crate::t3::T3Thread {
-                    pinned: true,
-                    ..thread("t3-pinned", "completed", false)
-                },
-                crate::t3::T3Thread {
-                    snoozed_until: Some(NOW + 600),
-                    ..thread("t3-snoozed", "completed", false)
-                },
-                crate::t3::T3Thread {
-                    settled: true,
-                    ..thread("t3-settled", "completed", false)
-                },
-            ],
-        };
-        crate::t3::items(&snapshot, NOW)
-    }
-
     #[test]
     fn triage_keys_on_a_t3_thread_send_t3_its_own_commands() {
         use crate::t3::Op;
         let mut sections = closed_sections();
         sections.extend([Section::Snoozed, Section::Settled]);
-        let mut picker = Picker::new(t3_shelf(), None, &sections);
+        let mut picker = Picker::new(Item::t3_shelf(NOW), None, &sections);
         select(&mut picker, "t3-done");
         assert_eq!(
             press(&mut picker, KeyCode::Char('s')),
@@ -1951,7 +1962,7 @@ mod tests {
 
     #[test]
     fn rename_and_forget_stay_with_t3_and_undo_stays_with_herdr() {
-        let mut picker = Picker::new(t3_shelf(), None, &closed_sections());
+        let mut picker = Picker::new(Item::t3_shelf(NOW), None, &closed_sections());
         select(&mut picker, "t3-done");
         for key in ['r', 'D'] {
             assert_eq!(

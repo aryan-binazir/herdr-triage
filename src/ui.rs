@@ -1389,76 +1389,41 @@ mod tests {
     #[test]
     fn the_footer_names_what_each_key_does_on_a_t3_row() {
         use crate::t3::Op;
-        let thread = |id: &str| crate::t3::T3Thread {
-            id: id.into(),
-            project_id: "p".into(),
-            title: id.into(),
-            status: "completed".into(),
-            provider: "codex".into(),
-            settled: false,
-            snoozed_until: None,
-            pinned: false,
-            unseen: false,
-            updated_at: NOW - 120,
-        };
-        let snapshot = crate::t3::Snapshot {
-            environment_id: "env".into(),
-            projects: std::collections::BTreeMap::new(),
-            threads: vec![
-                crate::t3::T3Thread {
-                    unseen: true,
-                    ..thread("unseen")
-                },
-                thread("seen"),
-                crate::t3::T3Thread {
-                    pinned: true,
-                    ..thread("pinned")
-                },
-                crate::t3::T3Thread {
-                    snoozed_until: Some(NOW + 600),
-                    ..thread("snoozed")
-                },
-                crate::t3::T3Thread {
-                    settled: true,
-                    ..thread("settled")
-                },
-            ],
-        };
-        let items = crate::t3::items(&snapshot, NOW);
+        let items = Item::t3_shelf(NOW);
         let t3 = |thread: &str, op: Op| {
             let thread = thread.to_owned();
             Pressed::Does(Effect::T3 { thread, op })
         };
         let key = KeyCode::Char;
-        let opens = Effect::OpenT3("t3code://threads/env/unseen".into());
+        let opens = Effect::OpenT3("t3code://threads/env/t3-done".into());
         let t3_only = "rename or forget T3 threads in T3";
         assert_keys(
             &items,
-            "unseen",
+            "t3-done",
             &[
                 (KeyCode::Enter, Some("open in T3"), Pressed::Does(opens)),
-                (key('s'), Some("settle"), t3("unseen", Op::Settle)),
+                (key('s'), Some("settle"), t3("t3-done", Op::Settle)),
                 (key('z'), Some("snooze"), Pressed::Asks("snooze")),
                 (
                     key('u'),
                     None,
                     Pressed::Says("T3 marks a thread read when you open it"),
                 ),
-                (key('p'), Some("pin"), t3("unseen", Op::Pin)),
+                (key('p'), Some("pin"), t3("t3-done", Op::Pin)),
                 (key('r'), None, Pressed::Says(t3_only)),
                 (key('D'), None, Pressed::Says(t3_only)),
             ],
         );
-        let unread = t3("seen", Op::MarkUnread);
-        assert_keys(&items, "seen", &[(key('u'), Some("unread"), unread)]);
-        let unpins = t3("pinned", Op::Unpin);
-        assert_keys(&items, "pinned", &[(key('p'), Some("unpin"), unpins)]);
-        let wakes = t3("snoozed", Op::Unsnooze);
-        assert_keys(&items, "snoozed", &[(key('z'), Some("wake"), wakes)]);
-        let unsettles = t3("settled", Op::Unsettle);
+        let unread = t3("t3-seen", Op::MarkUnread);
+        assert_keys(&items, "t3-seen", &[(key('u'), Some("unread"), unread)]);
+        let unpins = t3("t3-pinned", Op::Unpin);
+        assert_keys(&items, "t3-pinned", &[(key('p'), Some("unpin"), unpins)]);
+        let wakes = t3("t3-snoozed", Op::Unsnooze);
+        assert_keys(&items, "t3-snoozed", &[(key('z'), Some("wake"), wakes)]);
+        let unsettles = t3("t3-settled", Op::Unsettle);
         assert_keys(
             &items,
-            "settled",
+            "t3-settled",
             &[(key('s'), Some("unsettle"), unsettles)],
         );
     }
