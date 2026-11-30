@@ -286,12 +286,12 @@ impl Herdr {
             .map(drop)
     }
 
-    /// Where the pane once known as `pane_id` is now, if it is still open.
-    pub fn pane_now(&mut self, pane_id: &str) -> io::Result<Option<String>> {
+    /// The terminal in the pane known as `pane_id`, wherever it has moved since, if still open.
+    pub fn terminal_of(&mut self, pane_id: &str) -> io::Result<Option<String>> {
         let found = self.request("pane.get", &json!({"pane_id": pane_id}), TIMEOUT)?;
         Ok(found
             .ok()
-            .and_then(|found| found["pane"]["pane_id"].as_str().map(str::to_owned)))
+            .and_then(|found| found["pane"]["terminal_id"].as_str().map(str::to_owned)))
     }
 
     pub fn has_pane(&mut self, pane_id: &str) -> io::Result<bool> {

@@ -1212,6 +1212,18 @@ mod tests {
             NOW + 3_800,
             "a new server is a change even at the same count"
         );
+        db.execute(
+            "UPDATE threads SET last_seq = 5, changed_at = ?1",
+            [NOW + 3_890],
+        )
+        .unwrap();
+        rig.fake.agents.lock().unwrap()[0]["state_change_seq"] = json!(5);
+        rig.clock.store(NOW + 3_900, Ordering::Relaxed);
+        assert_eq!(
+            changed_at(&mut rig),
+            NOW + 3_890,
+            "a binary from before seq_changes saw the change first"
+        );
 
         db.execute("DELETE FROM seq_changes", []).unwrap();
         db.execute("UPDATE threads SET changed_at = ?1", [NOW - 60])
@@ -1251,6 +1263,36 @@ mod tests {
             assert_eq!(own.unwrap()["parked"], "settled", "{caller:?}");
             assert_eq!(rig.fake.take("pane.close").len(), closed, "{caller:?}");
         }
+    }
+
+    #[test]
+    fn the_callers_pane_is_spared_when_herdr_moves_it_in_the_middle_of_a_call() {
+        let mut rig = rig(
+            vec![
+                resumable("w1:p1", "working", 3),
+                resumable("w1:p2", "idle", 4),
+            ],
+            Some("w1:p1"),
+        );
+        rig.threads();
+        let db = rusqlite::Connection::open(rig.fake.state_dir().join("triage.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE threads SET settle_requested = 't-w1:p1' WHERE key = ?1",
+            [key("w1:p1")],
+        )
+        .unwrap();
+        {
+            let mut agents = rig.fake.agents.lock().unwrap();
+            agents[0]["agent_status"] = json!("idle");
+            agents[0]["state_change_seq"] = json!(4);
+        }
+        let moved = rig.fake.moved.clone();
+        rig.fake.on("agent.view.set", move |agents| {
+            agents[0]["pane_id"] = json!("w1:p9");
+            moved.lock().unwrap().insert("w1:p1".into(), "w1:p9".into());
+        });
+        rig.threads();
+        assert!(rig.fake.take("pane.close").is_empty());
     }
 
     #[test]

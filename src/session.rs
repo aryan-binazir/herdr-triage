@@ -431,9 +431,9 @@ impl Session {
 
     fn close_session(&mut self, close: &Close) -> io::Result<Option<String>> {
         if let Some(pane) = &self.callers_pane {
-            // A pane moved to another workspace takes a new id; Herdr still answers to the old one.
-            let now_at = self.herdr.pane_now(pane)?;
-            if now_at.as_deref() == Some(close.pane_id()) {
+            // A pane moved to another workspace takes a new id, and Herdr still answers to the old
+            // one, so the caller is known by its terminal.
+            if self.herdr.terminal_of(pane)?.as_deref() == Some(close.terminal_id()) {
                 return Ok(Some("kept open: it is the pane you are running in".into()));
             }
         }

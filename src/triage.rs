@@ -125,7 +125,8 @@ pub struct Record {
     pub last_seq: u64,
     #[serde(default)]
     pub changed_at: Option<i64>,
-    /// When the change counter last took a new value; until then, `changed_at` stands in for it.
+    /// When the change counter last took a new value, which reaches past `changed_at` when Herdr
+    /// restores or restarts; kept apart from `threads` rows, which older binaries rewrite whole.
     #[serde(default)]
     pub seq_changed_at: Option<i64>,
     #[serde(default, alias = "last_seen")]
@@ -552,8 +553,8 @@ pub struct Close {
 }
 
 impl Close {
-    pub fn pane_id(&self) -> &str {
-        &self.pane_id
+    pub fn terminal_id(&self) -> &str {
+        &self.terminal_id
     }
 
     fn of(agent: &Observed, park: Park) -> Self {
@@ -653,7 +654,8 @@ pub struct Row {
     pub park: Option<Park>,
     pub pinned: bool,
     pub changed_at: Option<i64>,
-    /// When the change counter last took a new value; `changed_at` is the picker's recency.
+    /// When the change counter last took a new value. `changed_at`, the picker's recency, moves
+    /// with it, and alone where a binary from before this saw the change.
     pub seq_changed_at: Option<i64>,
     pub status: Status,
     pub settle_pending: bool,

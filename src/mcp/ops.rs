@@ -286,7 +286,7 @@ impl Threads {
             "cwd": row.thread.cwd,
             "mine": self.mine(item),
             "state_change_seq": row.seq,
-            "changed_at": row.seq_changed_at.or(row.changed_at).map(rfc3339),
+            "changed_at": row.seq_changed_at.max(row.changed_at).map(rfc3339),
         })
     }
 }
