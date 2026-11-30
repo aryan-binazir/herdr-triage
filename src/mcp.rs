@@ -106,6 +106,58 @@ fn switched_off_in(settings: Option<&Path>) -> String {
     format!("`enabled: false`{file}")
 }
 
+const FEED_USAGE: &str =
+    "usage: herdr-triage threads --json [--mine] [--include-settled] [--limit N]";
+
+/// `herdr-triage threads --json`: `herdr_threads`'s answer, for a watcher that polls without an
+/// MCP session. It obeys the same settings file and off switch as the server.
+pub fn threads_feed(env: &Env, flags: &[String]) -> io::Result<()> {
+    let arguments = feed_arguments(flags).ok_or_else(|| io::Error::other(FEED_USAGE))?;
+    let listed = enabled_config(env)
+        .and_then(|config| ops::threads_tool(&mut Call::open(env, "cli", &config)?, arguments));
+    match listed {
+        Ok(listed) => {
+            println!("{listed}");
+            Ok(())
+        }
+        Err(failure) => Err(io::Error::other(format!(
+            "{}: {}",
+            failure.code, failure.message
+        ))),
+    }
+}
+
+fn feed_arguments(flags: &[String]) -> Option<Value> {
+    let mut arguments = json!({});
+    let mut json = false;
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "--json" => json = true,
+            "--mine" => arguments["mine"] = json!(true),
+            "--include-settled" => arguments["include_settled"] = json!(true),
+            "--limit" => arguments["limit"] = json!(flags.next()?.parse::<u64>().ok()?),
+            _ => return None,
+        }
+    }
+    json.then_some(arguments)
+}
+
+fn enabled_config(env: &Env) -> Result<config::Config, Failure> {
+    let config = ops::config(env)?;
+    if !config.enabled {
+        return Err(Failure::new(
+            "disabled",
+            format!(
+                "The user turned this server off on this machine ({}). Tell them so; do \
+                 not look for another way to do it.",
+                switched_off_in(env.config.as_deref())
+            ),
+        ));
+    }
+    Ok(config)
+}
+
 struct Server {
     env: Env,
     client: String,
@@ -119,17 +171,7 @@ impl Server {
     }
 
     fn call(&mut self, run: Run, arguments: Value) -> Result<Value, Failure> {
-        let config = ops::config(&self.env)?;
-        if !config.enabled {
-            return Err(Failure::new(
-                "disabled",
-                format!(
-                    "The user turned this server off on this machine ({}). Tell them so; do \
-                     not look for another way to do it.",
-                    switched_off_in(self.env.config.as_deref())
-                ),
-            ));
-        }
+        let config = enabled_config(&self.env)?;
         let who = format!("{}:{}", self.client, self.instance);
         let run = match run {
             Run::Plain(run) => return run(&mut Call::open(&self.env, &who, &config)?, arguments),
@@ -1105,6 +1147,30 @@ mod tests {
         let waited = rig.ok("herdr_wait", json!({"thread": "w1:p1"}));
         assert_eq!(waited["timed_out"], false);
         assert!(waited["next"].as_str().unwrap().contains("ask the user"));
+    }
+
+    #[test]
+    fn every_thread_answer_carries_herdrs_change_counter_and_when_triage_saw_it_move() {
+        let mut rig = rig(vec![resumable("w1:p1", "working", 3)], None);
+        let listed = &rig.threads()[0];
+        assert_eq!(listed["state_change_seq"], 3);
+        let seen = DateTime::parse_from_rfc3339(listed["changed_at"].as_str().unwrap());
+        assert_eq!(seen.unwrap().timestamp(), NOW);
+
+        {
+            let mut agents = rig.fake.agents.lock().unwrap();
+            agents[0]["agent_status"] = json!("done");
+            agents[0]["state_change_seq"] = json!(4);
+        }
+        let read = rig.ok("herdr_read", json!({"thread": "w1:p1"}));
+        let waited = rig.ok("herdr_wait", json!({"thread": "w1:p1"}));
+        for answer in [&read, &waited] {
+            assert_eq!(
+                (&answer["state"], &answer["state_change_seq"]),
+                (&json!("done"), &json!(4))
+            );
+            assert_eq!(answer["changed_at"], listed["changed_at"]);
+        }
     }
 
     #[test]

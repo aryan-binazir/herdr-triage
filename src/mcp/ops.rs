@@ -101,11 +101,18 @@ struct Caller {
 
 impl<'a> Call<'a> {
     pub fn open(env: &'a Env, client: &'a str, config: &'a Config) -> Result<Self, Failure> {
+        let herdr = Herdr::at(&env.socket).map_err(|error| {
+            let at = env.socket.display();
+            Failure::new(
+                "herdr_unavailable",
+                format!("can't reach Herdr at {at}: {error}"),
+            )
+        })?;
         Ok(Self {
             env,
             client,
             config,
-            herdr: Herdr::at(&env.socket)?,
+            herdr,
             session: (env.session)()?,
             caller: None,
         })
@@ -278,6 +285,8 @@ impl Threads {
             "where": item.location,
             "cwd": row.thread.cwd,
             "mine": self.mine(item),
+            "state_change_seq": row.seq,
+            "changed_at": row.changed_at.map(rfc3339),
         })
     }
 }
@@ -400,7 +409,7 @@ fn thread_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_threads",
             title: "List agent threads",
-            description: "Agent threads in Herdr with their triage state, the ones you launched (`mine`) first. Settled threads are left out unless asked for.",
+            description: "Agent threads in Herdr with their triage state, the ones you launched (`mine`) first. Settled threads are left out unless asked for. `state_change_seq` is Herdr's counter for the agent's state changes and `changed_at` the time triage last saw it move: compare them between calls to see what changed.",
             properties: json!({
                 "project": {"type": "string", "description": "Only this project's threads."},
                 "mine": {"type": "boolean", "description": "Only threads you launched."},
@@ -1109,7 +1118,7 @@ fn wait_tool(call: &mut Call, arguments: Value) -> Done {
     Ok(result)
 }
 
-fn threads_tool(call: &mut Call, arguments: Value) -> Done {
+pub fn threads_tool(call: &mut Call, arguments: Value) -> Done {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Args {

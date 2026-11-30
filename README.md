@@ -278,6 +278,35 @@ starts, so it shows the change, either way, after a restart. Set it back to `tru
 line, to turn the server on again. It is a switch for you, not a lock against an agent that can
 edit your files.
 
+### A feed for a watcher
+
+A program that polls, rather than a model, can read the same thread rows without an MCP session:
+
+```sh
+"$server" threads --json [--mine] [--include-settled] [--limit N]   # $server: see "Connect a client"
+```
+
+It prints `herdr_threads`'s answer as one line of JSON, `{"threads": [...], "more": N}`, and the
+flags are its arguments (50 rows by default; `more` counts the rest). Like the server, it follows
+`HERDR_SOCKET_PATH`, `HERDR_PANE_ID` (`--mine` then means threads launched from that pane), the
+plugin state directory and the off switch above. When it cannot answer, it prints nothing on
+stdout, says why on stderr (`herdr_unavailable: can't reach Herdr at <socket>: ...` when Herdr is
+not running) and exits with status 1.
+
+Every thread row, here and in the tools, carries two fields to compare between polls:
+
+- `state_change_seq`: Herdr's counter of the agent's state changes; for a closed thread, the last
+  one seen. It starts again when the Herdr server restarts, so look for a different value, not a
+  higher one.
+- `changed_at`: when herdr-triage first saw that counter move, as an RFC 3339 time to the second.
+  The plugin's hooks look on every status change and every call looks too, so it trails the
+  change by moments when the plugin runs in that Herdr session, and by up to a poll when it
+  does not.
+
+A poll is a snapshot: a turn that starts and ends between two polls shows only as a new counter.
+A thread's id changes once, when its agent reports its session, and a settled thread drops out
+unless `--include-settled` is given.
+
 ### What it launches
 
 `~/.config/herdr-triage/mcp.yaml` (under `$XDG_CONFIG_HOME` if set to an absolute path, on Linux

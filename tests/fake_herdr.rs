@@ -15,8 +15,30 @@ impl FakeHerdr {
             .env("HERDR_SOCKET_PATH", &self.socket)
             .env("HERDR_PLUGIN_ID", "ar.triage")
             .env("HERDR_PLUGIN_STATE_DIR", self.state_dir())
-            .env("HERDR_PLUGIN_CONFIG_DIR", self.dir.path().join("config"));
+            .env("HERDR_PLUGIN_CONFIG_DIR", self.dir.path().join("config"))
+            .env("XDG_CONFIG_HOME", self.dir.path().join("xdg"))
+            .env_remove("HERDR_PANE_ID");
         command
+    }
+
+    /// One `tools/call` to `herdr-triage mcp`, as a client in no pane would make it.
+    fn mcp_tool(&self, name: &str, arguments: &Value) -> Value {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let mut server = self
+            .command(&["mcp"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": name, "arguments": arguments}});
+        writeln!(server.stdin.take().unwrap(), "{call}").unwrap();
+        let output = server.wait_with_output().unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        reply["result"]["structuredContent"].clone()
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -966,5 +988,144 @@ fn connect_pins_apps_to_the_config_home_the_plugin_reads_passing_over_a_relative
         String::from_utf8_lossy(&refused.stderr).contains("turned off"),
         "{}",
         String::from_utf8_lossy(&refused.stderr)
+    );
+}
+
+#[test]
+fn the_threads_feed_prints_what_herdr_threads_answers_with_a_change_counter_and_time() {
+    let herdr = FakeHerdr::start(vec![
+        agent("w1:p1", "done", 3),
+        agent("w1:p2", "working", 7),
+    ]);
+    let printed = herdr.run(&["threads", "--json"]);
+    let fed: Value = serde_json::from_slice(&printed.stdout).unwrap();
+    assert_eq!(fed, herdr.mcp_tool("herdr_threads", &json!({})));
+
+    let rows = fed["threads"].as_array().unwrap();
+    let counters: Vec<(&Value, &Value)> = rows
+        .iter()
+        .map(|row| (&row["pane_id"], &row["state_change_seq"]))
+        .collect();
+    assert!(counters.contains(&(&json!("w1:p1"), &json!(3))), "{fed}");
+    assert!(counters.contains(&(&json!("w1:p2"), &json!(7))), "{fed}");
+    for row in rows {
+        let changed_at = row["changed_at"].as_str().unwrap();
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(changed_at).is_ok(),
+            "{changed_at}"
+        );
+    }
+
+    herdr.agents.lock().unwrap()[1]["agent_status"] = json!("done");
+    herdr.agents.lock().unwrap()[1]["state_change_seq"] = json!(8);
+    let printed = herdr.run(&["threads", "--json"]);
+    let fed: Value = serde_json::from_slice(&printed.stdout).unwrap();
+    let finished = fed["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["pane_id"] == "w1:p2")
+        .unwrap();
+    assert_eq!(
+        (&finished["state"], &finished["state_change_seq"]),
+        (&json!("done"), &json!(8))
+    );
+}
+
+#[test]
+fn the_threads_feed_fails_loudly_with_nothing_on_stdout_when_it_cannot_answer() {
+    let herdr = FakeHerdr::start(vec![agent("w1:p1", "idle", 3)]);
+    let stale = herdr.dir.path().join("stale.sock");
+    drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+    let missing = herdr.dir.path().join("missing.sock");
+    for socket in [&stale, &missing] {
+        let output = herdr
+            .command(&["threads", "--json"])
+            .env("HERDR_SOCKET_PATH", socket)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains("herdr_unavailable"), "{said}");
+        assert!(said.contains(socket.to_str().unwrap()), "{said}");
+    }
+
+    for flags in [
+        &["threads"][..],
+        &["threads", "--json", "--limit"],
+        &["threads", "--json", "--project", "x"],
+    ] {
+        let output = herdr.command(flags).output().unwrap();
+        assert!(!output.status.success(), "{flags:?}");
+        assert!(output.stdout.is_empty(), "{flags:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            said.contains("usage: herdr-triage threads --json"),
+            "{said}"
+        );
+    }
+
+    let settings = herdr.dir.path().join("xdg/herdr-triage");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(settings.join("mcp.yaml"), "enabled: false\n").unwrap();
+    let output = herdr.command(&["threads", "--json"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("disabled"), "{said}");
+}
+
+#[test]
+fn the_threads_feed_takes_herdr_threads_filters_as_flags() {
+    let herdr = FakeHerdr::start(vec![
+        agent("w1:p1", "idle", 3),
+        agent("w1:p2", "idle", 4),
+        agent("w1:p3", "idle", 5),
+    ]);
+    herdr.run(&["sync"]);
+    park(&herdr, "terminal:t-w1:p3", "settled", None);
+    let db = rusqlite::Connection::open(server_dir(&herdr).join("triage.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE threads SET launched_by = 'terminal:t-w2:p9' WHERE key = 'terminal:t-w1:p2'",
+        [],
+    )
+    .unwrap();
+    let feed = |flags: &[&str], pane: Option<&str>| {
+        let mut command = herdr.command(&[&["threads", "--json"], flags].concat());
+        if let Some(pane) = pane {
+            command.env("HERDR_PANE_ID", pane);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let fed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let panes: Vec<String> = fed["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["pane_id"].as_str().unwrap().to_owned())
+            .collect();
+        (panes, fed["more"].clone())
+    };
+
+    let (all, more) = feed(&[], None);
+    assert_eq!(
+        (all.len(), more),
+        (2, json!(0)),
+        "settled threads are left out"
+    );
+    let (with_settled, _) = feed(&["--include-settled"], None);
+    assert_eq!(with_settled.len(), 3);
+    let (first, more) = feed(&["--include-settled", "--limit", "1"], None);
+    assert_eq!((first.len(), more), (1, json!(2)));
+    let (mine, _) = feed(&["--mine"], Some("w2:p9"));
+    assert_eq!(
+        mine,
+        ["w1:p2"],
+        "a watcher in the launching pane sees its own threads"
     );
 }
