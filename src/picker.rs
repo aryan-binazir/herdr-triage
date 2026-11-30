@@ -1351,6 +1351,37 @@ mod tests {
     }
 
     #[test]
+    fn keys_in_an_open_prompt_never_move_the_cursor() {
+        let mut sessionless = items();
+        for item in &mut sessionless {
+            item.row.thread.session = None;
+        }
+        for (items, opener) in [
+            (items(), 'n'),
+            (items(), 'r'),
+            (items(), 'z'),
+            (sessionless, 's'),
+        ] {
+            let mut picker = Picker::new(items, Some("p2"), &closed_sections());
+            press(&mut picker, KeyCode::Char(opener));
+            press(&mut picker, KeyCode::Char('j'));
+            assert_eq!(
+                picker.selected().map(|item| item.row.label()),
+                Some("fix flaky test"),
+                "{opener}"
+            );
+        }
+        let mut picker = Picker::new(with_closed(), None, &closed_sections());
+        press(&mut picker, KeyCode::Char('j'));
+        press(&mut picker, KeyCode::Char('D'));
+        press(&mut picker, KeyCode::Char('k'));
+        assert_eq!(
+            picker.selected().map(|item| item.row.label()),
+            Some("old spike")
+        );
+    }
+
+    #[test]
     fn n_on_a_t3_thread_starts_the_agent_in_the_current_workspace() {
         let mut picker = Picker::new(with_t3(), None, &closed_sections());
         select(&mut picker, "t3-done");
