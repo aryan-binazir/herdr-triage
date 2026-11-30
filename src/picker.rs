@@ -948,6 +948,7 @@ impl Item {
                 },
                 crate::t3::T3Thread {
                     snoozed_until: Some(now + 600),
+                    pinned: true,
                     ..thread("t3-snoozed")
                 },
                 crate::t3::T3Thread {

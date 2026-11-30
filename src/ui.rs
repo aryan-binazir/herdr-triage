@@ -771,7 +771,7 @@ mod tests {
     use crate::picker::{Effect, Item, Picker};
     use std::collections::BTreeSet;
 
-    use crate::triage::{Action, Fixture, Park, Section, Status};
+    use crate::triage::{Action, Fixture, Section, Status};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1396,7 +1396,7 @@ mod tests {
     #[test]
     fn the_footer_names_what_each_key_does_on_a_t3_row() {
         use crate::t3::Op;
-        let mut items = Item::t3_shelf(NOW);
+        let items = Item::t3_shelf(NOW);
         let t3 = |thread: &str, op: Op| {
             let thread = thread.to_owned();
             Pressed::Does(Effect::T3 { thread, op })
@@ -1425,18 +1425,16 @@ mod tests {
         assert_keys(&items, "t3-seen", &[(key('u'), Some("unread"), unread)]);
         let unpins = t3("t3-pinned", Op::Unpin);
         assert_keys(&items, "t3-pinned", &[(key('p'), Some("unpin"), unpins)]);
-        let pinned = items
-            .iter_mut()
-            .find(|item| item.row.label() == "t3-pinned");
-        pinned.unwrap().row.park = Some(Park::Snoozed { until: NOW + 600 });
-        let still_unpins = t3("t3-pinned", Op::Unpin);
+        let wakes = t3("t3-snoozed", Op::Unsnooze);
+        let still_unpins = t3("t3-snoozed", Op::Unpin);
         assert_keys(
             &items,
-            "t3-pinned",
-            &[(key('p'), Some("unpin"), still_unpins)],
+            "t3-snoozed",
+            &[
+                (key('z'), Some("wake"), wakes),
+                (key('p'), Some("unpin"), still_unpins),
+            ],
         );
-        let wakes = t3("t3-snoozed", Op::Unsnooze);
-        assert_keys(&items, "t3-snoozed", &[(key('z'), Some("wake"), wakes)]);
         let unsettles = t3("t3-settled", Op::Unsettle);
         assert_keys(
             &items,
