@@ -379,8 +379,9 @@ missing that you turned the server off.
 - **A launch waits for the agent to come up**, usually a few seconds and at most 40. If its
   command exits instead, for example on a flag it does not know, the error carries what the pane
   printed.
-- **A repository Herdr has not been told to trust** is not launched into: Herdr's refusal is passed
-  on, and the server never grants that trust for you.
+- **Git's own checks on a repository still apply**: one Git refuses, such as a checkout owned by
+  another user, is not launched into. Herdr's refusal is passed on, and the server never asks Herdr
+  to trust a repository for you.
 - **An agent that stops at a dialog of its own** before taking input, such as trusting a new
   directory, is reported as launched but not ready, and the message is not sent. The server never
   answers an agent that is blocked on an approval or a question, and tells the calling agent to

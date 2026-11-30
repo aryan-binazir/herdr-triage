@@ -811,6 +811,12 @@ mod tests {
         let mut rig = rig(vec![], None);
         rig.config("projects: {other-repo: {harness: codex}}\n");
         other_repo(&rig);
+        let listed = rig.failure("herdr_threads", json!({"project": "/src/other-repo"}));
+        assert_eq!(
+            listed["code"], "project_not_open",
+            "only a launch opens one"
+        );
+        assert!(rig.worktrees().is_empty());
         let launched = rig.ok(
             "herdr_launch",
             json!({"project": "/src/other-repo/src", "title": "Elsewhere", "message": "go"}),
@@ -827,23 +833,19 @@ mod tests {
             "its own settings apply"
         );
         assert_eq!(launched["sent"], true);
-        let listed = rig.failure("herdr_threads", json!({"project": "/src/other-repo"}));
-        assert_eq!(
-            listed["code"], "project_not_open",
-            "only a launch opens one"
-        );
     }
 
     #[test]
     fn a_checkout_herdr_will_not_trust_is_not_launched_into() {
         let mut rig = rig(vec![], None);
         other_repo(&rig);
-        rig.refuse("worktree.create", "repository_not_trusted");
+        rig.refuse("worktree.list", "worktree_list_failed");
         let error = rig.failure(
             "herdr_launch",
             json!({"project": "/src/other-repo", "title": "Untrusted"}),
         );
-        assert_eq!(error["code"], "repository_not_trusted");
+        assert_eq!(error["code"], "worktree_list_failed");
+        assert!(rig.fake.take("worktree.create").is_empty());
         assert!(rig.fake.take("agent.start").is_empty());
         let asked = rig.fake.requests.lock().unwrap().clone();
         assert!(
