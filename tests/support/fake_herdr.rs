@@ -21,7 +21,6 @@ pub struct FakeHerdr {
     pub fail_code: Arc<Mutex<String>>,
     pub worktree_lists: Arc<Mutex<std::collections::BTreeMap<String, Value>>>,
     pub screen: Arc<Mutex<String>>,
-    /// Old pane id → new: Herdr still answers `pane.get` for a pane moved to another workspace.
     pub moved: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
     hooks: Arc<Mutex<Vec<(String, Hook)>>>,
 }
@@ -105,7 +104,7 @@ impl FakeHerdr {
                     "agent.view.set" => json!({"type": "agent_view", "active": true}),
                     method => agent_api(
                         method,
-                        &now_at(&moved.lock().unwrap(), params),
+                        &follow_moved_pane(&moved.lock().unwrap(), params),
                         &mut agents.lock().unwrap(),
                         &screen,
                         &worktree_lists.lock().unwrap(),
@@ -286,8 +285,7 @@ fn agent_api(
     }
 }
 
-/// Herdr answers a moved pane's old id with where the pane is now.
-fn now_at(moved: &std::collections::BTreeMap<String, String>, params: &Value) -> Value {
+fn follow_moved_pane(moved: &std::collections::BTreeMap<String, String>, params: &Value) -> Value {
     let mut params = params.clone();
     if let Some(now) = params["pane_id"].as_str().and_then(|pane| moved.get(pane)) {
         params["pane_id"] = json!(now);

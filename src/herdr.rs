@@ -286,7 +286,6 @@ impl Herdr {
             .map(drop)
     }
 
-    /// The terminal in the pane known as `pane_id`, wherever it has moved since, if still open.
     pub fn terminal_of(&mut self, pane_id: &str) -> io::Result<Option<String>> {
         let found = self.request("pane.get", &json!({"pane_id": pane_id}), TIMEOUT)?;
         Ok(found
@@ -379,12 +378,13 @@ impl Herdr {
 type Connecting = mpsc::Receiver<io::Result<UnixStream>>;
 
 /// A Herdr that stops accepting connections fills its socket's backlog, where `connect` waits for
-/// ever, so it waits on a thread of its own. One still waiting when time runs out is taken up by the
-/// next connection to that socket rather than joined by another.
+/// ever.
 fn connect(path: &Path, within: Duration) -> io::Result<UnixStream> {
-    static WAITING: Mutex<Option<(PathBuf, Connecting)>> = Mutex::new(None);
-    let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
-    let connecting = match waiting.take() {
+    static STILL_CONNECTING: Mutex<Option<(PathBuf, Connecting)>> = Mutex::new(None);
+    let mut still_connecting = STILL_CONNECTING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let connecting = match still_connecting.take() {
         Some((socket, connecting)) if socket == path => connecting,
         _ => {
             let (sent, connecting) = mpsc::channel();
@@ -396,7 +396,7 @@ fn connect(path: &Path, within: Duration) -> io::Result<UnixStream> {
     match connecting.recv_timeout(within) {
         Ok(connected) => connected,
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            *waiting = Some((path.to_owned(), connecting));
+            *still_connecting = Some((path.to_owned(), connecting));
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("Herdr accepted no connection within {within:?}"),

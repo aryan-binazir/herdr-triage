@@ -109,8 +109,6 @@ fn switched_off_in(settings: Option<&Path>) -> String {
 const FEED_USAGE: &str =
     "usage: herdr-triage threads --json [--mine] [--include-settled] [--limit N]";
 
-/// `herdr-triage threads --json`: `herdr_threads`'s answer, for a watcher that polls without an
-/// MCP session. It obeys the same settings file and off switch as the server.
 pub fn threads_feed(flags: &[String]) -> io::Result<()> {
     let arguments = feed_arguments(flags).ok_or_else(|| io::Error::other(FEED_USAGE))?;
     let env = Env::of_process();

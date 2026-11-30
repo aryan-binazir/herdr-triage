@@ -21,7 +21,6 @@ impl FakeHerdr {
         command
     }
 
-    /// One `tools/call` to `herdr-triage mcp`, as a client in no pane would make it.
     fn mcp_tool(&self, name: &str, arguments: &Value) -> Value {
         use std::io::Write;
         use std::process::Stdio;
@@ -1163,7 +1162,6 @@ fn the_threads_feed_answers_even_when_the_sidebar_cannot_be_updated() {
     assert!(!hook.status.success(), "the hook still reports it");
 }
 
-/// A socket whose listener never accepts and whose backlog is already full, so `connect` blocks.
 struct Stuck {
     path: std::path::PathBuf,
     _listener: std::os::fd::OwnedFd,

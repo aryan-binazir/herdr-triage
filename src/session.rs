@@ -30,7 +30,7 @@ pub struct Session {
     clock: Box<Clock>,
     waker: Box<dyn FnMut(i64) -> io::Result<()>>,
     focus_reopened: bool,
-    serves_tool_caller: bool,
+    sidebar_must_update: bool,
     callers_pane: Option<String>,
 }
 
@@ -62,8 +62,7 @@ struct Snapshot {
     open_sections: BTreeSet<Section>,
     undo: Option<(&'static str, String)>,
     wake_failed: Option<String>,
-    /// Whether the sidebar took this snapshot; a tool caller's session goes on without it.
-    published: io::Result<()>,
+    sidebar_update: io::Result<()>,
 }
 
 type Synced<R> = io::Result<(Snapshot, R)>;
@@ -92,7 +91,7 @@ impl Session {
             clock: Box::new(clock),
             waker: Box::new(waker),
             focus_reopened: true,
-            serves_tool_caller: false,
+            sidebar_must_update: true,
             callers_pane: None,
         }
     }
@@ -102,11 +101,8 @@ impl Session {
         self
     }
 
-    /// A session serving the MCP server's caller, which runs in `pane` when inside Herdr: it never
-    /// closes that pane, whatever queued its close, and a sidebar it could not update does not fail
-    /// what it was asked. The `sync` hook still reports the sidebar.
     pub fn for_tool_caller(mut self, pane: Option<String>) -> Self {
-        self.serves_tool_caller = true;
+        self.sidebar_must_update = false;
         self.callers_pane = pane;
         self
     }
@@ -148,7 +144,7 @@ impl Session {
                 Some(key)
             };
             if let Some(synced) = self.sync_once(false, false, stamp)? {
-                let served = self.serve_sync_requests(!self.serves_tool_caller);
+                let served = self.serve_sync_requests(self.sidebar_must_update);
                 let (_, key) = synced?;
                 served?;
                 return Ok(key);
@@ -311,7 +307,7 @@ impl Session {
                 self.reopen(&snapshot, &plan).map(|()| Outcome::Reopened)
             }
         };
-        let served = self.serve_sync_requests(!self.serves_tool_caller);
+        let served = self.serve_sync_requests(self.sidebar_must_update);
         let outcome = outcome?;
         served?;
         Ok(outcome)
@@ -326,23 +322,23 @@ impl Session {
             .sync_once(true, fetch_tabs, edit)
             .and_then(|synced| synced.ok_or_else(|| io::Error::other("the store was busy")))
             .and_then(|synced| synced);
-        let served = self.serve_sync_requests(!self.serves_tool_caller);
+        let served = self.serve_sync_requests(self.sidebar_must_update);
         let (mut snapshot, edited) = synced?;
         served?;
-        if !self.serves_tool_caller {
-            std::mem::replace(&mut snapshot.published, Ok(()))?;
+        if self.sidebar_must_update {
+            std::mem::replace(&mut snapshot.sidebar_update, Ok(()))?;
         }
         Ok((snapshot, edited))
     }
 
-    fn serve_sync_requests(&mut self, sidebar_counts: bool) -> io::Result<()> {
+    fn serve_sync_requests(&mut self, sidebar_must_update: bool) -> io::Result<()> {
         let mut failure = None;
         while self.store.sync_requested() {
             match self.sync_once(false, false, |_, _, _| ())? {
                 None => break,
                 Some(Err(error)) => drop(failure.get_or_insert(error)),
                 Some(Ok((snapshot, ()))) => {
-                    if let (true, Err(error)) = (sidebar_counts, snapshot.published) {
+                    if let (true, Err(error)) = (sidebar_must_update, snapshot.sidebar_update) {
                         failure.get_or_insert(error);
                     }
                 }
@@ -432,7 +428,7 @@ impl Session {
     fn close_session(&mut self, close: &Close) -> io::Result<Option<String>> {
         if let Some(pane) = &self.callers_pane {
             // A pane moved to another workspace takes a new id, and Herdr still answers to the old
-            // one, so the caller is known by its terminal.
+            // one.
             if self.herdr.terminal_of(pane)?.as_deref() == Some(close.terminal_id()) {
                 return Ok(Some("kept open: it is the pane you are running in".into()));
             }
@@ -563,9 +559,9 @@ fn sync_locked<R>(
     let reconciled = state.reconcile(&generation, &observed, now);
     let edited = edit(state, &observed, now);
     let rows = state.ordered(&observed);
-    let published = publish(held.herdr, &agents, &rows, now);
+    let sidebar_update = publish(held.herdr, &agents, &rows, now);
     let snapshot = Snapshot {
-        published,
+        sidebar_update,
         agents,
         workspaces,
         tabs,

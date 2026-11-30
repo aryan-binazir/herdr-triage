@@ -125,8 +125,6 @@ pub struct Record {
     pub last_seq: u64,
     #[serde(default)]
     pub changed_at: Option<i64>,
-    /// When the change counter last took a new value, which reaches past `changed_at` when Herdr
-    /// restores or restarts; kept apart from `threads` rows, which older binaries rewrite whole.
     #[serde(default)]
     pub seq_changed_at: Option<i64>,
     #[serde(default, alias = "last_seen")]
@@ -166,23 +164,21 @@ impl Record {
         self.touched_at = self.touched_at.max(now);
     }
 
-    /// Herdr relaunches restored agents after a restart; their churn then is not new activity.
     /// A binary from before `seq_changes` records a change in `changed_at` and a restore in
-    /// `restored_at` only, so the latest of the three is when the counter was last seen to move.
+    /// `restored_at` only.
     fn seq_seen_changing(&self) -> Option<i64> {
         self.seq_changed_at
             .max(self.changed_at)
             .max(self.restored_at)
     }
 
-    /// A restarted Herdr starts its counters again, so a new server is a change even at the same
-    /// count, as is an agent reopened under the same key.
     fn note_seq(&mut self, generation: &str, seq: u64, now: i64) {
         if self.generation != generation || self.last_seq != seq {
             self.seq_changed_at = Some(now);
         }
     }
 
+    /// Herdr relaunches restored agents after a restart; their churn then is not new activity.
     fn restoring(&self, now: i64) -> bool {
         self.restored_at
             .is_some_and(|at| now - at < RESTORE_SETTLE_SECS)
@@ -662,7 +658,6 @@ pub struct Row {
     pub park: Option<Park>,
     pub pinned: bool,
     pub changed_at: Option<i64>,
-    /// When the change counter was last seen to take a new value, by any binary.
     pub seq_changed_at: Option<i64>,
     pub status: Status,
     pub settle_pending: bool,

@@ -476,7 +476,6 @@ fn load_seq_changes(tx: &Transaction, state: &mut State) -> rusqlite::Result<()>
     Ok(())
 }
 
-/// Runs after `threads` lost its forgotten rows, which binaries from before this table drop too.
 fn save_seq_changes(tx: &Transaction, state: &State, before: &State) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM seq_changes WHERE key NOT IN (SELECT key FROM threads)",
