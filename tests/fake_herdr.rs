@@ -463,8 +463,12 @@ fn without_herdrs_own_variables_the_socket_and_state_are_found_through_xdg_and_h
     assert!(!dir.join("state").exists());
     let state = dir.join("home/.local/state/herdr/plugins/ar.triage");
     assert!(state.join("herdr-triage").is_symlink());
-    // The store is named for the socket path as spelled, so the fallback must not tidy it.
-    assert!(state.join("b35c552054312c41/triage.sqlite3").is_file());
+    let store_named_for_the_untidied_socket_path = state.join("b35c552054312c41");
+    assert!(
+        store_named_for_the_untidied_socket_path
+            .join("triage.sqlite3")
+            .is_file()
+    );
 }
 
 #[test]

@@ -6,7 +6,6 @@ pub struct Paths<F = fn(&str) -> Option<OsString>>(F);
 pub const OF_PROCESS: Paths = Paths(|name| std::env::var_os(name));
 
 impl<F: Fn(&str) -> Option<OsString>> Paths<F> {
-    /// Not named for the plugin id Herdr passes: the state stays where the README says it is.
     pub fn state_root(&self) -> PathBuf {
         self.dir("HERDR_PLUGIN_STATE_DIR").unwrap_or_else(|| {
             self.dir("XDG_STATE_HOME")
@@ -37,7 +36,6 @@ impl<F: Fn(&str) -> Option<OsString>> Paths<F> {
         })
     }
 
-    /// Connected apps are handed this directory, so it has to mean the same from anywhere.
     pub fn mcp_config_home(&self) -> Option<PathBuf> {
         let absolute = |dir: &PathBuf| dir.is_absolute();
         self.dir("XDG_CONFIG_HOME").filter(absolute).or_else(|| {
@@ -83,7 +81,6 @@ mod tests {
         })
     }
 
-    /// `Path` equality forgives a trailing slash or an interior `./`; the store's name for a socket does not.
     fn spelled(path: &Path) -> &str {
         path.to_str().unwrap_or("not UTF-8")
     }
