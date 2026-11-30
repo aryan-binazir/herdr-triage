@@ -79,7 +79,7 @@
           },
           "request_id": {
             "type": "string",
-            "description": "Any unique string. Repeat it when retrying a launch whose answer you did not get, so it is not started twice."
+            "description": "Any unique string. Repeat it when retrying a launch whose answer you did not get, so it is not started twice. Remembered only until this server restarts: after that, the same id starts a new launch."
           }
         },
         "required": [
@@ -135,11 +135,13 @@
           },
           "lines": {
             "type": "integer",
-            "description": "Rows to read. Default 100, at most 2000."
+            "minimum": 0,
+            "description": "Rows to read. Default 100; kept between 1 and 2000."
           },
           "max_chars": {
             "type": "integer",
-            "description": "Keep this much of the end. Default 12000, at most 60000."
+            "minimum": 0,
+            "description": "Keep this much of the end. Default 12000; kept between 1 and 60000."
           }
         },
         "required": [
@@ -167,7 +169,8 @@
           },
           "timeout_ms": {
             "type": "integer",
-            "description": "Default 30000, at most 50000."
+            "minimum": 0,
+            "description": "Default 30000; kept between 1 and 50000."
           }
         },
         "required": [
@@ -202,7 +205,8 @@
           },
           "limit": {
             "type": "integer",
-            "description": "Default 50."
+            "minimum": 0,
+            "description": "Default 50; 0 counts as 1."
           }
         },
         "required": [],
@@ -218,7 +222,7 @@
     {
       "name": "herdr_organize",
       "title": "Triage a thread",
-      "description": "Change a thread's place in the user's triage list. settle / unsettle: done with it, or not after all. snooze / wake: hide it until `until` or for `minutes`. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). undo: take back the last change, by anyone; needs no `thread`. forget: drop a closed thread for good, only when the user asks. An action already in effect changes nothing. Settling closes the agent's pane, and snoozing closes it when the agent can be reopened later and is neither working nor blocked; the last pane of a workspace stays open. Settling a working or blocked agent is refused.",
+      "description": "Change a thread's place in the user's triage list. settle / unsettle: done with it, or not after all. snooze / wake: hide it until `until` or for `minutes`. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). undo: take back the last change, by anyone; takes only `action`. forget: drop a closed thread for good, only when the user asks. An action already in effect changes nothing. Settling closes the agent's pane, and snoozing closes it when the agent can be reopened later and is neither working nor blocked; the last pane of a workspace stays open. Settling a working or blocked agent is refused.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -249,6 +253,7 @@
           },
           "minutes": {
             "type": "integer",
+            "minimum": 1,
             "description": "For snooze: how long from now."
           },
           "title": {

@@ -1232,11 +1232,73 @@ mod tests {
             let error = rig.failure("herdr_organize", arguments);
             assert_eq!(error["code"], "invalid_arguments", "{extra}");
         }
+        let on_no_thread = json!({"action": "snooze", "thread": "w9:p9", "minutes": 0});
+        let error = rig.failure("herdr_organize", on_no_thread);
+        assert_eq!(
+            error["code"], "invalid_arguments",
+            "arguments are checked first"
+        );
         let snoozed = rig.ok(
             "herdr_organize",
             json!({"action": "snooze", "thread": "w1:p1", "until": "2030-06-01T09:00:00-04:00"}),
         );
         assert_eq!(snoozed["thread"]["parked"], "snoozed");
+    }
+
+    #[test]
+    fn every_integer_takes_its_advertised_minimum_and_refuses_one_less() {
+        let mut rig = rig(vec![resumable("w1:p1", "idle", 3)], None);
+        let listed = rig.request("tools/list", json!({}));
+        for tool in listed["result"]["tools"].as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            let base = match name {
+                "herdr_threads" => json!({}),
+                "herdr_organize" => json!({"action": "snooze", "thread": "w1:p1"}),
+                _ => json!({"thread": "w1:p1"}),
+            };
+            let properties = tool["inputSchema"]["properties"].as_object().unwrap();
+            for (property, described) in properties {
+                if described["type"] != "integer" {
+                    continue;
+                }
+                let minimum = described["minimum"].as_i64();
+                let minimum = minimum.unwrap_or_else(|| panic!("{name} {property}: no minimum"));
+                let mut below = base.clone();
+                below[property] = json!(minimum - 1);
+                let error = rig.failure(name, below);
+                assert_eq!(error["code"], "invalid_arguments", "{name} {property}");
+                let mut at = base.clone();
+                at[property] = json!(minimum);
+                rig.ok(name, at);
+            }
+        }
+    }
+
+    #[test]
+    fn undo_takes_back_the_last_change_and_takes_nothing_else() {
+        let mut rig = rig(vec![resumable("w1:p1", "idle", 3)], None);
+        rig.ok(
+            "herdr_organize",
+            json!({"action": "pin", "thread": "w1:p1"}),
+        );
+        for extra in [
+            json!({"thread": "w1:p1"}),
+            json!({"minutes": 5}),
+            json!({"until": "2030-01-01T00:00:00Z"}),
+            json!({"title": "Login"}),
+        ] {
+            let mut arguments = json!({"action": "undo"});
+            arguments
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let error = rig.failure("herdr_organize", arguments);
+            assert_eq!(error["code"], "invalid_arguments", "{extra}");
+            let said = error["message"].as_str().unwrap();
+            assert!(said.contains("undo takes only `action`"), "{extra}: {said}");
+        }
+        let undone = rig.ok("herdr_organize", json!({"action": "undo"}));
+        assert_eq!(undone["thread"]["pinned"], false);
     }
 
     #[test]
