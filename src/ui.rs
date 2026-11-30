@@ -1342,8 +1342,23 @@ mod tests {
             "settling",
             &[(key('s'), Some("cancel settle"), cancels)],
         );
-        let settles = applies("p3", Action::ToggleSettle);
-        assert_keys(&items, "blocked", &[(key('s'), Some("settle"), settles)]);
+        assert_keys(
+            &items,
+            "blocked",
+            &[
+                (
+                    key('s'),
+                    None,
+                    Pressed::Says("can't settle a blocked agent"),
+                ),
+                (
+                    key('u'),
+                    None,
+                    Pressed::Says("can't mark unread a blocked agent"),
+                ),
+                (key('z'), Some("snooze"), Pressed::Asks("snooze")),
+            ],
+        );
         assert_keys(
             &items,
             "closed",
