@@ -167,6 +167,14 @@ impl Record {
     }
 
     /// Herdr relaunches restored agents after a restart; their churn then is not new activity.
+    /// A binary from before `seq_changes` records a change in `changed_at` and a restore in
+    /// `restored_at` only, so the latest of the three is when the counter was last seen to move.
+    fn seq_seen_changing(&self) -> Option<i64> {
+        self.seq_changed_at
+            .max(self.changed_at)
+            .max(self.restored_at)
+    }
+
     /// A restarted Herdr starts its counters again, so a new server is a change even at the same
     /// count, as is an agent reopened under the same key.
     fn note_seq(&mut self, generation: &str, seq: u64, now: i64) {
@@ -654,8 +662,7 @@ pub struct Row {
     pub park: Option<Park>,
     pub pinned: bool,
     pub changed_at: Option<i64>,
-    /// When the change counter last took a new value. `changed_at`, the picker's recency, moves
-    /// with it, and alone where a binary from before this saw the change.
+    /// When the change counter was last seen to take a new value, by any binary.
     pub seq_changed_at: Option<i64>,
     pub status: Status,
     pub settle_pending: bool,
@@ -1480,7 +1487,7 @@ impl State {
                 park: record.and_then(|r| r.park),
                 pinned: record.is_some_and(|r| r.pinned),
                 changed_at: record.and_then(|r| r.changed_at),
-                seq_changed_at: record.and_then(|r| r.seq_changed_at),
+                seq_changed_at: record.and_then(Record::seq_seen_changing),
                 status: agent.status,
                 settle_pending: record.is_some_and(|r| r.settle_requested.is_some()),
                 close_pending: record.is_some_and(|r| r.close_requested.is_some()),
@@ -1502,7 +1509,7 @@ impl State {
                 park: record.park,
                 pinned: record.pinned,
                 changed_at: record.changed_at,
-                seq_changed_at: record.seq_changed_at,
+                seq_changed_at: record.seq_seen_changing(),
                 status: Status::Unknown,
                 settle_pending: false,
                 close_pending: false,

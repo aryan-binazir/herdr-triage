@@ -1224,10 +1224,25 @@ mod tests {
             NOW + 3_890,
             "a binary from before seq_changes saw the change first"
         );
+        db.execute(
+            "UPDATE threads SET last_seq = 6, restored_at = ?1",
+            [NOW + 3_990],
+        )
+        .unwrap();
+        rig.fake.agents.lock().unwrap()[0]["state_change_seq"] = json!(6);
+        rig.clock.store(NOW + 4_000, Ordering::Relaxed);
+        assert_eq!(
+            changed_at(&mut rig),
+            NOW + 3_990,
+            "a binary from before seq_changes saw Herdr restore it first"
+        );
 
         db.execute("DELETE FROM seq_changes", []).unwrap();
-        db.execute("UPDATE threads SET changed_at = ?1", [NOW - 60])
-            .unwrap();
+        db.execute(
+            "UPDATE threads SET changed_at = ?1, restored_at = NULL",
+            [NOW - 60],
+        )
+        .unwrap();
         assert_eq!(
             changed_at(&mut rig),
             NOW - 60,
