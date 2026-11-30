@@ -190,6 +190,7 @@ time. It speaks MCP over stdin and stdout; there is no daemon, port or login. In
 | `herdr_send` | Message an open thread's agent between turns |
 | `herdr_read` | The recent text on a thread's terminal |
 | `herdr_wait` | Wait until a thread's agent stops working |
+| `herdr_interrupt` | Stop a working agent's turn, as Esc would, keeping its pane, and report the state it ends in |
 | `herdr_threads` | Threads with their triage state, the caller's own first |
 | `herdr_organize` | Everything the picker does to a thread: settle, unsettle, snooze, wake, reopen, pin, unpin, mark read or unread, rename, undo, forget |
 
@@ -412,6 +413,17 @@ missing that you turned the server off.
   working. An agent stopped at a prompt Herdr does not recognize as one also reads as working, so
   the answer tells the caller to read the thread. The server answers one request at a time, so a
   wait delays a call made alongside it.
+- **Interrupting** presses Esc once in the agent's pane, which stops a turn in pi, claude and
+  codex alike, then waits up to 10 seconds for it to stop and reports the state it ends in. The
+  pane stays open, and the agent keeps its conversation. It presses nothing on an agent that is
+  not working, and refuses the caller's own thread and an agent that is blocked, since Esc would
+  answer its approval or question. Herdr reads pi's dialogs as working, so it also refuses when
+  the foot of the screen offers Esc to cancel, as every approval and question dialog of the three
+  does. A dialog that opens in the same instant as the key is cancelled by it; Esc never approves.
+  Esc is never sent twice, because a second Esc at an idle prompt opens claude's and codex's list
+  of earlier messages: if the agent still reads as working, the answer says so. Claude stopped
+  before it answers takes the turn back and puts the message in its input box, where a later
+  `herdr_send` is added to it; the answer says so for claude agents.
 - **Only Herdr's own agents** are listed or changed here, not the other threads the picker shows.
 - A retried launch with the same `request_id` returns the first launch instead of starting a
   second, for as long as the server process lives.

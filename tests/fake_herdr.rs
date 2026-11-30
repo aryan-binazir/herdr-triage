@@ -1267,3 +1267,26 @@ fn the_server_keeps_one_connection_waiting_on_a_herdr_that_accepts_none() {
     drop(stdin);
     server.wait().unwrap();
 }
+
+#[test]
+fn an_mcp_client_interrupts_a_working_agent_with_one_esc_and_keeps_its_pane() {
+    let mut working = agent("w1:p1", "working", 3);
+    working["agent_session"] =
+        json!({"source": "herdr:codex", "agent": "codex", "kind": "id", "value": "c1"});
+    working["agent"] = json!("codex");
+    let herdr = FakeHerdr::start(vec![working, agent("w1:p2", "idle", 4)]);
+    herdr.on("agent.send_keys", |agents| {
+        agents[0]["agent_status"] = json!("idle");
+        agents[0]["state_change_seq"] = json!(4);
+    });
+    let stopped = herdr.mcp_tool("herdr_interrupt", &json!({"thread": "w1:p1"}));
+    assert_eq!(
+        herdr.take("agent.send_keys"),
+        [json!({"target": "w1:p1", "keys": ["esc"]})]
+    );
+    assert_eq!(
+        (&stopped["interrupted"], &stopped["state"], &stopped["open"]),
+        (&json!(true), &json!("idle"), &json!(true))
+    );
+    assert!(herdr.take("pane.close").is_empty());
+}

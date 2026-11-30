@@ -186,6 +186,30 @@
       }
     },
     {
+      "name": "herdr_interrupt",
+      "title": "Interrupt an agent",
+      "description": "Stop an open thread's agent in the middle of its turn, as pressing Esc would, and report the state it ends in; its pane stays open. An agent that is not working is sent nothing. One that is blocked, or whose screen shows a dialog Esc would cancel, is refused, since Esc would answer its approval or question: ask the user. Your own thread is refused too. Next: herdr_read where it stopped, then herdr_send its next instruction.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "thread": {
+            "type": "string",
+            "description": "A thread id from herdr_threads or herdr_launch, or its pane id."
+          }
+        },
+        "required": [
+          "thread"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Interrupt an agent",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
       "name": "herdr_threads",
       "title": "List agent threads",
       "description": "Agent threads in Herdr with their triage state, the ones you launched (`mine`) first. Settled threads are left out unless asked for. `state_change_seq` is Herdr's counter for the agent's state changes and `changed_at` the time triage last saw it take a new value: compare them between calls to see what changed.",

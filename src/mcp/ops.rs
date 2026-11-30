@@ -22,6 +22,7 @@ const POLL: Duration = Duration::from_millis(200);
 const TURN_START_MS: u64 = 10_000;
 const WAIT_DEFAULT_MS: u64 = 30_000;
 const WAIT_MAX_MS: u64 = 50_000;
+const INTERRUPT_WAIT_MS: u64 = 10_000;
 const RULE_STROKES: usize = 8;
 const READ_DEFAULT_LINES: u64 = 100;
 const READ_MAX_LINES: u64 = 2_000;
@@ -405,6 +406,16 @@ fn thread_tools() -> Vec<Tool> {
             read_only: true,
             destructive: false,
             run: Run::Plain(wait_tool),
+        },
+        Tool {
+            name: "herdr_interrupt",
+            title: "Interrupt an agent",
+            description: "Stop an open thread's agent in the middle of its turn, as pressing Esc would, and report the state it ends in; its pane stays open. An agent that is not working is sent nothing. One that is blocked, or whose screen shows a dialog Esc would cancel, is refused, since Esc would answer its approval or question: ask the user. Your own thread is refused too. Next: herdr_read where it stopped, then herdr_send its next instruction.",
+            properties: json!({"thread": thread}),
+            required: &["thread"],
+            read_only: false,
+            destructive: true,
+            run: Run::Plain(interrupt_tool),
         },
         Tool {
             name: "herdr_threads",
@@ -1116,6 +1127,99 @@ fn wait_tool(call: &mut Call, arguments: Value) -> Done {
     }
     .into();
     Ok(result)
+}
+
+/// Esc stops a turn in pi, claude and codex alike. It is pressed once: a second at an idle prompt
+/// opens claude's and codex's view of earlier messages.
+fn interrupt_tool(call: &mut Call, arguments: Value) -> Done {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        thread: String,
+    }
+    let args: Args = decode(arguments)?;
+    let (threads, id) = call.lookup(&args.thread)?;
+    let (_, pane) = threads.pane(&id)?;
+    let found = call.ask("agent.get", &json!({"target": pane}), QUICK)?;
+    let agent = &found["agent"];
+    let terminal = format!(
+        "terminal:{}",
+        agent["terminal_id"].as_str().unwrap_or_default()
+    );
+    if terminal == call.caller().launched_by {
+        return Err(Failure::new(
+            "own_thread",
+            "that is the thread you are running in: interrupting it would stop this very turn",
+        ));
+    }
+    let working = match agent["agent_status"].as_str() {
+        Some("working") => true,
+        Some("blocked") => {
+            return Err(Failure::new(
+                "agent_blocked",
+                "it is waiting on an approval or a question, and Esc would answer it: herdr_read \
+                 it and ask the user.",
+            ));
+        }
+        _ => false,
+    };
+    let mut timed_out = false;
+    if working {
+        let read = json!({
+            "target": pane, "source": "visible", "format": "text", "strip_ansi": true,
+        });
+        let screen = call.ask("agent.read", &read, QUICK)?;
+        if offers_esc_to_cancel(screen["read"]["text"].as_str().unwrap_or_default()) {
+            return Err(Failure::new(
+                "agent_blocked",
+                "Herdr reads it as working, but its screen shows a dialog that Esc would cancel: \
+                 herdr_read it and ask the user.",
+            ));
+        }
+        let keys = json!({"target": pane, "keys": ["esc"]});
+        call.ask("agent.send_keys", &keys, QUICK)?;
+        let params = json!({
+            "target": pane, "until": ["idle", "done", "blocked"], "timeout_ms": INTERRUPT_WAIT_MS,
+        });
+        let within = Duration::from_millis(INTERRUPT_WAIT_MS) + MARGIN;
+        timed_out = match call.request("agent.wait", &params, within)? {
+            Ok(_) => false,
+            Err(refused) if refused.code == "timeout" => true,
+            Err(refused) => return Err(refused.into()),
+        };
+    }
+    let threads = call.threads()?;
+    let (item, _) = threads.pane(&pane)?;
+    let mut result = threads.describe(item);
+    result["interrupted"] = working.into();
+    result["timed_out"] = timed_out.into();
+    let next = match (working, timed_out, item.row.display) {
+        (false, _, _) => "It was not in the middle of a turn, so nothing was sent.",
+        (true, true, _) => {
+            "Esc was sent, but it still reads as working: herdr_read it before interrupting \
+             again, since a second Esc at an idle prompt opens its earlier messages."
+        }
+        (true, false, Display::Blocked) => {
+            "It stopped at an approval or a question: herdr_read it and ask the user."
+        }
+        (true, false, _) => "Its turn stopped: herdr_read where, then herdr_send what next.",
+    };
+    let handed_back = (working && item.kind == "claude").then_some(
+        " Claude stopped before answering puts the message back in its input box, where a \
+         herdr_send would be added to it: herdr_read shows the box.",
+    );
+    result["next"] = format!("{next}{}", handed_back.unwrap_or_default()).into();
+    Ok(result)
+}
+
+/// Herdr never reads pi's dialogs as blocked. Every approval and question dialog of pi, claude and
+/// codex offers Esc to cancel at its foot, where a turn in progress offers Esc to interrupt.
+fn offers_esc_to_cancel(screen: &str) -> bool {
+    let foot = screen.lines().rev().filter(|row| !row.trim().is_empty());
+    foot.take(8).any(|row| {
+        let row = row.to_lowercase();
+        row.contains("esc") && row.contains("cancel")
+    })
 }
 
 pub fn threads_tool(call: &mut Call, arguments: Value) -> Done {

@@ -504,7 +504,7 @@ mod tests {
             let (with_every, with_required_only) = match name {
                 "herdr_projects" | "herdr_capabilities" => (None, None),
                 "herdr_launch" => (Some("project_not_found"), Some("project_required")),
-                "herdr_send" | "herdr_read" | "herdr_wait" => {
+                "herdr_send" | "herdr_read" | "herdr_wait" | "herdr_interrupt" => {
                     (Some("thread_not_found"), Some("thread_not_found"))
                 }
                 "herdr_threads" => (Some("project_not_found"), None),
@@ -940,7 +940,7 @@ mod tests {
         let off_switch_unread = rig.failure("herdr_threads", json!({}));
         assert_eq!(off_switch_unread["code"], "bad_config");
         let listed = rig.request("tools/list", json!({}));
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 9);
     }
 
     #[test]
@@ -963,7 +963,7 @@ mod tests {
         let hello = rig.request("initialize", json!({}));
         assert_eq!(hello["result"]["instructions"], INSTRUCTIONS);
         let listed = rig.request("tools/list", json!({}));
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 9);
         assert_eq!(rig.threads().len(), 1);
     }
 
@@ -1332,6 +1332,101 @@ mod tests {
         }
         rig.threads();
         assert!(rig.fake.take("pane.close").is_empty());
+    }
+
+    #[test]
+    fn an_interrupt_presses_esc_once_on_a_working_agent_and_reports_where_it_stopped() {
+        let mut rig = rig(vec![resumable("w1:p1", "working", 3)], None);
+        rig.fake.on("agent.send_keys", |agents| {
+            agents[0]["agent_status"] = json!("idle");
+            agents[0]["state_change_seq"] = json!(4);
+        });
+        let stopped = rig.ok("herdr_interrupt", json!({"thread": key("w1:p1")}));
+        assert_eq!(
+            rig.fake.take("agent.send_keys"),
+            [json!({"target": "w1:p1", "keys": ["esc"]})]
+        );
+        assert_eq!(
+            (&stopped["interrupted"], &stopped["timed_out"]),
+            (&json!(true), &json!(false))
+        );
+        assert_eq!(stopped["state"], "idle");
+        assert_eq!(stopped["open"], true);
+        assert!(rig.fake.take("pane.close").is_empty());
+        let next = stopped["next"].as_str().unwrap();
+        assert!(
+            next.contains("input box"),
+            "claude may hand the message back: {next}"
+        );
+    }
+
+    #[test]
+    fn an_interrupt_presses_no_key_on_a_blocked_idle_or_finished_agent() {
+        let mut rig = rig(
+            vec![
+                resumable("w1:p1", "blocked", 3),
+                resumable("w1:p2", "idle", 4),
+                resumable("w1:p3", "done", 5),
+            ],
+            None,
+        );
+        let blocked = rig.failure("herdr_interrupt", json!({"thread": "w1:p1"}));
+        assert_eq!(blocked["code"], "agent_blocked");
+        assert!(
+            blocked["message"]
+                .as_str()
+                .unwrap()
+                .contains("ask the user")
+        );
+        for pane in ["w1:p2", "w1:p3"] {
+            let left = rig.ok("herdr_interrupt", json!({"thread": pane}));
+            assert_eq!(left["interrupted"], false, "{pane}");
+        }
+        assert!(rig.fake.take("agent.send_keys").is_empty());
+    }
+
+    #[test]
+    fn an_interrupt_leaves_a_dialog_herdr_reads_as_work_for_the_user() {
+        let mut rig = rig(vec![resumable("w1:p1", "working", 3)], None);
+        *rig.fake.screen.lock().unwrap() = concat!(
+            " Allow bash: rm -rf build?\n",
+            " > Allow\n   Deny\n",
+            " ↑↓ navigate  enter select  escape/ctrl+c cancel\n",
+            "────────────────────────────────\n",
+            "~/src/acme-api\n",
+            "↑13k ↓138 R17k (auto)\n",
+        )
+        .into();
+        let error = rig.failure("herdr_interrupt", json!({"thread": "w1:p1"}));
+        assert_eq!(error["code"], "agent_blocked");
+        assert!(error["message"].as_str().unwrap().contains("ask the user"));
+        assert!(rig.fake.take("agent.send_keys").is_empty());
+
+        *rig.fake.screen.lock().unwrap() =
+            "Reading src/main.rs\n✻ Working… (esc to interrupt)\n".into();
+        rig.ok("herdr_interrupt", json!({"thread": "w1:p1"}));
+        assert_eq!(rig.fake.take("agent.send_keys").len(), 1);
+    }
+
+    #[test]
+    fn an_agent_cannot_interrupt_the_thread_it_runs_in() {
+        let mut rig = rig(vec![resumable("w1:p1", "working", 3)], Some("w1:p1"));
+        let error = rig.failure("herdr_interrupt", json!({"thread": key("w1:p1")}));
+        assert_eq!(error["code"], "own_thread");
+        assert!(rig.fake.take("agent.send_keys").is_empty());
+    }
+
+    #[test]
+    fn an_interrupt_that_does_not_take_says_so_instead_of_pressing_again() {
+        let mut rig = rig(vec![resumable("w1:p1", "working", 3)], None);
+        rig.refuse("agent.wait", "timeout");
+        let still = rig.ok("herdr_interrupt", json!({"thread": "w1:p1"}));
+        assert_eq!(
+            (&still["interrupted"], &still["timed_out"], &still["state"]),
+            (&json!(true), &json!(true), &json!("working"))
+        );
+        assert!(still["next"].as_str().unwrap().contains("herdr_read"));
+        assert_eq!(rig.fake.take("agent.send_keys").len(), 1);
     }
 
     #[test]
