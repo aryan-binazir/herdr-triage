@@ -108,9 +108,18 @@ impl Store {
         self.sync_request().exists()
     }
 
-    pub fn wake_lock_path(&self, until: i64) -> io::Result<PathBuf> {
-        fs::create_dir_all(&self.dir)?;
-        Ok(self.dir.join(format!("wake-{until}.lock")))
+    /// `None` if another sleeper already holds `until`.
+    pub fn try_wake_lock(&self, until: i64) -> io::Result<Option<WakeLock>> {
+        let name = format!("wake-{until}.lock");
+        let file = self.open_lock(&name)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(WakeLock {
+                file,
+                path: self.dir.join(name),
+            })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(error),
+        }
     }
 
     pub fn prune_wake_locks(&self, now: i64) {
@@ -136,23 +145,22 @@ impl Store {
     }
 
     pub fn close_lock(&self) -> io::Result<fs::File> {
-        fs::create_dir_all(&self.dir)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.dir.join("close.lock"))?;
+        let lock = self.open_lock("close.lock")?;
         lock.lock()?;
         Ok(lock)
     }
 
     fn lock_file(&self) -> io::Result<fs::File> {
+        self.open_lock("state.lock")
+    }
+
+    fn open_lock(&self, name: &str) -> io::Result<fs::File> {
         fs::create_dir_all(&self.dir)?;
         OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.dir.join("state.lock"))
+            .open(self.dir.join(name))
     }
 
     fn change_locked<T>(&self, change: impl FnOnce(&mut State) -> T) -> io::Result<T> {
@@ -200,6 +208,21 @@ impl Store {
         }
         tx.commit().map_err(broken)?;
         fs::rename(&json, json.with_extension("json.imported"))
+    }
+}
+
+/// One wake deadline's claim, held by the only sleeper waiting for it.
+pub struct WakeLock {
+    file: fs::File,
+    path: PathBuf,
+}
+
+impl WakeLock {
+    /// Frees the deadline for a new sleeper; sleepers that already opened this lock stay shut out
+    /// until the returned file is dropped.
+    pub fn unlink(self) -> fs::File {
+        let _ = fs::remove_file(self.path);
+        self.file
     }
 }
 
@@ -832,5 +855,57 @@ mod tests {
             .transact(|state| (state.records["closed"].ended, state.records["open"].ended))
             .unwrap();
         assert_eq!(ended, (true, false));
+    }
+
+    #[test]
+    fn one_sleeper_holds_each_wake_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("server"));
+        let first = store.try_wake_lock(100).unwrap();
+        assert!(first.is_some());
+        assert!(dir.path().join("server/wake-100.lock").exists());
+        assert!(store.try_wake_lock(100).unwrap().is_none());
+        assert!(store.try_wake_lock(101).unwrap().is_some());
+        drop(first);
+        assert!(store.try_wake_lock(100).unwrap().is_some());
+        assert!(dir.path().join("server/wake-100.lock").exists());
+    }
+
+    #[test]
+    fn an_unlinked_wake_lock_frees_its_deadline_and_still_shuts_out_earlier_openers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().to_owned());
+        let path = dir.path().join("wake-100.lock");
+        let lock = store.try_wake_lock(100).unwrap().unwrap();
+        let earlier_opener = fs::File::open(&path).unwrap();
+        let held = lock.unlink();
+        assert!(!path.exists());
+        assert!(store.try_wake_lock(100).unwrap().is_some());
+        assert!(matches!(
+            earlier_opener.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        earlier_opener.try_lock().unwrap();
+    }
+
+    #[test]
+    fn pruning_removes_only_wake_locks_whose_deadline_has_passed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().to_owned());
+        for until in [99, 100, 101] {
+            store.try_wake_lock(until).unwrap().unwrap();
+        }
+        store.prune_wake_locks(100);
+        let left = |until: i64| dir.path().join(format!("wake-{until}.lock")).exists();
+        assert_eq!([left(99), left(100), left(101)], [false, true, true]);
+    }
+
+    #[test]
+    fn a_wake_lock_in_an_unusable_store_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-directory");
+        fs::write(&file, "").unwrap();
+        assert!(Store::at(file).try_wake_lock(100).is_err());
     }
 }
