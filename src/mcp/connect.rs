@@ -33,7 +33,7 @@ fn apps() -> Vec<App> {
         let usual = home.as_ref().map(|home| home.join(".config"));
         let has_claude = |dir: &PathBuf| dir.join("Claude").is_dir();
         crate::paths::OF_PROCESS
-            .mcp_config_home()
+            .config_home()
             .into_iter()
             .chain(usual)
             .find(has_claude)
@@ -81,7 +81,7 @@ pub fn connect() -> Result<String, String> {
         command: text(&binary)?,
         env: vec![("HERDR_PLUGIN_STATE_DIR", text(&state)?)],
     };
-    if let Some(config) = crate::paths::OF_PROCESS.mcp_config_home() {
+    if let Some(config) = crate::paths::OF_PROCESS.config_home() {
         server.env.push(("XDG_CONFIG_HOME", text(&config)?));
     }
 

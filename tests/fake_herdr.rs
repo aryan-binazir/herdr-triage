@@ -439,18 +439,21 @@ fn hooks_keep_a_link_to_the_binary_where_mcp_clients_start_it() {
 }
 
 #[test]
-fn without_herdrs_own_variables_the_socket_and_state_are_found_through_xdg_and_home() {
+fn with_herdrs_own_variables_empty_the_socket_and_state_are_found_through_xdg_and_home() {
     let herdr = FakeHerdr::start(vec![agent("w1:p1", "idle", 3)]);
     let dir = herdr.dir.path();
     std::fs::create_dir_all(dir.join("xdg/herdr")).unwrap();
     std::os::unix::fs::symlink(&herdr.socket, dir.join("xdg/herdr/herdr.sock")).unwrap();
+    let untidied = format!("{}/./xdg//.", dir.to_str().unwrap());
     let output = Command::new(env!("CARGO_BIN_EXE_herdr-triage"))
         .arg("sync")
         .current_dir(dir)
         .env_clear()
         .env("HOME", dir.join("home"))
-        .env("XDG_CONFIG_HOME", "./xdg//.")
+        .env("XDG_CONFIG_HOME", &untidied)
         .env("XDG_STATE_HOME", "state")
+        .env("HERDR_SOCKET_PATH", "")
+        .env("HERDR_PLUGIN_STATE_DIR", "")
         .output()
         .unwrap();
     assert!(
@@ -461,14 +464,17 @@ fn without_herdrs_own_variables_the_socket_and_state_are_found_through_xdg_and_h
 
     assert_eq!(herdr.take("pane.report_metadata").len(), 1);
     assert!(!dir.join("state").exists());
+    assert!(!dir.join("herdr-triage").exists());
     let state = dir.join("home/.local/state/herdr/plugins/ar.triage");
     assert!(state.join("herdr-triage").is_symlink());
-    let store_named_for_the_untidied_socket_path = state.join("b35c552054312c41");
-    assert!(
-        store_named_for_the_untidied_socket_path
-            .join("triage.sqlite3")
-            .is_file()
-    );
+    let stores: Vec<_> = std::fs::read_dir(&state)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != "herdr-triage")
+        .collect();
+    let untidied_socket = format!("{untidied}/herdr/herdr.sock");
+    assert_eq!(stores, [fnv1a_hex(untidied_socket.as_bytes())]);
+    assert!(state.join(&stores[0]).join("triage.sqlite3").is_file());
 }
 
 #[test]
@@ -885,4 +891,80 @@ fn a_server_an_app_starts_drives_the_plugins_herdr_and_obeys_its_off_switch() {
     let refused = &refused["result"]["structuredContent"]["error"];
     assert_eq!(refused["code"], "disabled");
     assert!(desktop.herdr.take("agent.list").is_empty());
+}
+
+fn fnv1a_hex(bytes: &[u8]) -> String {
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
+
+#[test]
+fn connect_pins_apps_to_the_config_home_the_plugin_reads_passing_over_a_relative_one() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let desktop = desktop();
+    let dir = desktop.herdr.dir.path();
+    let home = dir.join("home");
+    let connect = || {
+        Command::new(env!("CARGO_BIN_EXE_herdr-triage"))
+            .args(["mcp", "connect"])
+            .current_dir(dir)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", "xdg")
+            .env("CODEX_HOME", desktop.codex.parent().unwrap())
+            .env("HERDR_SOCKET_PATH", &desktop.herdr.socket)
+            .env("HERDR_PLUGIN_STATE_DIR", desktop.herdr.state_dir())
+            .output()
+            .unwrap()
+    };
+    assert!(connect().status.success());
+    let config = home.join(".config");
+    let claude = desktop.claude_server();
+    assert_eq!(claude["env"]["XDG_CONFIG_HOME"], json!(config));
+    assert!(!dir.join("xdg").exists());
+    std::fs::create_dir_all(config.join("herdr")).unwrap();
+    std::os::unix::fs::symlink(&desktop.herdr.socket, config.join("herdr/herdr.sock")).unwrap();
+    let ask = |request: Value| {
+        let mut server = Command::new(claude["command"].as_str().unwrap())
+            .arg("mcp")
+            .env_clear()
+            .env("HOME", &home)
+            .envs(
+                claude["env"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(name, value)| (name, value.as_str().unwrap())),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(server.stdin.take().unwrap(), "{request}").unwrap();
+        let output = server.wait_with_output().unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let threads = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": "herdr_threads", "arguments": {}}});
+    let listed = ask(threads.clone());
+    assert_eq!(listed["result"]["isError"], false, "{listed}");
+    assert!(!desktop.herdr.take("agent.list").is_empty());
+
+    std::fs::write(config.join("herdr-triage/mcp.yaml"), "enabled: false\n").unwrap();
+    let refused = ask(threads);
+    assert_eq!(
+        refused["result"]["structuredContent"]["error"]["code"],
+        "disabled"
+    );
+    desktop.herdr.take("notification.show");
+    let refused = connect();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("turned off"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
 }
