@@ -449,7 +449,7 @@ fn without_herdrs_own_variables_the_socket_and_state_are_found_through_xdg_and_h
         .current_dir(dir)
         .env_clear()
         .env("HOME", dir.join("home"))
-        .env("XDG_CONFIG_HOME", "xdg")
+        .env("XDG_CONFIG_HOME", "./xdg//.")
         .env("XDG_STATE_HOME", "state")
         .output()
         .unwrap();
@@ -463,8 +463,8 @@ fn without_herdrs_own_variables_the_socket_and_state_are_found_through_xdg_and_h
     assert!(!dir.join("state").exists());
     let state = dir.join("home/.local/state/herdr/plugins/ar.triage");
     assert!(state.join("herdr-triage").is_symlink());
-    // The store is named for the socket path as spelled, so a relative one must stay relative.
-    assert!(state.join("faa821883d116c0c/triage.sqlite3").is_file());
+    // The store is named for the socket path as spelled, so the fallback must not tidy it.
+    assert!(state.join("b35c552054312c41/triage.sqlite3").is_file());
 }
 
 #[test]

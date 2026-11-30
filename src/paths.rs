@@ -1,8 +1,3 @@
-//! Where the plugin's files are, as the environment says.
-//!
-//! The rules disagree on what they accept (a relative directory, an empty value, no `HOME`); each
-//! is as its callers had it, and the tests say which is which.
-
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -88,11 +83,7 @@ mod tests {
         })
     }
 
-    fn at(path: &str) -> PathBuf {
-        PathBuf::from(path)
-    }
-
-    /// `Path` equality forgives a trailing slash or a `./`; the store's name for a socket does not.
+    /// `Path` equality forgives a trailing slash or an interior `./`; the store's name for a socket does not.
     fn spelled(path: &Path) -> &str {
         path.to_str().unwrap_or("not UTF-8")
     }
@@ -126,10 +117,15 @@ mod tests {
         );
         assert_eq!(
             paths.plugin_config_dir(),
-            Some(at("/home/kit/.config/herdr/plugins/config/ar.triage"))
+            Some(PathBuf::from(
+                "/home/kit/.config/herdr/plugins/config/ar.triage"
+            ))
         );
-        assert_eq!(paths.mcp_config_home(), Some(at("/home/kit/.config")));
-        assert_eq!(paths.t3_home(), Some(at("/home/kit/.t3")));
+        assert_eq!(
+            paths.mcp_config_home(),
+            Some(PathBuf::from("/home/kit/.config"))
+        );
+        assert_eq!(paths.t3_home(), Some(PathBuf::from("/home/kit/.t3")));
     }
 
     #[test]
@@ -161,14 +157,31 @@ mod tests {
         assert_eq!(spelled(&relative.socket_path()), "xdg/herdr/herdr.sock");
         assert_eq!(
             relative.plugin_config_dir(),
-            Some(at("xdg/herdr/plugins/config/ar.triage"))
+            Some(PathBuf::from("xdg/herdr/plugins/config/ar.triage"))
         );
 
         let empty = paths(&[("HOME", "/home/kit"), ("XDG_CONFIG_HOME", "")]);
         assert_eq!(spelled(&empty.socket_path()), "herdr/herdr.sock");
         assert_eq!(
             empty.plugin_config_dir(),
-            Some(at("herdr/plugins/config/ar.triage"))
+            Some(PathBuf::from("herdr/plugins/config/ar.triage"))
+        );
+
+        let absolute = paths(&[("HOME", "/home/kit"), ("XDG_CONFIG_HOME", "/xdg")]);
+        assert_eq!(spelled(&absolute.socket_path()), "/xdg/herdr/herdr.sock");
+        assert_eq!(
+            absolute.plugin_config_dir(),
+            Some(PathBuf::from("/xdg/herdr/plugins/config/ar.triage"))
+        );
+
+        let relative_home = paths(&[("HOME", "kit")]);
+        assert_eq!(
+            spelled(&relative_home.socket_path()),
+            "kit/.config/herdr/herdr.sock"
+        );
+        assert_eq!(
+            relative_home.plugin_config_dir(),
+            Some(PathBuf::from("kit/.config/herdr/plugins/config/ar.triage"))
         );
 
         let empty_home = paths(&[("HOME", "")]);
@@ -178,18 +191,21 @@ mod tests {
         );
         assert_eq!(
             empty_home.plugin_config_dir(),
-            Some(at(".config/herdr/plugins/config/ar.triage"))
+            Some(PathBuf::from(".config/herdr/plugins/config/ar.triage"))
         );
     }
 
     #[test]
     fn the_mcp_config_home_passes_over_anything_not_absolute() {
         let absolute = paths(&[("HOME", "/home/kit"), ("XDG_CONFIG_HOME", "/xdg")]);
-        assert_eq!(absolute.mcp_config_home(), Some(at("/xdg")));
+        assert_eq!(absolute.mcp_config_home(), Some(PathBuf::from("/xdg")));
 
         for ignored in ["xdg", ""] {
             let paths = paths(&[("HOME", "/home/kit"), ("XDG_CONFIG_HOME", ignored)]);
-            assert_eq!(paths.mcp_config_home(), Some(at("/home/kit/.config")));
+            assert_eq!(
+                paths.mcp_config_home(),
+                Some(PathBuf::from("/home/kit/.config"))
+            );
         }
         for home in ["kit", ""] {
             assert_eq!(paths(&[("HOME", home)]).mcp_config_home(), None);
@@ -211,6 +227,11 @@ mod tests {
                 "kit/.local/state/herdr/plugins/ar.triage"
             );
         }
+
+        assert_eq!(
+            spelled(&paths(&[("HOME", "")]).state_root()),
+            ".local/state/herdr/plugins/ar.triage"
+        );
     }
 
     #[test]
@@ -219,7 +240,9 @@ mod tests {
         assert_eq!(renamed.plugin_id(), "kit.fork");
         assert_eq!(
             renamed.plugin_config_dir(),
-            Some(at("/home/kit/.config/herdr/plugins/config/kit.fork"))
+            Some(PathBuf::from(
+                "/home/kit/.config/herdr/plugins/config/kit.fork"
+            ))
         );
         assert_eq!(
             spelled(&renamed.state_root()),
@@ -248,12 +271,15 @@ mod tests {
     #[test]
     fn t3_passes_over_empty_values_and_takes_relative_ones() {
         let empty = paths(&[("HOME", "/home/kit"), ("T3CODE_HOME", "")]);
-        assert_eq!(empty.t3_home(), Some(at("/home/kit/.t3")));
+        assert_eq!(empty.t3_home(), Some(PathBuf::from("/home/kit/.t3")));
 
         let relative = paths(&[("HOME", "/home/kit"), ("T3CODE_HOME", "t3")]);
-        assert_eq!(relative.t3_home(), Some(at("t3")));
+        assert_eq!(relative.t3_home(), Some(PathBuf::from("t3")));
 
-        assert_eq!(paths(&[("HOME", "kit")]).t3_home(), Some(at("kit/.t3")));
+        assert_eq!(
+            paths(&[("HOME", "kit")]).t3_home(),
+            Some(PathBuf::from("kit/.t3"))
+        );
         assert_eq!(paths(&[("HOME", "")]).t3_home(), None);
     }
 }
