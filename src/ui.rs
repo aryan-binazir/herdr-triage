@@ -1253,12 +1253,15 @@ mod tests {
                 ("p1", "settled", Status::Idle),
                 ("p2", "snoozed", Status::Idle),
                 ("p3", "pinned and snoozed", Status::Idle),
+                ("p4", "pinned and settled on exit", Status::Idle),
             ],
         )
         .act("p1", Action::ToggleSettle)
         .act("p2", Action::Snooze(NOW + 60))
         .act("p3", Action::TogglePin)
-        .act("p3", Action::Snooze(NOW + 60));
+        .act("p3", Action::Snooze(NOW + 60))
+        .act("p4", Action::TogglePin)
+        .close("p4");
         let items = listed(&fixture);
         let key = KeyCode::Char;
         assert_keys(
@@ -1296,8 +1299,14 @@ mod tests {
             "pinned and snoozed",
             &[
                 (key('z'), Some("wake"), applies("p3", Action::Wake)),
-                (key('p'), Some("unpin"), applies("p3", Action::TogglePin)),
+                (key('p'), Some("pin"), applies("p3", Action::TogglePin)),
             ],
+        );
+        let pins = applies("p4", Action::TogglePin);
+        assert_keys(
+            &items,
+            "pinned and settled on exit",
+            &[(key('p'), Some("pin"), pins)],
         );
     }
 
@@ -1417,7 +1426,15 @@ mod tests {
         let unpins = t3("t3-pinned", Op::Unpin);
         assert_keys(&items, "t3-pinned", &[(key('p'), Some("unpin"), unpins)]);
         let wakes = t3("t3-snoozed", Op::Unsnooze);
-        assert_keys(&items, "t3-snoozed", &[(key('z'), Some("wake"), wakes)]);
+        let still_unpins = t3("t3-snoozed", Op::Unpin);
+        assert_keys(
+            &items,
+            "t3-snoozed",
+            &[
+                (key('z'), Some("wake"), wakes),
+                (key('p'), Some("unpin"), still_unpins),
+            ],
+        );
         let unsettles = t3("t3-settled", Op::Unsettle);
         assert_keys(
             &items,

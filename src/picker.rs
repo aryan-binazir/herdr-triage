@@ -451,7 +451,7 @@ impl Picker {
                     act(T3Op::MarkUnread, Action::ToggleUnread),
                 )
             },
-            if row.pinned {
+            if row.pinned && (t3.is_some() || row.park.is_none()) {
                 bound("p", "unpin", act(T3Op::Unpin, Action::TogglePin))
             } else {
                 bound("p", "pin", act(T3Op::Pin, Action::TogglePin))
@@ -948,6 +948,7 @@ impl Item {
                 },
                 crate::t3::T3Thread {
                     snoozed_until: Some(now + 600),
+                    pinned: true,
                     ..thread("t3-snoozed")
                 },
                 crate::t3::T3Thread {
