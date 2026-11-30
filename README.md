@@ -198,7 +198,8 @@ time. It speaks MCP over stdin and stdout; there is no daemon, port or login. In
 Once per machine, run the line for each client you use, then restart it:
 
 ```sh
-server="${XDG_STATE_HOME:-$HOME/.local/state}/herdr/plugins/ar.triage/herdr-triage"
+case ${XDG_STATE_HOME-} in /*) state=$XDG_STATE_HOME ;; *) state=$HOME/.local/state ;; esac
+server="${HERDR_PLUGIN_STATE_DIR:-$state/herdr/plugins/ar.triage}/herdr-triage"
 
 claude mcp add --scope user herdr -- "$server" mcp          # Claude Code
 pi mcp add herdr -- "$server" mcp                           # Pi
@@ -230,8 +231,8 @@ Herdr also shows it as a notification if you have turned its toasts on; they are
 
 The server is the plugin's own binary. Each plugin update installs it in a new directory, so
 Herdr's hooks keep a link to the current one at `~/.local/state/herdr/plugins/ar.triage/herdr-triage`
-(under `$XDG_STATE_HOME` if you set it to an absolute path; a relative one is ignored, so leave
-it out of the commands above). It appears the first time one of the plugin's hooks runs
+(under `$XDG_STATE_HOME` if you set it to an absolute path; a relative one is ignored, as in the
+commands above). It appears the first time one of the plugin's hooks runs
 after an install, such as when you switch panes. Every client is pointed at that link, so
 they keep working across updates.
 
@@ -258,7 +259,8 @@ Any client that starts a stdio MCP server works the same way. These environment 
   `env` of its `herdr` entry, which the connect action leaves in place.
 - `XDG_CONFIG_HOME`, and `XDG_STATE_HOME` or `HERDR_PLUGIN_STATE_DIR`, if you set them for
   Herdr: a client that does not pass them on has the server read other settings, with the off
-  switch in them, and another triage database.
+  switch in them, and another triage database. The server follows `XDG_CONFIG_HOME` and
+  `XDG_STATE_HOME` only when they are absolute paths, so set them that way.
 
 ### Turn it off on a machine
 
@@ -278,7 +280,7 @@ edit your files.
 
 ### What it launches
 
-`~/.config/herdr-triage/mcp.yaml` (under `$XDG_CONFIG_HOME` if set, on Linux and macOS alike). The
+`~/.config/herdr-triage/mcp.yaml` (under `$XDG_CONFIG_HOME` if set to an absolute path, on Linux and macOS alike). The
 server writes this file with its defaults the first time it runs, as does the connect action, and
 reads it on every tool call:
 
@@ -415,7 +417,7 @@ Threads live in a SQLite database in Herdr's plugin state directory, one per Her
 by earlier versions (`state.json`) is imported once.
 
 The MCP server is started by its client, not by Herdr, and finds the same database at
-`$XDG_STATE_HOME/herdr/plugins/ar.triage` (else `~/.local/state/herdr/plugins/ar.triage`); set
+`$XDG_STATE_HOME/herdr/plugins/ar.triage` if that is absolute (else `~/.local/state/herdr/plugins/ar.triage`); set
 `HERDR_PLUGIN_STATE_DIR` for it if your Herdr keeps plugin state elsewhere.
 
 Herdr doesn't run startup hooks on install or enable, so the sidebar adopts the triage order at the

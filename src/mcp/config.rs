@@ -232,7 +232,7 @@ fn builtin(harness: &str) -> Harness {
 }
 
 pub fn path() -> Option<PathBuf> {
-    let home = crate::paths::OF_PROCESS.mcp_config_home()?;
+    let home = crate::paths::OF_PROCESS.config_home()?;
     Some(home.join("herdr-triage").join("mcp.yaml"))
 }
 
