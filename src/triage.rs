@@ -1401,6 +1401,10 @@ impl State {
                 record.close_requested = None;
                 Ok(After::Nothing)
             }
+            Action::Ensure(Want::Unpinned) => {
+                record.pinned = false;
+                Ok(After::Nothing)
+            }
             Action::Forget | Action::Ensure(_) => Ok(After::Nothing),
         };
         if after.is_ok() {
@@ -1438,6 +1442,8 @@ impl State {
             Want::Awake => matches!(park, Some(Park::Snoozed { .. })).then_some(Action::Wake),
             Want::Open => (!live).then_some(Action::Reopen),
             Want::Pinned => (!pinned).then_some(Action::TogglePin),
+            // A toggle on a parked thread brings it back pinned, so a parked one unpins in place.
+            Want::Unpinned if park.is_some() => pinned.then_some(action),
             Want::Unpinned => pinned.then_some(Action::TogglePin),
             Want::Read => shown.unseen().then_some(Action::ToggleUnread),
             Want::Unread => (!shown.unseen()).then_some(Action::ToggleUnread),
@@ -2764,6 +2770,22 @@ mod tests {
             reopened,
             Ok(After::Nothing),
             "a live thread is already open"
+        );
+    }
+
+    #[test]
+    fn unpinning_a_pinned_snoozed_thread_leaves_it_snoozed() {
+        let agent = agent("k", Status::Idle, 3);
+        let mut state = State::default();
+        state.reconcile("g", std::slice::from_ref(&agent), 100);
+        act(&mut state, &agent, Action::TogglePin).unwrap();
+        act(&mut state, &agent, Action::Snooze(1_000)).unwrap();
+        let unpinned = state.apply("k", Some(&agent), Action::Ensure(Want::Unpinned), 100);
+        assert_eq!(unpinned, Ok(After::Nothing));
+        assert!(!state.records["k"].pinned);
+        assert_eq!(
+            state.records["k"].park,
+            Some(Park::Snoozed { until: 1_000 })
         );
     }
 
