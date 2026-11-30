@@ -280,9 +280,9 @@ edit your files.
 
 ### What it launches
 
-`~/.config/herdr-triage/mcp.yaml` (under `$XDG_CONFIG_HOME` if set to an absolute path, on Linux and macOS alike). The
-server writes this file with its defaults the first time it runs, as does the connect action, and
-reads it on every tool call:
+`~/.config/herdr-triage/mcp.yaml` (under `$XDG_CONFIG_HOME` if set to an absolute path, on Linux
+and macOS alike). The server writes this file with its defaults the first time it runs, as does
+the connect action, and reads it on every tool call:
 
 ```yaml
 # false turns the server off on this machine: a client that starts it is offered no tools.
@@ -417,8 +417,8 @@ Threads live in a SQLite database in Herdr's plugin state directory, one per Her
 by earlier versions (`state.json`) is imported once.
 
 The MCP server is started by its client, not by Herdr, and finds the same database at
-`$XDG_STATE_HOME/herdr/plugins/ar.triage` if that is absolute (else `~/.local/state/herdr/plugins/ar.triage`); set
-`HERDR_PLUGIN_STATE_DIR` for it if your Herdr keeps plugin state elsewhere.
+`$XDG_STATE_HOME/herdr/plugins/ar.triage` if that is absolute (else
+`~/.local/state/herdr/plugins/ar.triage`); set `HERDR_PLUGIN_STATE_DIR` for it if your Herdr keeps plugin state elsewhere.
 
 Herdr doesn't run startup hooks on install or enable, so the sidebar adopts the triage order at the
 first agent event or the first time you open the picker.

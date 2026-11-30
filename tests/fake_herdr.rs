@@ -927,30 +927,38 @@ fn connect_pins_apps_to_the_config_home_the_plugin_reads_passing_over_a_relative
     assert!(!dir.join("xdg").exists());
     std::fs::create_dir_all(config.join("herdr")).unwrap();
     std::os::unix::fs::symlink(&desktop.herdr.socket, config.join("herdr/herdr.sock")).unwrap();
-    let mut server = Command::new(claude["command"].as_str().unwrap())
-        .arg("mcp")
-        .env_clear()
-        .env("HOME", &home)
-        .envs(
-            claude["env"]
-                .as_object()
-                .unwrap()
-                .iter()
-                .map(|(name, value)| (name, value.as_str().unwrap())),
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let ask = |request: Value| {
+        let mut server = Command::new(claude["command"].as_str().unwrap())
+            .arg("mcp")
+            .env_clear()
+            .env("HOME", &home)
+            .envs(
+                claude["env"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(name, value)| (name, value.as_str().unwrap())),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(server.stdin.take().unwrap(), "{request}").unwrap();
+        let output = server.wait_with_output().unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
     let threads = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                          "params": {"name": "herdr_threads", "arguments": {}}});
-    writeln!(server.stdin.take().unwrap(), "{threads}").unwrap();
-    let listed = server.wait_with_output().unwrap();
-    let listed = serde_json::from_slice::<Value>(&listed.stdout).unwrap();
+    let listed = ask(threads.clone());
     assert_eq!(listed["result"]["isError"], false, "{listed}");
     assert!(!desktop.herdr.take("agent.list").is_empty());
 
     std::fs::write(config.join("herdr-triage/mcp.yaml"), "enabled: false\n").unwrap();
+    let refused = ask(threads);
+    assert_eq!(
+        refused["result"]["structuredContent"]["error"]["code"],
+        "disabled"
+    );
     desktop.herdr.take("notification.show");
     let refused = connect();
     assert!(!refused.status.success());
