@@ -108,7 +108,6 @@ pub struct SnoozePrompt {
 
 struct Binding {
     key: &'static str,
-    /// What the footer calls the key; `None` keeps it out of the footer.
     hint: Option<&'static str>,
     press: Press,
 }
@@ -370,7 +369,6 @@ impl Picker {
         Effect::None
     }
 
-    /// In footer order.
     fn bindings(&self) -> Vec<Binding> {
         let bound = |key, hint, press| Binding {
             key,

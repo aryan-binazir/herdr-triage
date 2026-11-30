@@ -1200,8 +1200,6 @@ mod tests {
         Pressed::Does(Effect::Apply { key, action })
     }
 
-    /// For each `(key, hint, pressed)` on the row titled `label`: the footer names the key
-    /// with that hint, or leaves it out for `None`, and pressing it does `pressed`.
     fn assert_keys(items: &[Item], label: &str, keys: &[(KeyCode, Option<&str>, Pressed)]) {
         let open = BTreeSet::from([Section::Working, Section::Snoozed, Section::Settled]);
         for (key, hint, pressed) in keys {
