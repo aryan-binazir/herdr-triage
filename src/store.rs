@@ -211,15 +211,15 @@ impl Store {
     }
 }
 
-/// One wake deadline's claim, held by the only sleeper waiting for it.
+/// A held claim on one wake deadline.
 pub struct WakeLock {
     file: fs::File,
     path: PathBuf,
 }
 
 impl WakeLock {
-    /// Frees the deadline for a new sleeper; sleepers that already opened this lock stay shut out
-    /// until the returned file is dropped.
+    /// Removes the lock file, if it can, so a new sleeper may claim the deadline. The returned
+    /// file is still locked: sleepers that opened it before the removal stay shut out.
     pub fn unlink(self) -> fs::File {
         let _ = fs::remove_file(self.path);
         self.file
@@ -867,8 +867,10 @@ mod tests {
         assert!(store.try_wake_lock(100).unwrap().is_none());
         assert!(store.try_wake_lock(101).unwrap().is_some());
         drop(first);
+        let file = dir.path().join("server/wake-100.lock");
+        fs::write(&file, "kept").unwrap();
         assert!(store.try_wake_lock(100).unwrap().is_some());
-        assert!(dir.path().join("server/wake-100.lock").exists());
+        assert_eq!(fs::read(&file).unwrap(), b"kept");
     }
 
     #[test]
@@ -877,7 +879,7 @@ mod tests {
         let store = Store::at(dir.path().to_owned());
         let path = dir.path().join("wake-100.lock");
         let lock = store.try_wake_lock(100).unwrap().unwrap();
-        let earlier_opener = fs::File::open(&path).unwrap();
+        let earlier_opener = OpenOptions::new().write(true).open(&path).unwrap();
         let held = lock.unlink();
         assert!(!path.exists());
         assert!(store.try_wake_lock(100).unwrap().is_some());
