@@ -568,8 +568,8 @@ pub enum Closing {
 pub enum Reopening {
     /// The tab another reopen started is still there.
     Reused,
-    /// The thread is live again, or no longer recorded under the plan's key: focus the agent
-    /// Herdr lists under that key, if any.
+    /// The thread is live again, or no longer recorded under the plan's key: launch nothing. A
+    /// foreground reopen focuses the agent Herdr lists under that key, if any.
     FindAgent,
     /// Launch it, then report the tab's pane with `State::report_reopen`.
     Launch,
@@ -1084,7 +1084,8 @@ impl State {
     }
 
     /// Decides, under the store lock, whether a planned reopen still has to launch. `tried` is
-    /// the pane the caller already probed without success; `focus` says whether Herdr focused a tab.
+    /// the pane the caller already probed without success; `reuse` says whether a tab another
+    /// reopen started can be used, or fails when Herdr gave no answer.
     pub fn confirm_reopen(
         &self,
         plan: &ReopenPlan,

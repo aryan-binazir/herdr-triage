@@ -1130,7 +1130,13 @@ mod tests {
         assert!(fake.take("tab.create").is_empty());
 
         let (fake, mut session) = reopen_overtaken(true, came_back);
+        fake.take("agent.list");
         assert_eq!(session.act(KEY, Action::Reopen).unwrap(), Outcome::Reopened);
+        assert_eq!(
+            fake.take("agent.list").len(),
+            1,
+            "only the sync before the reopen"
+        );
         assert!(fake.take("pane.focus").is_empty());
         assert!(fake.take("agent.focus").is_empty());
         assert!(fake.take("tab.create").is_empty());
