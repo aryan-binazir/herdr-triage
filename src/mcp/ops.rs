@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, TimeZone};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::Env;
@@ -289,6 +289,170 @@ fn rfc3339(at: i64) -> String {
         .map_or_else(|| at.to_string(), |time| time.to_rfc3339())
 }
 
+pub struct Tool {
+    pub name: &'static str,
+    title: &'static str,
+    description: &'static str,
+    properties: Value,
+    required: &'static [&'static str],
+    read_only: bool,
+    destructive: bool,
+    pub run: Run,
+}
+
+#[derive(Clone, Copy)]
+pub enum Run {
+    Plain(fn(&mut Call, Value) -> Done),
+    Launch(fn(&mut Call, &LaunchArgs, Duration) -> Done),
+}
+
+pub fn tools() -> Vec<Tool> {
+    let mut tools = starting_tools();
+    tools.extend(thread_tools());
+    tools
+}
+
+fn starting_tools() -> Vec<Tool> {
+    vec![
+        Tool {
+            name: "herdr_projects",
+            title: "List Herdr projects",
+            description: "The projects open in Herdr: one per repository, with its workspaces and what a launch there starts by default.",
+            properties: json!({}),
+            required: &[],
+            read_only: true,
+            destructive: false,
+            run: Run::Plain(projects_tool),
+        },
+        Tool {
+            name: "herdr_capabilities",
+            title: "Show launch settings",
+            description: "The harnesses herdr_launch can start (pi, claude, codex), each one's default model and effort, per-project overrides, and the file the user sets them in.",
+            properties: json!({}),
+            required: &[],
+            read_only: true,
+            destructive: false,
+            run: Run::Plain(capabilities_tool),
+        },
+        Tool {
+            name: "herdr_launch",
+            title: "Launch an agent",
+            description: "Start a new agent thread in a new Git worktree of a project open in Herdr (its own workspace), and give it its first message. Leave out harness, model and effort to use the user's defaults. Returns its `thread` id. Next: herdr_wait, then herdr_read.",
+            properties: json!({
+                "title": {"type": "string", "description": "A short name for the work. Names the thread, and the branch unless `branch` is given."},
+                "project": {"type": "string", "description": "A project name from herdr_projects, a workspace id or label, or a path inside the repository. Left out: the project you are running in, when you run inside Herdr."},
+                "message": {"type": "string", "description": "The agent's first prompt. Left out, it starts idle."},
+                "harness": {"type": "string", "enum": HARNESSES},
+                "model": {"type": "string", "description": "A model name the harness accepts."},
+                "effort": {"type": "string", "description": "The harness's reasoning effort, such as low, medium or high."},
+                "branch": {"type": "string", "description": "The new worktree's branch. An existing one is checked out as it is, ignoring `base`."},
+                "base": {"type": "string", "description": "The ref the new branch starts from, such as origin/main."},
+                "request_id": {"type": "string", "description": "Any unique string. Repeat it when retrying a launch whose answer you did not get, so it is not started twice."},
+            }),
+            required: &["title"],
+            read_only: false,
+            destructive: false,
+            run: Run::Launch(launch_tool),
+        },
+    ]
+}
+
+fn thread_tools() -> Vec<Tool> {
+    let thread = json!({"type": "string", "description": "A thread id from herdr_threads or herdr_launch, or its pane id."});
+    vec![
+        Tool {
+            name: "herdr_send",
+            title: "Message an agent",
+            description: "Send a message to an open thread's agent, as if typed at its prompt. Any thread can be reached; prefer ones marked `mine`. Refused with `agent_working` mid-turn (herdr_wait first), and with `agent_blocked` while the agent waits on an approval or a question. Next: herdr_wait.",
+            properties: json!({"thread": thread, "message": {"type": "string"}}),
+            required: &["thread", "message"],
+            read_only: false,
+            destructive: false,
+            run: Run::Plain(send_tool),
+        },
+        Tool {
+            name: "herdr_read",
+            title: "Read an agent's screen",
+            description: "The most recent text on an open thread's terminal, newest last, with the thread's state. It is the screen, not a transcript: ask for more `lines` to see further back.",
+            properties: json!({
+                "thread": thread,
+                "lines": {"type": "integer", "description": format!("Rows to read. Default {READ_DEFAULT_LINES}, at most {READ_MAX_LINES}.")},
+                "max_chars": {"type": "integer", "description": format!("Keep this much of the end. Default {READ_DEFAULT_CHARS}, at most {READ_MAX_CHARS}.")},
+            }),
+            required: &["thread"],
+            read_only: true,
+            destructive: false,
+            run: Run::Plain(read_tool),
+        },
+        Tool {
+            name: "herdr_wait",
+            title: "Wait for an agent",
+            description: "Wait until an open thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn.",
+            properties: json!({
+                "thread": thread,
+                "timeout_ms": {"type": "integer", "description": format!("Default {WAIT_DEFAULT_MS}, at most {WAIT_MAX_MS}.")},
+            }),
+            required: &["thread"],
+            read_only: true,
+            destructive: false,
+            run: Run::Plain(wait_tool),
+        },
+        Tool {
+            name: "herdr_threads",
+            title: "List agent threads",
+            description: "Agent threads in Herdr with their triage state, the ones you launched (`mine`) first. Settled threads are left out unless asked for.",
+            properties: json!({
+                "project": {"type": "string", "description": "Only this project's threads."},
+                "mine": {"type": "boolean", "description": "Only threads you launched."},
+                "include_settled": {"type": "boolean"},
+                "limit": {"type": "integer", "description": format!("Default {LIST_DEFAULT}.")},
+            }),
+            required: &[],
+            read_only: true,
+            destructive: false,
+            run: Run::Plain(threads_tool),
+        },
+        Tool {
+            name: "herdr_organize",
+            title: "Triage a thread",
+            description: "Change a thread's place in the user's triage list. settle / unsettle: done with it, or not after all. snooze / wake: hide it until `until` or for `minutes`. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). undo: take back the last change, by anyone; needs no `thread`. forget: drop a closed thread for good, only when the user asks. An action already in effect changes nothing. Settling closes the agent's pane, and snoozing closes it when the agent can be reopened later and is neither working nor blocked; the last pane of a workspace stays open. Settling a working or blocked agent is refused.",
+            properties: json!({
+                "action": {"type": "string", "enum": Verb::LISTED},
+                "thread": thread,
+                "until": {"type": "string", "description": "For snooze: an RFC 3339 time with its offset."},
+                "minutes": {"type": "integer", "description": "For snooze: how long from now."},
+                "title": {"type": "string", "description": "For rename."},
+            }),
+            required: &["action"],
+            read_only: false,
+            destructive: true,
+            run: Run::Plain(organize_tool),
+        },
+    ]
+}
+
+impl Tool {
+    pub fn listing(&self) -> Value {
+        json!({
+            "name": self.name,
+            "title": self.title,
+            "description": self.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": self.properties,
+                "required": self.required,
+                "additionalProperties": false,
+            },
+            "annotations": {
+                "title": self.title,
+                "readOnlyHint": self.read_only,
+                "destructiveHint": self.destructive,
+                "openWorldHint": false,
+            },
+        })
+    }
+}
+
 fn decode<T: for<'de> Deserialize<'de>>(arguments: Value) -> Result<T, Failure> {
     let arguments = if arguments.is_null() {
         json!({})
@@ -420,7 +584,7 @@ fn selection_json(selection: &Selection) -> Value {
     json!({"harness": selection.harness, "model": selection.model, "effort": selection.effort})
 }
 
-pub fn projects_tool(call: &mut Call, arguments: Value) -> Done {
+fn projects_tool(call: &mut Call, arguments: Value) -> Done {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Args {}
@@ -458,7 +622,7 @@ pub fn projects_tool(call: &mut Call, arguments: Value) -> Done {
     Ok(json!({"projects": listed}))
 }
 
-pub fn capabilities_tool(call: &mut Call, arguments: Value) -> Done {
+fn capabilities_tool(call: &mut Call, arguments: Value) -> Done {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Args {}
@@ -820,7 +984,7 @@ pub fn suffix() -> Result<String, Failure> {
     Ok(format!("{:08x}", u32::from_be_bytes(bytes)))
 }
 
-pub fn send_tool(call: &mut Call, arguments: Value) -> Done {
+fn send_tool(call: &mut Call, arguments: Value) -> Done {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Args {
@@ -845,7 +1009,7 @@ pub fn send_tool(call: &mut Call, arguments: Value) -> Done {
     }))
 }
 
-pub fn read_tool(call: &mut Call, arguments: Value) -> Done {
+fn read_tool(call: &mut Call, arguments: Value) -> Done {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Args {
@@ -905,7 +1069,7 @@ fn compact_screen(screen: &str) -> String {
     text.trim_end().to_owned()
 }
 
-pub fn wait_tool(call: &mut Call, arguments: Value) -> Done {
+fn wait_tool(call: &mut Call, arguments: Value) -> Done {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Args {
@@ -945,7 +1109,7 @@ pub fn wait_tool(call: &mut Call, arguments: Value) -> Done {
     Ok(result)
 }
 
-pub fn threads_tool(call: &mut Call, arguments: Value) -> Done {
+fn threads_tool(call: &mut Call, arguments: Value) -> Done {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Args {
@@ -982,7 +1146,7 @@ pub fn threads_tool(call: &mut Call, arguments: Value) -> Done {
     }))
 }
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Verb {
     Settle,
@@ -997,6 +1161,23 @@ enum Verb {
     Rename,
     Forget,
     Undo,
+}
+
+impl Verb {
+    const LISTED: [Verb; 12] = [
+        Verb::Settle,
+        Verb::Unsettle,
+        Verb::Snooze,
+        Verb::Wake,
+        Verb::Reopen,
+        Verb::Pin,
+        Verb::Unpin,
+        Verb::MarkUnread,
+        Verb::MarkRead,
+        Verb::Rename,
+        Verb::Undo,
+        Verb::Forget,
+    ];
 }
 
 #[derive(Deserialize)]
@@ -1028,7 +1209,7 @@ impl OrganizeArgs {
     }
 }
 
-pub fn organize_tool(call: &mut Call, arguments: Value) -> Done {
+fn organize_tool(call: &mut Call, arguments: Value) -> Done {
     let args: OrganizeArgs = decode(arguments)?;
     let outcome = if args.action == Verb::Undo {
         call.session.undo()?

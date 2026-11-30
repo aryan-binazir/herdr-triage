@@ -1,0 +1,272 @@
+{
+  "tools": [
+    {
+      "name": "herdr_projects",
+      "title": "List Herdr projects",
+      "description": "The projects open in Herdr: one per repository, with its workspaces and what a launch there starts by default.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "List Herdr projects",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "herdr_capabilities",
+      "title": "Show launch settings",
+      "description": "The harnesses herdr_launch can start (pi, claude, codex), each one's default model and effort, per-project overrides, and the file the user sets them in.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Show launch settings",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "herdr_launch",
+      "title": "Launch an agent",
+      "description": "Start a new agent thread in a new Git worktree of a project open in Herdr (its own workspace), and give it its first message. Leave out harness, model and effort to use the user's defaults. Returns its `thread` id. Next: herdr_wait, then herdr_read.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "A short name for the work. Names the thread, and the branch unless `branch` is given."
+          },
+          "project": {
+            "type": "string",
+            "description": "A project name from herdr_projects, a workspace id or label, or a path inside the repository. Left out: the project you are running in, when you run inside Herdr."
+          },
+          "message": {
+            "type": "string",
+            "description": "The agent's first prompt. Left out, it starts idle."
+          },
+          "harness": {
+            "type": "string",
+            "enum": [
+              "pi",
+              "claude",
+              "codex"
+            ]
+          },
+          "model": {
+            "type": "string",
+            "description": "A model name the harness accepts."
+          },
+          "effort": {
+            "type": "string",
+            "description": "The harness's reasoning effort, such as low, medium or high."
+          },
+          "branch": {
+            "type": "string",
+            "description": "The new worktree's branch. An existing one is checked out as it is, ignoring `base`."
+          },
+          "base": {
+            "type": "string",
+            "description": "The ref the new branch starts from, such as origin/main."
+          },
+          "request_id": {
+            "type": "string",
+            "description": "Any unique string. Repeat it when retrying a launch whose answer you did not get, so it is not started twice."
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Launch an agent",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "herdr_send",
+      "title": "Message an agent",
+      "description": "Send a message to an open thread's agent, as if typed at its prompt. Any thread can be reached; prefer ones marked `mine`. Refused with `agent_working` mid-turn (herdr_wait first), and with `agent_blocked` while the agent waits on an approval or a question. Next: herdr_wait.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "thread": {
+            "type": "string",
+            "description": "A thread id from herdr_threads or herdr_launch, or its pane id."
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "thread",
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Message an agent",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "herdr_read",
+      "title": "Read an agent's screen",
+      "description": "The most recent text on an open thread's terminal, newest last, with the thread's state. It is the screen, not a transcript: ask for more `lines` to see further back.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "thread": {
+            "type": "string",
+            "description": "A thread id from herdr_threads or herdr_launch, or its pane id."
+          },
+          "lines": {
+            "type": "integer",
+            "description": "Rows to read. Default 100, at most 2000."
+          },
+          "max_chars": {
+            "type": "integer",
+            "description": "Keep this much of the end. Default 12000, at most 60000."
+          }
+        },
+        "required": [
+          "thread"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Read an agent's screen",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "herdr_wait",
+      "title": "Wait for an agent",
+      "description": "Wait until an open thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "thread": {
+            "type": "string",
+            "description": "A thread id from herdr_threads or herdr_launch, or its pane id."
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "Default 30000, at most 50000."
+          }
+        },
+        "required": [
+          "thread"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Wait for an agent",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "herdr_threads",
+      "title": "List agent threads",
+      "description": "Agent threads in Herdr with their triage state, the ones you launched (`mine`) first. Settled threads are left out unless asked for.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project": {
+            "type": "string",
+            "description": "Only this project's threads."
+          },
+          "mine": {
+            "type": "boolean",
+            "description": "Only threads you launched."
+          },
+          "include_settled": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Default 50."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "List agent threads",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "herdr_organize",
+      "title": "Triage a thread",
+      "description": "Change a thread's place in the user's triage list. settle / unsettle: done with it, or not after all. snooze / wake: hide it until `until` or for `minutes`. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). undo: take back the last change, by anyone; needs no `thread`. forget: drop a closed thread for good, only when the user asks. An action already in effect changes nothing. Settling closes the agent's pane, and snoozing closes it when the agent can be reopened later and is neither working nor blocked; the last pane of a workspace stays open. Settling a working or blocked agent is refused.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "settle",
+              "unsettle",
+              "snooze",
+              "wake",
+              "reopen",
+              "pin",
+              "unpin",
+              "mark_unread",
+              "mark_read",
+              "rename",
+              "undo",
+              "forget"
+            ]
+          },
+          "thread": {
+            "type": "string",
+            "description": "A thread id from herdr_threads or herdr_launch, or its pane id."
+          },
+          "until": {
+            "type": "string",
+            "description": "For snooze: an RFC 3339 time with its offset."
+          },
+          "minutes": {
+            "type": "integer",
+            "description": "For snooze: how long from now."
+          },
+          "title": {
+            "type": "string",
+            "description": "For rename."
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Triage a thread",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": false
+      }
+    }
+  ]
+}

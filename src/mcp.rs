@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::herdr::{self, Herdr};
 use crate::session::Session;
 use crate::store;
-use ops::{Call, Failure, LaunchArgs};
+use ops::{Call, Failure, LaunchArgs, Run, Tool};
 
 /// Revisions without JSON-RPC batches, which this server does not take.
 const PROTOCOLS: [&str; 2] = [NEWEST_PROTOCOL, "2024-11-05"];
@@ -107,157 +107,6 @@ fn switched_off_in(settings: Option<&Path>) -> String {
     format!("`enabled: false`{file}")
 }
 
-struct Tool {
-    name: &'static str,
-    title: &'static str,
-    description: &'static str,
-    properties: Value,
-    required: &'static [&'static str],
-    read_only: bool,
-    destructive: bool,
-}
-
-fn thread_id() -> Value {
-    json!({"type": "string", "description": "A thread id from herdr_threads or herdr_launch, or its pane id."})
-}
-
-fn tools() -> Vec<Tool> {
-    let mut tools = starting_tools();
-    tools.extend(thread_tools());
-    tools
-}
-
-fn starting_tools() -> Vec<Tool> {
-    vec![
-        Tool {
-            name: "herdr_projects",
-            title: "List Herdr projects",
-            description: "The projects open in Herdr: one per repository, with its workspaces and what a launch there starts by default.",
-            properties: json!({}),
-            required: &[],
-            read_only: true,
-            destructive: false,
-        },
-        Tool {
-            name: "herdr_capabilities",
-            title: "Show launch settings",
-            description: "The harnesses herdr_launch can start (pi, claude, codex), each one's default model and effort, per-project overrides, and the file the user sets them in.",
-            properties: json!({}),
-            required: &[],
-            read_only: true,
-            destructive: false,
-        },
-        Tool {
-            name: "herdr_launch",
-            title: "Launch an agent",
-            description: "Start a new agent thread in a new Git worktree of a project open in Herdr (its own workspace), and give it its first message. Leave out harness, model and effort to use the user's defaults. Returns its `thread` id. Next: herdr_wait, then herdr_read.",
-            properties: json!({
-                "title": {"type": "string", "description": "A short name for the work. Names the thread, and the branch unless `branch` is given."},
-                "project": {"type": "string", "description": "A project name from herdr_projects, a workspace id or label, or a path inside the repository. Left out: the project you are running in, when you run inside Herdr."},
-                "message": {"type": "string", "description": "The agent's first prompt. Left out, it starts idle."},
-                "harness": {"type": "string", "enum": config::HARNESSES},
-                "model": {"type": "string", "description": "A model name the harness accepts."},
-                "effort": {"type": "string", "description": "The harness's reasoning effort, such as low, medium or high."},
-                "branch": {"type": "string", "description": "The new worktree's branch. An existing one is checked out as it is, ignoring `base`."},
-                "base": {"type": "string", "description": "The ref the new branch starts from, such as origin/main."},
-                "request_id": {"type": "string", "description": "Any unique string. Repeat it when retrying a launch whose answer you did not get, so it is not started twice."},
-            }),
-            required: &["title"],
-            read_only: false,
-            destructive: false,
-        },
-    ]
-}
-
-fn thread_tools() -> Vec<Tool> {
-    let thread = thread_id();
-    vec![
-        Tool {
-            name: "herdr_send",
-            title: "Message an agent",
-            description: "Send a message to an open thread's agent, as if typed at its prompt. Any thread can be reached; prefer ones marked `mine`. Refused with `agent_working` mid-turn (herdr_wait first), and with `agent_blocked` while the agent waits on an approval or a question. Next: herdr_wait.",
-            properties: json!({"thread": thread, "message": {"type": "string"}}),
-            required: &["thread", "message"],
-            read_only: false,
-            destructive: false,
-        },
-        Tool {
-            name: "herdr_read",
-            title: "Read an agent's screen",
-            description: "The most recent text on an open thread's terminal, newest last, with the thread's state. It is the screen, not a transcript: ask for more `lines` to see further back.",
-            properties: json!({
-                "thread": thread,
-                "lines": {"type": "integer", "description": "Rows to read. Default 100, at most 2000."},
-                "max_chars": {"type": "integer", "description": "Keep this much of the end. Default 12000, at most 60000."},
-            }),
-            required: &["thread"],
-            read_only: true,
-            destructive: false,
-        },
-        Tool {
-            name: "herdr_wait",
-            title: "Wait for an agent",
-            description: "Wait until an open thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn.",
-            properties: json!({
-                "thread": thread,
-                "timeout_ms": {"type": "integer", "description": "Default 30000, at most 50000."},
-            }),
-            required: &["thread"],
-            read_only: true,
-            destructive: false,
-        },
-        Tool {
-            name: "herdr_threads",
-            title: "List agent threads",
-            description: "Agent threads in Herdr with their triage state, the ones you launched (`mine`) first. Settled threads are left out unless asked for.",
-            properties: json!({
-                "project": {"type": "string", "description": "Only this project's threads."},
-                "mine": {"type": "boolean", "description": "Only threads you launched."},
-                "include_settled": {"type": "boolean"},
-                "limit": {"type": "integer", "description": "Default 50."},
-            }),
-            required: &[],
-            read_only: true,
-            destructive: false,
-        },
-        Tool {
-            name: "herdr_organize",
-            title: "Triage a thread",
-            description: "Change a thread's place in the user's triage list. settle / unsettle: done with it, or not after all. snooze / wake: hide it until `until` or for `minutes`. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). undo: take back the last change, by anyone; needs no `thread`. forget: drop a closed thread for good, only when the user asks. An action already in effect changes nothing. Settling closes the agent's pane, and snoozing closes it when the agent can be reopened later and is neither working nor blocked; the last pane of a workspace stays open. Settling a working or blocked agent is refused.",
-            properties: json!({
-                "action": {"type": "string", "enum": ["settle", "unsettle", "snooze", "wake", "reopen", "pin", "unpin", "mark_unread", "mark_read", "rename", "undo", "forget"]},
-                "thread": thread,
-                "until": {"type": "string", "description": "For snooze: an RFC 3339 time with its offset."},
-                "minutes": {"type": "integer", "description": "For snooze: how long from now."},
-                "title": {"type": "string", "description": "For rename."},
-            }),
-            required: &["action"],
-            read_only: false,
-            destructive: true,
-        },
-    ]
-}
-
-fn listing(tool: &Tool) -> Value {
-    json!({
-        "name": tool.name,
-        "title": tool.title,
-        "description": tool.description,
-        "inputSchema": {
-            "type": "object",
-            "properties": tool.properties,
-            "required": tool.required,
-            "additionalProperties": false,
-        },
-        "annotations": {
-            "title": tool.title,
-            "readOnlyHint": tool.read_only,
-            "destructiveHint": tool.destructive,
-            "openWorldHint": false,
-        },
-    })
-}
-
 struct Server {
     env: Env,
     client: String,
@@ -270,7 +119,7 @@ impl Server {
         ops::config(&self.env).is_ok_and(|config| !config.enabled)
     }
 
-    fn call(&mut self, name: &str, arguments: Value) -> Result<Value, Failure> {
+    fn call(&mut self, run: Run, arguments: Value) -> Result<Value, Failure> {
         let config = ops::config(&self.env)?;
         if !config.enabled {
             return Err(Failure::new(
@@ -283,18 +132,10 @@ impl Server {
             ));
         }
         let who = format!("{}:{}", self.client, self.instance);
-        if name != "herdr_launch" {
-            let mut call = Call::open(&self.env, &who, &config)?;
-            return match name {
-                "herdr_projects" => ops::projects_tool(&mut call, arguments),
-                "herdr_capabilities" => ops::capabilities_tool(&mut call, arguments),
-                "herdr_send" => ops::send_tool(&mut call, arguments),
-                "herdr_read" => ops::read_tool(&mut call, arguments),
-                "herdr_wait" => ops::wait_tool(&mut call, arguments),
-                "herdr_threads" => ops::threads_tool(&mut call, arguments),
-                _ => ops::organize_tool(&mut call, arguments),
-            };
-        }
+        let run = match run {
+            Run::Plain(run) => return run(&mut Call::open(&self.env, &who, &config)?, arguments),
+            Run::Launch(run) => run,
+        };
         let args = LaunchArgs::decode(arguments)?;
         if let Some(first) = args
             .request_id
@@ -304,7 +145,7 @@ impl Server {
             return first.clone();
         }
         let result = Call::open(&self.env, &who, &config)
-            .and_then(|mut call| ops::launch_tool(&mut call, &args, ops::LAUNCH_BUDGET));
+            .and_then(|mut call| run(&mut call, &args, ops::LAUNCH_BUDGET));
         let worktree_asked_for = result
             .as_ref()
             .err()
@@ -354,18 +195,20 @@ impl Server {
             }
             "ping" => Ok(json!({})),
             "tools/list" => {
-                let offered = if self.off() { Vec::new() } else { tools() };
-                Ok(json!({"tools": offered.iter().map(listing).collect::<Vec<_>>()}))
+                let offered = if self.off() { Vec::new() } else { ops::tools() };
+                Ok(json!({"tools": offered.iter().map(Tool::listing).collect::<Vec<_>>()}))
             }
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default();
                 let arguments = params["arguments"].clone();
-                if !tools().iter().any(|tool| tool.name == name) {
-                    Err(json!({"code": -32602, "message": format!("unknown tool `{name}`")}))
-                } else if !(arguments.is_object() || arguments.is_null()) {
-                    Err(json!({"code": -32602, "message": "`arguments` must be an object"}))
-                } else {
-                    Ok(tool_result(self.call(name, arguments)))
+                match ops::tools().into_iter().find(|tool| tool.name == name) {
+                    None => {
+                        Err(json!({"code": -32602, "message": format!("unknown tool `{name}`")}))
+                    }
+                    Some(_) if !(arguments.is_object() || arguments.is_null()) => {
+                        Err(json!({"code": -32602, "message": "`arguments` must be an object"}))
+                    }
+                    Some(tool) => Ok(tool_result(self.call(tool.run, arguments))),
                 }
             }
             method => Err(json!({"code": -32601, "message": format!("no method `{method}`")})),
@@ -570,35 +413,130 @@ mod tests {
     }
 
     #[test]
-    fn every_tool_is_listed_with_a_closed_schema() {
+    fn the_tool_listing_a_client_reads_is_the_recorded_one_to_the_byte() {
+        let mut rig = rig(vec![], None);
+        let listed = rig.request("tools/list", json!({}));
+        let mut read = serde_json::to_string_pretty(&listed["result"]).unwrap();
+        read.push('\n');
+        assert_eq!(read, include_str!("mcp/tools_list.json"));
+    }
+
+    fn names_serde_takes(said: &str) -> Vec<&str> {
+        let (_, taken) = said.split_once(", ").unwrap();
+        let mut names: Vec<&str> = taken.split('`').skip(1).step_by(2).collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn every_tool_takes_the_arguments_it_lists_and_no_others() {
+        let mut rig = rig(vec![], None);
+        let listed = rig.request("tools/list", json!({}));
+        let samples = [
+            ("string", json!("x")),
+            ("integer", json!(1)),
+            ("boolean", json!(true)),
+        ];
+        let sample = |property: &Value| {
+            let of_its_type = |(kind, _): &&(&str, Value)| property["type"] == *kind;
+            let (_, plain) = samples.iter().find(of_its_type).unwrap();
+            property["enum"].get(0).unwrap_or(plain).clone()
+        };
+        for tool in listed["result"]["tools"].as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["additionalProperties"], false, "{name}");
+            let mut every = json!({});
+            for (property, described) in schema["properties"].as_object().unwrap() {
+                every[property] = sample(described);
+            }
+            let mut required_only = json!({});
+            for required in schema["required"].as_array().unwrap() {
+                let required = required.as_str().unwrap();
+                required_only[required] = every[required].clone();
+            }
+            let (with_every, with_required_only) = match name {
+                "herdr_projects" | "herdr_capabilities" => (None, None),
+                "herdr_launch" => (Some("project_not_found"), Some("project_required")),
+                "herdr_send" | "herdr_read" | "herdr_wait" => {
+                    (Some("thread_not_found"), Some("thread_not_found"))
+                }
+                "herdr_threads" => (Some("project_not_found"), None),
+                "herdr_organize" => (Some("thread_not_found"), Some("invalid_arguments")),
+                other => panic!("say what {other} answers when its arguments are taken"),
+            };
+            for (arguments, expected) in [
+                (every.clone(), with_every),
+                (required_only.clone(), with_required_only),
+            ] {
+                let answered = rig.tool(name, arguments.clone());
+                let error = answered.as_ref().err().map(|content| &content["error"]);
+                assert_eq!(
+                    error.and_then(|error| error["code"].as_str()),
+                    expected,
+                    "{name} {arguments}: {answered:?}"
+                );
+                let said = error.map_or("", |error| error["message"].as_str().unwrap());
+                assert!(!said.contains(" field `"), "{name} {arguments}: {said}");
+            }
+
+            let refused = |rig: &mut Rig, arguments: Value, why: &str| {
+                let error = rig.failure(name, arguments.clone());
+                assert_eq!(error["code"], "invalid_arguments", "{name} {arguments}");
+                let said = error["message"].as_str().unwrap().to_owned();
+                assert!(said.contains(why), "{name} {arguments}: {said}");
+                said
+            };
+            for required in required_only.as_object().unwrap().keys() {
+                let mut without = required_only.clone();
+                without.as_object_mut().unwrap().remove(required);
+                refused(&mut rig, without, &format!("missing field `{required}`"));
+            }
+            let mut with_another = required_only.clone();
+            with_another["not_listed"] = json!(1);
+            let said = refused(&mut rig, with_another, "unknown field `not_listed`");
+            let mut listed: Vec<&str> = every
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            listed.sort_unstable();
+            assert_eq!(names_serde_takes(&said), listed, "{name}: {said}");
+            for (property, described) in schema["properties"].as_object().unwrap() {
+                let of_another_type = samples
+                    .iter()
+                    .filter(|(kind, _)| described["type"] != *kind);
+                for (_, wrong) in of_another_type.chain([&("array", json!([]))]) {
+                    let mut mistyped = every.clone();
+                    mistyped[property] = wrong.clone();
+                    refused(&mut rig, mistyped, "invalid type");
+                }
+            }
+        }
+        assert!(rig.worktrees().is_empty());
+    }
+
+    #[test]
+    fn organize_takes_exactly_the_actions_it_lists() {
         let mut rig = rig(vec![], None);
         let listed = rig.request("tools/list", json!({}));
         let tools = listed["result"]["tools"].as_array().unwrap();
-        let names: Vec<&str> = tools
+        let organize = tools.iter().find(|tool| tool["name"] == "herdr_organize");
+        let actions = &organize.unwrap()["inputSchema"]["properties"]["action"]["enum"];
+        let mut actions: Vec<&str> = actions
+            .as_array()
+            .unwrap()
             .iter()
-            .map(|tool| tool["name"].as_str().unwrap())
+            .map(|a| a.as_str().unwrap())
             .collect();
+        actions.sort_unstable();
+        let error = rig.failure("herdr_organize", json!({"action": "not_listed"}));
+        assert_eq!(error["code"], "invalid_arguments");
         assert_eq!(
-            names,
-            [
-                "herdr_projects",
-                "herdr_capabilities",
-                "herdr_launch",
-                "herdr_send",
-                "herdr_read",
-                "herdr_wait",
-                "herdr_threads",
-                "herdr_organize"
-            ]
+            names_serde_takes(error["message"].as_str().unwrap()),
+            actions
         );
-        for tool in tools {
-            let schema = &tool["inputSchema"];
-            assert_eq!(schema["additionalProperties"], false, "{tool}");
-            for required in schema["required"].as_array().unwrap() {
-                let name = required.as_str().unwrap();
-                assert!(schema["properties"].get(name).is_some(), "{tool}");
-            }
-        }
     }
 
     #[test]
@@ -827,9 +765,14 @@ mod tests {
         let mut rig = rig(vec![], None);
         let arguments = json!({"project": "acme-api", "title": "Once", "request_id": "r1"});
         let first = rig.ok("herdr_launch", arguments.clone());
-        let again = rig.ok("herdr_launch", arguments);
+        let again = rig.ok("herdr_launch", arguments.clone());
         assert_eq!(first, again);
         assert_eq!(rig.worktrees().len(), 1);
+
+        rig.server.env.socket = rig.fake.dir.path().join("herdr-gone.sock");
+        let unreachable = rig.failure("herdr_threads", json!({}));
+        assert_eq!(unreachable["code"], "herdr_unavailable");
+        assert_eq!(rig.ok("herdr_launch", arguments), first);
     }
 
     #[test]
