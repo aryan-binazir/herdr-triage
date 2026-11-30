@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::triage::{Park, Record, Section, SessionRef, State, Thread, Unread};
 
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS threads (
@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS threads (
     settle_requested TEXT,
     close_requested TEXT
 );
+-- Apart from `threads`, which binaries from before it rewrite whole.
+CREATE TABLE IF NOT EXISTS seq_changes (key TEXT PRIMARY KEY, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
@@ -318,6 +320,7 @@ fn load(tx: &Transaction) -> rusqlite::Result<State> {
             launched_by: row.get(26)?,
             settle_requested: row.get(27)?,
             close_requested: row.get(28)?,
+            seq_changed_at: None,
         };
         Ok((row.get::<_, String>(0)?, record))
     })?;
@@ -325,6 +328,7 @@ fn load(tx: &Transaction) -> rusqlite::Result<State> {
         let (key, record) = row?;
         state.records.insert(key, record);
     }
+    load_seq_changes(tx, &mut state)?;
     let sections: Option<String> = tx
         .query_row(
             "SELECT value FROM settings WHERE name = 'open_sections'",
@@ -371,6 +375,7 @@ fn save(tx: &Transaction, state: &State, before: &State) -> rusqlite::Result<()>
                 delete.execute([key])?;
             }
         }
+        save_seq_changes(tx, state, before)?;
     }
     // last_status is unread by this release; v0.2.6 still requires it and accepts any text.
     let mut insert = tx.prepare(
@@ -460,6 +465,35 @@ fn save(tx: &Transaction, state: &State, before: &State) -> rusqlite::Result<()>
     Ok(())
 }
 
+fn load_seq_changes(tx: &Transaction, state: &mut State) -> rusqlite::Result<()> {
+    let mut changes = tx.prepare("SELECT key, at FROM seq_changes")?;
+    for change in changes.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))? {
+        let (key, at) = change?;
+        if let Some(record) = state.records.get_mut(&key) {
+            record.seq_changed_at = Some(at);
+        }
+    }
+    Ok(())
+}
+
+fn save_seq_changes(tx: &Transaction, state: &State, before: &State) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM seq_changes WHERE key NOT IN (SELECT key FROM threads)",
+        [],
+    )?;
+    let mut stamp = tx.prepare("INSERT OR REPLACE INTO seq_changes VALUES (?1, ?2)")?;
+    let mut unstamp = tx.prepare("DELETE FROM seq_changes WHERE key = ?1")?;
+    for (key, r) in &state.records {
+        let was = before.records.get(key).and_then(|b| b.seq_changed_at);
+        match r.seq_changed_at {
+            at if at == was => {}
+            Some(at) => drop(stamp.execute(params![key, at])?),
+            None => drop(unstamp.execute([key])?),
+        }
+    }
+    Ok(())
+}
+
 fn save_last_focused(tx: &Transaction, key: Option<&str>) -> rusqlite::Result<()> {
     match key {
         Some(key) => tx.execute(
@@ -494,6 +528,7 @@ mod tests {
             generation: "g1".into(),
             last_seq: 9,
             changed_at: Some(1_000),
+            seq_changed_at: Some(1_010),
             touched_at: 1_100,
             live: false,
             ended: true,
@@ -523,9 +558,10 @@ mod tests {
 
     #[test]
     fn migration_version_is_set_and_newer_versions_are_preserved() {
+        let later_tables = ["seq_changes"];
         assert_eq!(
             usize::try_from(SCHEMA_VERSION).unwrap(),
-            LATER_COLUMNS.len() + 1
+            LATER_COLUMNS.len() + later_tables.len() + 1
         );
         let dir = tempfile::tempdir().unwrap();
         let store = Store::at(dir.path().to_owned());
@@ -663,6 +699,48 @@ mod tests {
     }
 
     #[test]
+    fn a_binary_from_before_the_counter_time_rewrites_threads_without_losing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().to_owned());
+        store
+            .transact(|s| s.records.insert("k".into(), record()))
+            .unwrap();
+        let db = Connection::open(dir.path().join("triage.sqlite3")).unwrap();
+        let columns: Vec<String> = db
+            .prepare("SELECT name FROM pragma_table_info('threads')")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let known_to_v0_2_7: Vec<String> = columns
+            .into_iter()
+            .filter(|column| column != "seq_changed_at")
+            .collect();
+        let columns = known_to_v0_2_7.join(", ");
+        db.execute_batch(&format!(
+            "INSERT OR REPLACE INTO threads ({columns}) SELECT {columns} FROM threads"
+        ))
+        .unwrap();
+        let loaded = store.transact(|s| s.records["k"].clone()).unwrap();
+        assert_eq!(loaded.seq_changed_at, Some(1_010));
+
+        db.execute("DELETE FROM threads", []).unwrap();
+        let fresh = Record {
+            seq_changed_at: None,
+            ..record()
+        };
+        store
+            .transact(|s| s.records.insert("k".into(), fresh))
+            .unwrap();
+        let loaded = store.transact(|s| s.records["k"].clone()).unwrap();
+        assert_eq!(
+            loaded.seq_changed_at, None,
+            "a forgotten thread's time is not inherited"
+        );
+    }
+
+    #[test]
     fn rows_written_by_v0_2_6_load_and_are_rewritten_in_the_same_shape() {
         let dir = tempfile::tempdir().unwrap();
         let old = Connection::open(dir.path().join("triage.sqlite3")).unwrap();
@@ -694,15 +772,19 @@ mod tests {
         .unwrap();
         let written = raw_row(&old);
         let store = Store::at(dir.path().to_owned());
+        let from_v0_2_6 = Record {
+            seq_changed_at: None,
+            ..record()
+        };
         assert_eq!(
             store.transact(|s| s.records["k"].clone()).unwrap(),
-            record()
+            from_v0_2_6
         );
         store
             .transact(|s| s.records.get_mut("k").unwrap().title = None)
             .unwrap();
         store
-            .transact(|s| s.records.insert("k".into(), record()))
+            .transact(|s| s.records.insert("k".into(), from_v0_2_6))
             .unwrap();
         let mut rewritten = raw_row(&old);
         assert_eq!(

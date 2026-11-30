@@ -7,6 +7,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -139,7 +140,7 @@ impl Herdr {
     }
 
     pub fn at(path: &Path) -> io::Result<Self> {
-        UnixStream::connect(path)?;
+        connect(path, TIMEOUT)?;
         Ok(Self {
             path: path.to_owned(),
             next_id: 0,
@@ -191,7 +192,7 @@ impl Herdr {
         let id = format!("triage-{}", self.next_id);
         let request = json!({"id": id, "method": method, "params": params});
         // Herdr answers one request per connection, then closes it.
-        let mut stream = UnixStream::connect(&self.path)?;
+        let mut stream = connect(&self.path, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         let mut bytes = serde_json::to_vec(&request).map_err(io::Error::other)?;
@@ -285,6 +286,13 @@ impl Herdr {
             .map(drop)
     }
 
+    pub fn terminal_of(&mut self, pane_id: &str) -> io::Result<Option<String>> {
+        let found = self.request("pane.get", &json!({"pane_id": pane_id}), TIMEOUT)?;
+        Ok(found
+            .ok()
+            .and_then(|found| found["pane"]["terminal_id"].as_str().map(str::to_owned)))
+    }
+
     pub fn has_pane(&mut self, pane_id: &str) -> io::Result<bool> {
         let found = self.request("pane.get", &json!({"pane_id": pane_id}), TIMEOUT)?;
         Ok(found.is_ok())
@@ -364,6 +372,39 @@ impl Herdr {
         let params =
             json!({"plugin_id": plugin_id, "entrypoint": "picker", "focus": true, "env": env});
         self.call("plugin.pane.open", &params).map(drop)
+    }
+}
+
+type Connecting = mpsc::Receiver<io::Result<UnixStream>>;
+
+/// A Herdr that stops accepting connections fills its socket's backlog, where `connect` waits for
+/// ever.
+fn connect(path: &Path, within: Duration) -> io::Result<UnixStream> {
+    static STILL_CONNECTING: Mutex<Option<(PathBuf, Connecting)>> = Mutex::new(None);
+    let mut still_connecting = STILL_CONNECTING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let connecting = match still_connecting.take() {
+        Some((socket, connecting)) if socket == path => connecting,
+        _ => {
+            let (sent, connecting) = mpsc::channel();
+            let path = path.to_owned();
+            std::thread::spawn(move || sent.send(UnixStream::connect(path)));
+            connecting
+        }
+    };
+    match connecting.recv_timeout(within) {
+        Ok(connected) => connected,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            *still_connecting = Some((path.to_owned(), connecting));
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Herdr accepted no connection within {within:?}"),
+            ))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
+            "the connection attempt ended without a result",
+        )),
     }
 }
 

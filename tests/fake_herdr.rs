@@ -15,8 +15,29 @@ impl FakeHerdr {
             .env("HERDR_SOCKET_PATH", &self.socket)
             .env("HERDR_PLUGIN_ID", "ar.triage")
             .env("HERDR_PLUGIN_STATE_DIR", self.state_dir())
-            .env("HERDR_PLUGIN_CONFIG_DIR", self.dir.path().join("config"));
+            .env("HERDR_PLUGIN_CONFIG_DIR", self.dir.path().join("config"))
+            .env("XDG_CONFIG_HOME", self.dir.path().join("xdg"))
+            .env_remove("HERDR_PANE_ID");
         command
+    }
+
+    fn mcp_tool(&self, name: &str, arguments: &Value) -> Value {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let mut server = self
+            .command(&["mcp"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": name, "arguments": arguments}});
+        writeln!(server.stdin.take().unwrap(), "{call}").unwrap();
+        let output = server.wait_with_output().unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        reply["result"]["structuredContent"].clone()
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -967,4 +988,282 @@ fn connect_pins_apps_to_the_config_home_the_plugin_reads_passing_over_a_relative
         "{}",
         String::from_utf8_lossy(&refused.stderr)
     );
+}
+
+#[test]
+fn the_threads_feed_prints_what_herdr_threads_answers_with_a_change_counter_and_time() {
+    let herdr = FakeHerdr::start(vec![
+        agent("w1:p1", "done", 3),
+        agent("w1:p2", "working", 7),
+    ]);
+    let printed = herdr.run(&["threads", "--json"]);
+    let fed: Value = serde_json::from_slice(&printed.stdout).unwrap();
+    assert_eq!(fed, herdr.mcp_tool("herdr_threads", &json!({})));
+
+    let rows = fed["threads"].as_array().unwrap();
+    let counters: Vec<(&Value, &Value)> = rows
+        .iter()
+        .map(|row| (&row["pane_id"], &row["state_change_seq"]))
+        .collect();
+    assert!(counters.contains(&(&json!("w1:p1"), &json!(3))), "{fed}");
+    assert!(counters.contains(&(&json!("w1:p2"), &json!(7))), "{fed}");
+    for row in rows {
+        let changed_at = row["changed_at"].as_str().unwrap();
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(changed_at).is_ok(),
+            "{changed_at}"
+        );
+    }
+
+    herdr.agents.lock().unwrap()[1]["agent_status"] = json!("done");
+    herdr.agents.lock().unwrap()[1]["state_change_seq"] = json!(8);
+    let printed = herdr.run(&["threads", "--json"]);
+    let fed: Value = serde_json::from_slice(&printed.stdout).unwrap();
+    let finished = fed["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["pane_id"] == "w1:p2")
+        .unwrap();
+    assert_eq!(
+        (&finished["state"], &finished["state_change_seq"]),
+        (&json!("done"), &json!(8))
+    );
+}
+
+#[test]
+fn the_threads_feed_fails_loudly_with_nothing_on_stdout_when_it_cannot_answer() {
+    let herdr = FakeHerdr::start(vec![agent("w1:p1", "idle", 3)]);
+    let stale = herdr.dir.path().join("stale.sock");
+    drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+    let missing = herdr.dir.path().join("missing.sock");
+    for socket in [&stale, &missing] {
+        let output = herdr
+            .command(&["threads", "--json"])
+            .env("HERDR_SOCKET_PATH", socket)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains("herdr_unavailable"), "{said}");
+        assert!(said.contains(socket.to_str().unwrap()), "{said}");
+    }
+
+    for flags in [
+        &["threads"][..],
+        &["threads", "--json", "--limit"],
+        &["threads", "--json", "--project", "x"],
+    ] {
+        let output = herdr.command(flags).output().unwrap();
+        assert!(!output.status.success(), "{flags:?}");
+        assert!(output.stdout.is_empty(), "{flags:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            said.contains("usage: herdr-triage threads --json"),
+            "{said}"
+        );
+    }
+
+    let settings = herdr.dir.path().join("xdg/herdr-triage");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(settings.join("mcp.yaml"), "enabled: false\n").unwrap();
+    let output = herdr.command(&["threads", "--json"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("disabled"), "{said}");
+}
+
+#[test]
+fn the_threads_feed_takes_herdr_threads_filters_as_flags() {
+    let herdr = FakeHerdr::start(vec![
+        agent("w1:p1", "idle", 3),
+        agent("w1:p2", "idle", 4),
+        agent("w1:p3", "idle", 5),
+    ]);
+    herdr.run(&["sync"]);
+    park(&herdr, "terminal:t-w1:p3", "settled", None);
+    let db = rusqlite::Connection::open(server_dir(&herdr).join("triage.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE threads SET launched_by = 'terminal:t-w2:p9' WHERE key = 'terminal:t-w1:p2'",
+        [],
+    )
+    .unwrap();
+    let feed = |flags: &[&str], pane: Option<&str>| {
+        let mut command = herdr.command(&[&["threads", "--json"], flags].concat());
+        if let Some(pane) = pane {
+            command.env("HERDR_PANE_ID", pane);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let fed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let panes: Vec<String> = fed["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["pane_id"].as_str().unwrap().to_owned())
+            .collect();
+        (panes, fed["more"].clone())
+    };
+
+    let (all, more) = feed(&[], None);
+    assert_eq!(
+        (all.len(), more),
+        (2, json!(0)),
+        "settled threads are left out"
+    );
+    let (with_settled, _) = feed(&["--include-settled"], None);
+    assert_eq!(with_settled.len(), 3);
+    let (first, more) = feed(&["--include-settled", "--limit", "1"], None);
+    assert_eq!((first.len(), more), (1, json!(2)));
+    let (mine, _) = feed(&["--mine"], Some("w2:p9"));
+    assert_eq!(
+        mine,
+        ["w1:p2"],
+        "a watcher in the launching pane sees its own threads"
+    );
+}
+
+#[test]
+fn the_threads_feed_checks_its_flags_before_writing_settings_and_survives_a_closed_stdout() {
+    let herdr = FakeHerdr::start(vec![agent("w1:p1", "idle", 3)]);
+    let settings = herdr.dir.path().join("xdg/herdr-triage/mcp.yaml");
+    let output = herdr.command(&["threads", "--jsn"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        !settings.exists(),
+        "a typo leaves the user's settings alone"
+    );
+
+    let mut reader = herdr
+        .command(&["threads", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(reader.stdout.take());
+    let output = reader.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+}
+
+#[test]
+fn the_threads_feed_answers_even_when_the_sidebar_cannot_be_updated() {
+    let herdr = FakeHerdr::start(vec![agent("w1:p1", "idle", 3)]);
+    herdr.fail("agent.view.set");
+    let printed = herdr.run(&["threads", "--json"]);
+    let fed: Value = serde_json::from_slice(&printed.stdout).unwrap();
+    assert_eq!(fed["threads"][0]["pane_id"], "w1:p1");
+    let hook = herdr.command(&["sync"]).output().unwrap();
+    assert!(!hook.status.success(), "the hook still reports it");
+}
+
+struct Stuck {
+    path: std::path::PathBuf,
+    _listener: std::os::fd::OwnedFd,
+    _queued: Vec<std::io::Result<std::os::unix::net::UnixStream>>,
+}
+
+fn stuck_socket(herdr: &FakeHerdr) -> Stuck {
+    use nix::sys::socket::{AddressFamily, Backlog, SockFlag, SockType, UnixAddr};
+
+    let path = herdr.dir.path().join("stuck.sock");
+    let listener = nix::sys::socket::socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::empty(),
+        None,
+    )
+    .unwrap();
+    nix::sys::socket::bind(
+        std::os::fd::AsRawFd::as_raw_fd(&listener),
+        &UnixAddr::new(&path).unwrap(),
+    )
+    .unwrap();
+    nix::sys::socket::listen(&listener, Backlog::new(0).unwrap()).unwrap();
+    let queued: Vec<_> = (0..2)
+        .map_while(|_| {
+            let (sender, received) = std::sync::mpsc::channel();
+            let at = path.clone();
+            std::thread::spawn(move || {
+                let _ = sender.send(std::os::unix::net::UnixStream::connect(at));
+            });
+            received
+                .recv_timeout(std::time::Duration::from_millis(500))
+                .ok()
+        })
+        .collect();
+    assert!(!queued.is_empty(), "the backlog never filled");
+    Stuck {
+        path,
+        _listener: listener,
+        _queued: queued,
+    }
+}
+
+#[test]
+fn the_threads_feed_gives_up_on_a_herdr_that_accepts_no_connection() {
+    let herdr = FakeHerdr::start(vec![]);
+    let stuck = stuck_socket(&herdr);
+    let mut feed = herdr
+        .command(&["threads", "--json"])
+        .env("HERDR_SOCKET_PATH", &stuck.path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    while feed.try_wait().unwrap().is_none() {
+        if started.elapsed() > std::time::Duration::from_secs(15) {
+            feed.kill().unwrap();
+            panic!("the feed waited on a Herdr that accepts nothing");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let output = feed.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains(stuck.path.to_str().unwrap()), "{said}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_server_keeps_one_connection_waiting_on_a_herdr_that_accepts_none() {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+
+    let herdr = FakeHerdr::start(vec![]);
+    let stuck = stuck_socket(&herdr);
+    let mut server = herdr
+        .command(&["mcp"])
+        .env("HERDR_SOCKET_PATH", &stuck.path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let tasks = format!("/proc/{}/task", server.id());
+    let threads = || std::fs::read_dir(&tasks).unwrap().count();
+    let mut stdin = server.stdin.take().unwrap();
+    let mut replies = std::io::BufReader::new(server.stdout.take().unwrap()).lines();
+    let mut call = |id: u64| {
+        let call = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                          "params": {"name": "herdr_threads", "arguments": {}}});
+        writeln!(stdin, "{call}").unwrap();
+        let reply: Value = serde_json::from_str(&replies.next().unwrap().unwrap()).unwrap();
+        assert_eq!(
+            reply["result"]["structuredContent"]["error"]["code"],
+            "herdr_unavailable"
+        );
+    };
+    call(1);
+    let waiting = threads();
+    call(2);
+    call(3);
+    assert_eq!(threads(), waiting, "each call left another thread waiting");
+    drop(stdin);
+    server.wait().unwrap();
 }

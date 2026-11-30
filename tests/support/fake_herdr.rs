@@ -21,6 +21,7 @@ pub struct FakeHerdr {
     pub fail_code: Arc<Mutex<String>>,
     pub worktree_lists: Arc<Mutex<std::collections::BTreeMap<String, Value>>>,
     pub screen: Arc<Mutex<String>>,
+    pub moved: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
     hooks: Arc<Mutex<Vec<(String, Hook)>>>,
 }
 
@@ -46,11 +47,12 @@ impl FakeHerdr {
             fail_code: Arc::new(Mutex::new("failed".into())),
             screen: Arc::new(Mutex::new(String::new())),
             worktree_lists: Arc::default(),
+            moved: Arc::default(),
             hooks: Arc::new(Mutex::new(Vec::new())),
         };
         let shown = fake.notification_shown.clone();
         let (fail_code, screen) = (fake.fail_code.clone(), fake.screen.clone());
-        let worktree_lists = fake.worktree_lists.clone();
+        let (worktree_lists, moved) = (fake.worktree_lists.clone(), fake.moved.clone());
         let (agents, workspaces, tabs, requests, fail, list_delay, hooks) = (
             fake.agents.clone(),
             fake.workspaces.clone(),
@@ -102,7 +104,7 @@ impl FakeHerdr {
                     "agent.view.set" => json!({"type": "agent_view", "active": true}),
                     method => agent_api(
                         method,
-                        params,
+                        &follow_moved_pane(&moved.lock().unwrap(), params),
                         &mut agents.lock().unwrap(),
                         &screen,
                         &worktree_lists.lock().unwrap(),
@@ -264,12 +266,15 @@ fn agent_api(
         }
         "pane.get" => {
             let pane = params["pane_id"].as_str().unwrap();
-            let workspace = agents.iter().find(|a| a["pane_id"] == pane).map_or_else(
+            let found = agents.iter().find(|a| a["pane_id"] == pane);
+            let workspace = found.map_or_else(
                 || json!(pane.split(':').next()),
                 |a| a["workspace_id"].clone(),
             );
+            let terminal =
+                found.map_or_else(|| json!(format!("t-{pane}")), |a| a["terminal_id"].clone());
             json!({"type": "pane_info", "pane": {
-                "pane_id": pane, "workspace_id": workspace, "terminal_id": format!("t-{pane}"),
+                "pane_id": pane, "workspace_id": workspace, "terminal_id": terminal,
             }})
         }
         "agent.wait" => json!({"type": "wait_matched"}),
@@ -278,6 +283,14 @@ fn agent_api(
         }}),
         _ => json!({"type": "ok"}),
     }
+}
+
+fn follow_moved_pane(moved: &std::collections::BTreeMap<String, String>, params: &Value) -> Value {
+    let mut params = params.clone();
+    if let Some(now) = params["pane_id"].as_str().and_then(|pane| moved.get(pane)) {
+        params["pane_id"] = json!(now);
+    }
+    params
 }
 
 fn store_tokens(agents: &mut [Value], params: &Value) {

@@ -106,6 +106,54 @@ fn switched_off_in(settings: Option<&Path>) -> String {
     format!("`enabled: false`{file}")
 }
 
+const FEED_USAGE: &str =
+    "usage: herdr-triage threads --json [--mine] [--include-settled] [--limit N]";
+
+pub fn threads_feed(flags: &[String]) -> io::Result<()> {
+    let arguments = feed_arguments(flags).ok_or_else(|| io::Error::other(FEED_USAGE))?;
+    let env = Env::of_process();
+    let listed = enabled_config(&env)
+        .and_then(|config| ops::threads_tool(&mut Call::open(&env, "cli", &config)?, arguments));
+    match listed {
+        Ok(listed) => writeln!(io::stdout().lock(), "{listed}"),
+        Err(failure) => Err(io::Error::other(format!(
+            "{}: {}",
+            failure.code, failure.message
+        ))),
+    }
+}
+
+fn feed_arguments(flags: &[String]) -> Option<Value> {
+    let mut arguments = json!({});
+    let mut json = false;
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "--json" => json = true,
+            "--mine" => arguments["mine"] = json!(true),
+            "--include-settled" => arguments["include_settled"] = json!(true),
+            "--limit" => arguments["limit"] = json!(flags.next()?.parse::<u64>().ok()?),
+            _ => return None,
+        }
+    }
+    json.then_some(arguments)
+}
+
+fn enabled_config(env: &Env) -> Result<config::Config, Failure> {
+    let config = ops::config(env)?;
+    if !config.enabled {
+        return Err(Failure::new(
+            "disabled",
+            format!(
+                "The user turned this server off on this machine ({}). Tell them so; do \
+                 not look for another way to do it.",
+                switched_off_in(env.config.as_deref())
+            ),
+        ));
+    }
+    Ok(config)
+}
+
 struct Server {
     env: Env,
     client: String,
@@ -119,17 +167,7 @@ impl Server {
     }
 
     fn call(&mut self, run: Run, arguments: Value) -> Result<Value, Failure> {
-        let config = ops::config(&self.env)?;
-        if !config.enabled {
-            return Err(Failure::new(
-                "disabled",
-                format!(
-                    "The user turned this server off on this machine ({}). Tell them so; do \
-                     not look for another way to do it.",
-                    switched_off_in(self.env.config.as_deref())
-                ),
-            ));
-        }
+        let config = enabled_config(&self.env)?;
         let who = format!("{}:{}", self.client, self.instance);
         let run = match run {
             Run::Plain(run) => return run(&mut Call::open(&self.env, &who, &config)?, arguments),
@@ -268,6 +306,8 @@ pub fn serve(env: Env, input: impl BufRead, mut output: impl Write) -> io::Resul
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, Ordering};
 
     use chrono::DateTime;
     use serde_json::{Value, json};
@@ -283,6 +323,7 @@ mod tests {
         fake: FakeHerdr,
         server: Server,
         next_id: u64,
+        clock: Arc<AtomicI64>,
     }
 
     fn rig(agents: Vec<Value>, caller_pane: Option<&str>) -> Rig {
@@ -299,6 +340,8 @@ mod tests {
             json!({"workspace_id": "w3", "label": "notes", "tab_count": 1, "pane_count": 1}),
         ];
         let (socket, state) = (fake.socket.clone(), fake.state_dir());
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let now = Arc::clone(&clock);
         let env = Env {
             socket: fake.socket.clone(),
             config: Some(fake.dir.path().join("mcp.yaml")),
@@ -307,7 +350,10 @@ mod tests {
                 let session = Session::new(
                     Herdr::at(&socket)?,
                     Store::at(state.clone()),
-                    || NOW,
+                    {
+                        let now = Arc::clone(&now);
+                        move || now.load(Ordering::Relaxed)
+                    },
                     |_| Ok(()),
                 );
                 Ok(session.in_background())
@@ -323,6 +369,7 @@ mod tests {
             fake,
             server,
             next_id: 0,
+            clock,
         }
     }
 
@@ -1105,6 +1152,186 @@ mod tests {
         let waited = rig.ok("herdr_wait", json!({"thread": "w1:p1"}));
         assert_eq!(waited["timed_out"], false);
         assert!(waited["next"].as_str().unwrap().contains("ask the user"));
+    }
+
+    #[test]
+    fn every_thread_answer_carries_herdrs_change_counter_and_when_triage_saw_it_move() {
+        let mut rig = rig(vec![resumable("w1:p1", "working", 3)], None);
+        let listed = &rig.threads()[0];
+        assert_eq!(listed["state_change_seq"], 3);
+        let seen = DateTime::parse_from_rfc3339(listed["changed_at"].as_str().unwrap());
+        assert_eq!(seen.unwrap().timestamp(), NOW);
+
+        {
+            let mut agents = rig.fake.agents.lock().unwrap();
+            agents[0]["agent_status"] = json!("done");
+            agents[0]["state_change_seq"] = json!(4);
+        }
+        let read = rig.ok("herdr_read", json!({"thread": "w1:p1"}));
+        let waited = rig.ok("herdr_wait", json!({"thread": "w1:p1"}));
+        for answer in [&read, &waited] {
+            assert_eq!(
+                (&answer["state"], &answer["state_change_seq"]),
+                (&json!("done"), &json!(4))
+            );
+            assert_eq!(answer["changed_at"], listed["changed_at"]);
+        }
+    }
+
+    #[test]
+    fn a_counter_that_moves_while_herdr_restores_an_agent_gets_its_own_time() {
+        let mut rig = rig(vec![resumable("w1:p1", "working", 40)], None);
+        rig.threads();
+        let db = rusqlite::Connection::open(rig.fake.state_dir().join("triage.sqlite3")).unwrap();
+        db.execute("UPDATE threads SET generation = 'the server before'", [])
+            .unwrap();
+        let changed_at = |rig: &mut Rig| {
+            let row = &rig.threads()[0];
+            let at = DateTime::parse_from_rfc3339(row["changed_at"].as_str().unwrap());
+            at.unwrap().timestamp()
+        };
+        rig.clock.store(NOW + 3_600, Ordering::Relaxed);
+        rig.fake.agents.lock().unwrap()[0]["state_change_seq"] = json!(1);
+        assert_eq!(changed_at(&mut rig), NOW + 3_600);
+        rig.clock.store(NOW + 3_605, Ordering::Relaxed);
+        rig.fake.agents.lock().unwrap()[0]["state_change_seq"] = json!(2);
+        assert_eq!(
+            changed_at(&mut rig),
+            NOW + 3_605,
+            "inside the restore window too"
+        );
+        rig.clock.store(NOW + 3_700, Ordering::Relaxed);
+        assert_eq!(changed_at(&mut rig), NOW + 3_605, "nothing moved since");
+        db.execute("UPDATE threads SET generation = 'the server before'", [])
+            .unwrap();
+        rig.clock.store(NOW + 3_800, Ordering::Relaxed);
+        assert_eq!(
+            changed_at(&mut rig),
+            NOW + 3_800,
+            "a new server is a change even at the same count"
+        );
+        db.execute(
+            "UPDATE threads SET last_seq = 5, changed_at = ?1",
+            [NOW + 3_890],
+        )
+        .unwrap();
+        rig.fake.agents.lock().unwrap()[0]["state_change_seq"] = json!(5);
+        rig.clock.store(NOW + 3_900, Ordering::Relaxed);
+        assert_eq!(
+            changed_at(&mut rig),
+            NOW + 3_890,
+            "a binary from before seq_changes saw the change first"
+        );
+        db.execute(
+            "UPDATE threads SET last_seq = 6, restored_at = ?1",
+            [NOW + 3_990],
+        )
+        .unwrap();
+        rig.fake.agents.lock().unwrap()[0]["state_change_seq"] = json!(6);
+        rig.clock.store(NOW + 4_000, Ordering::Relaxed);
+        assert_eq!(
+            changed_at(&mut rig),
+            NOW + 3_990,
+            "a binary from before seq_changes saw Herdr restore it first"
+        );
+
+        db.execute("DELETE FROM seq_changes", []).unwrap();
+        db.execute(
+            "UPDATE threads SET changed_at = ?1, restored_at = NULL",
+            [NOW - 60],
+        )
+        .unwrap();
+        assert_eq!(
+            changed_at(&mut rig),
+            NOW - 60,
+            "a thread from before this release falls back to its last change"
+        );
+    }
+
+    #[test]
+    fn a_settle_queued_on_the_callers_own_pane_never_closes_it() {
+        for (caller, closed) in [(None, 1), (Some("w1:p1"), 0)] {
+            let mut rig = rig(
+                vec![
+                    resumable("w1:p1", "working", 3),
+                    resumable("w1:p2", "idle", 4),
+                ],
+                caller,
+            );
+            rig.threads();
+            let db =
+                rusqlite::Connection::open(rig.fake.state_dir().join("triage.sqlite3")).unwrap();
+            db.execute(
+                "UPDATE threads SET settle_requested = 't-w1:p1' WHERE key = ?1",
+                [key("w1:p1")],
+            )
+            .unwrap();
+            {
+                let mut agents = rig.fake.agents.lock().unwrap();
+                agents[0]["agent_status"] = json!("idle");
+                agents[0]["state_change_seq"] = json!(4);
+            }
+            let listed = rig.threads();
+            let own = listed.iter().find(|row| row["pane_id"] == "w1:p1");
+            assert_eq!(own.unwrap()["parked"], "settled", "{caller:?}");
+            assert_eq!(rig.fake.take("pane.close").len(), closed, "{caller:?}");
+        }
+    }
+
+    #[test]
+    fn the_callers_pane_is_spared_when_herdr_moves_it_in_the_middle_of_a_call() {
+        let mut rig = rig(
+            vec![
+                resumable("w1:p1", "working", 3),
+                resumable("w1:p2", "idle", 4),
+            ],
+            Some("w1:p1"),
+        );
+        rig.threads();
+        let db = rusqlite::Connection::open(rig.fake.state_dir().join("triage.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE threads SET settle_requested = 't-w1:p1' WHERE key = ?1",
+            [key("w1:p1")],
+        )
+        .unwrap();
+        {
+            let mut agents = rig.fake.agents.lock().unwrap();
+            agents[0]["agent_status"] = json!("idle");
+            agents[0]["state_change_seq"] = json!(4);
+        }
+        let moved = rig.fake.moved.clone();
+        rig.fake.on("agent.view.set", move |agents| {
+            agents[0]["pane_id"] = json!("w1:p9");
+            moved.lock().unwrap().insert("w1:p1".into(), "w1:p9".into());
+        });
+        rig.threads();
+        assert!(rig.fake.take("pane.close").is_empty());
+    }
+
+    #[test]
+    fn the_callers_pane_is_spared_after_herdr_moves_it_to_another_workspace() {
+        let mut moved = resumable("w1:p9", "working", 3);
+        moved["terminal_id"] = json!("t-w1:p1");
+        let mut rig = rig(vec![moved, resumable("w1:p2", "idle", 4)], Some("w1:p1"));
+        rig.fake
+            .moved
+            .lock()
+            .unwrap()
+            .insert("w1:p1".into(), "w1:p9".into());
+        rig.threads();
+        let db = rusqlite::Connection::open(rig.fake.state_dir().join("triage.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE threads SET settle_requested = 't-w1:p1' WHERE key = ?1",
+            [key("w1:p9")],
+        )
+        .unwrap();
+        {
+            let mut agents = rig.fake.agents.lock().unwrap();
+            agents[0]["agent_status"] = json!("idle");
+            agents[0]["state_change_seq"] = json!(4);
+        }
+        rig.threads();
+        assert!(rig.fake.take("pane.close").is_empty());
     }
 
     #[test]

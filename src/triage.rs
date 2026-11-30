@@ -125,6 +125,8 @@ pub struct Record {
     pub last_seq: u64,
     #[serde(default)]
     pub changed_at: Option<i64>,
+    #[serde(default)]
+    pub seq_changed_at: Option<i64>,
     #[serde(default, alias = "last_seen")]
     pub touched_at: i64,
     #[serde(default = "live_by_default")]
@@ -160,6 +162,20 @@ fn live_by_default() -> bool {
 impl Record {
     fn touch(&mut self, now: i64) {
         self.touched_at = self.touched_at.max(now);
+    }
+
+    /// A binary from before `seq_changes` records a change in `changed_at` and a restore in
+    /// `restored_at` only.
+    fn seq_seen_changing(&self) -> Option<i64> {
+        self.seq_changed_at
+            .max(self.changed_at)
+            .max(self.restored_at)
+    }
+
+    fn note_seq(&mut self, generation: &str, seq: u64, now: i64) {
+        if self.generation != generation || self.last_seq != seq {
+            self.seq_changed_at = Some(now);
+        }
     }
 
     /// Herdr relaunches restored agents after a restart; their churn then is not new activity.
@@ -541,6 +557,10 @@ pub struct Close {
 }
 
 impl Close {
+    pub fn terminal_id(&self) -> &str {
+        &self.terminal_id
+    }
+
     fn of(agent: &Observed, park: Park) -> Self {
         Self {
             key: agent.key.clone(),
@@ -638,6 +658,7 @@ pub struct Row {
     pub park: Option<Park>,
     pub pinned: bool,
     pub changed_at: Option<i64>,
+    pub seq_changed_at: Option<i64>,
     pub status: Status,
     pub settle_pending: bool,
     pub close_pending: bool,
@@ -922,14 +943,14 @@ impl State {
             if existed && record.ended {
                 record.park = None;
             }
-            let restoring = record.restoring(now);
+            record.note_seq(generation, agent.seq, now);
             if record.generation != generation || agent.seq < record.last_seq {
                 generation.clone_into(&mut record.generation);
                 record.ack_seq = None;
                 record.settle_requested = None;
                 record.close_requested = None;
                 record.restored_at = (!returned_by_choice).then_some(now);
-            } else if agent.seq > record.last_seq && !restoring {
+            } else if agent.seq > record.last_seq && !record.restoring(now) {
                 let stays_snoozed = matches!(record.park, Some(Park::Snoozed { .. }))
                     && agent.status != Status::Blocked;
                 if !stays_snoozed {
@@ -1461,6 +1482,7 @@ impl State {
                 park: record.and_then(|r| r.park),
                 pinned: record.is_some_and(|r| r.pinned),
                 changed_at: record.and_then(|r| r.changed_at),
+                seq_changed_at: record.and_then(Record::seq_seen_changing),
                 status: agent.status,
                 settle_pending: record.is_some_and(|r| r.settle_requested.is_some()),
                 close_pending: record.is_some_and(|r| r.close_requested.is_some()),
@@ -1482,6 +1504,7 @@ impl State {
                 park: record.park,
                 pinned: record.pinned,
                 changed_at: record.changed_at,
+                seq_changed_at: record.seq_seen_changing(),
                 status: Status::Unknown,
                 settle_pending: false,
                 close_pending: false,
