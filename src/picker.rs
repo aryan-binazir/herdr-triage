@@ -326,7 +326,7 @@ impl Picker {
     fn bindings(&self) -> Vec<Binding> {
         let bound = |key, hint, press| Binding {
             key,
-            hint: Some(hint),
+            hint: (!matches!(press, Press::Refuse(_))).then_some(hint),
             press,
         };
         let refused = |key, why: &str| Binding {
@@ -356,17 +356,16 @@ impl Picker {
             Target::T3 { thread, .. } => Some(thread),
             Target::Pane(_) | Target::Closed => None,
         };
-        let act = |op: T3Op, action: Action| {
-            Press::Do(match t3 {
-                Some(thread) => Effect::T3 {
-                    thread: thread.clone(),
-                    op,
-                },
-                None => Effect::Apply {
-                    key: row.key.clone(),
-                    action,
-                },
-            })
+        let act = |op: T3Op, action: Action| match (t3, row.refusal(action)) {
+            (Some(thread), _) => Press::Do(Effect::T3 {
+                thread: thread.clone(),
+                op,
+            }),
+            (None, Some(Refusal(why))) => Press::Refuse(why),
+            (None, None) => Press::Do(Effect::Apply {
+                key: row.key.clone(),
+                action,
+            }),
         };
         let settled = row.park == Some(Park::Settled);
         let snoozed = matches!(row.park, Some(Park::Snoozed { .. }));
