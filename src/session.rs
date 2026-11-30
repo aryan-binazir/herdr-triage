@@ -1061,8 +1061,6 @@ mod tests {
         );
     }
 
-    /// A closed thread whose pending reopen sits in a tab Herdr no longer has, with `meanwhile`
-    /// landing in the store after the next reopen is planned and before it holds the lock.
     fn reopen_overtaken(
         background: bool,
         meanwhile: impl FnOnce(&mut State) + Send + 'static,
@@ -1107,7 +1105,10 @@ mod tests {
     fn a_reopen_launches_when_the_tab_another_reopen_started_meanwhile_is_gone_too() {
         let (fake, mut session) = reopen_overtaken(false, another_reopen_started("w1:p77"));
         assert_eq!(session.act(KEY, Action::Reopen).unwrap(), Outcome::Reopened);
-        assert_eq!(fake.take("pane.focus").len(), 2);
+        assert_eq!(
+            fake.take("pane.focus"),
+            [json!({"pane_id": "w1:p91"}), json!({"pane_id": "w1:p77"})]
+        );
         assert_eq!(fake.take("tab.create").len(), 1);
     }
 

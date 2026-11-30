@@ -566,9 +566,9 @@ pub enum Closing {
 /// What became of a planned reopen by the time the store lock is held, from `State::confirm_reopen`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reopening {
-    /// The tab another reopen started took the focus: nothing to launch.
     Focused,
-    /// The thread is live again, or known under another key: focus its agent if Herdr lists one.
+    /// The thread is live again, or no longer recorded under the plan's key: focus the agent
+    /// Herdr lists under that key, if any.
     FindAgent,
     /// Launch it, then report the tab's pane with `State::report_reopen`.
     Launch,
@@ -1083,7 +1083,7 @@ impl State {
     }
 
     /// Decides, under the store lock, whether a planned reopen still has to launch. `tried` is
-    /// the pending tab the caller already found gone; `focus` says whether Herdr focused a tab.
+    /// the pane the caller already probed without success; `focus` says whether Herdr focused a tab.
     pub fn confirm_reopen(
         &self,
         plan: &ReopenPlan,
@@ -1093,11 +1093,11 @@ impl State {
         focus: impl FnOnce(&str) -> bool,
     ) -> Reopening {
         let record = self.records.get(&plan.key);
-        let started_since = record
+        let pending_pane = record
             .filter(|record| record.reopen_generation.as_deref() == Some(generation))
             .and_then(|record| record.pending_reopen(now))
             .filter(|pane| Some(*pane) != tried);
-        match (started_since, record) {
+        match (pending_pane, record) {
             (Some(pane), _) if focus(pane) => Reopening::Focused,
             (_, Some(record)) if !record.live => Reopening::Launch,
             _ => Reopening::FindAgent,
@@ -1506,7 +1506,6 @@ impl State {
 }
 
 impl Record {
-    /// The tab a reopen started moments ago, on the server of `reopen_generation`.
     fn pending_reopen(&self, now: i64) -> Option<&str> {
         self.reopen_pane.as_deref().filter(|_| {
             self.reopen_at
