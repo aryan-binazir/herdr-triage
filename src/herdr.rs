@@ -7,6 +7,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -285,6 +286,14 @@ impl Herdr {
             .map(drop)
     }
 
+    /// Where the pane once known as `pane_id` is now, if it is still open.
+    pub fn pane_now(&mut self, pane_id: &str) -> io::Result<Option<String>> {
+        let found = self.request("pane.get", &json!({"pane_id": pane_id}), TIMEOUT)?;
+        Ok(found
+            .ok()
+            .and_then(|found| found["pane"]["pane_id"].as_str().map(str::to_owned)))
+    }
+
     pub fn has_pane(&mut self, pane_id: &str) -> io::Result<bool> {
         let found = self.request("pane.get", &json!({"pane_id": pane_id}), TIMEOUT)?;
         Ok(found.is_ok())
@@ -367,18 +376,36 @@ impl Herdr {
     }
 }
 
+type Connecting = mpsc::Receiver<io::Result<UnixStream>>;
+
 /// A Herdr that stops accepting connections fills its socket's backlog, where `connect` waits for
-/// ever; the waiting thread is left behind once the time is up.
+/// ever, so it waits on a thread of its own. One still waiting when time runs out is taken up by the
+/// next connection to that socket rather than joined by another.
 fn connect(path: &Path, within: Duration) -> io::Result<UnixStream> {
-    let (sent, connected) = std::sync::mpsc::channel();
-    let path = path.to_owned();
-    std::thread::spawn(move || sent.send(UnixStream::connect(path)));
-    connected.recv_timeout(within).unwrap_or_else(|_| {
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("Herdr accepted no connection within {within:?}"),
-        ))
-    })
+    static WAITING: Mutex<Option<(PathBuf, Connecting)>> = Mutex::new(None);
+    let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+    let connecting = match waiting.take() {
+        Some((socket, connecting)) if socket == path => connecting,
+        _ => {
+            let (sent, connecting) = mpsc::channel();
+            let path = path.to_owned();
+            std::thread::spawn(move || sent.send(UnixStream::connect(path)));
+            connecting
+        }
+    };
+    match connecting.recv_timeout(within) {
+        Ok(connected) => connected,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            *waiting = Some((path.to_owned(), connecting));
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Herdr accepted no connection within {within:?}"),
+            ))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
+            "the connection attempt ended without a result",
+        )),
+    }
 }
 
 fn refusal(method: &str, refused: &Refused) -> io::Error {

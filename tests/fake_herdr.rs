@@ -1163,12 +1163,17 @@ fn the_threads_feed_answers_even_when_the_sidebar_cannot_be_updated() {
     assert!(!hook.status.success(), "the hook still reports it");
 }
 
-#[test]
-fn the_threads_feed_gives_up_on_a_herdr_that_accepts_no_connection() {
+/// A socket whose listener never accepts and whose backlog is already full, so `connect` blocks.
+struct Stuck {
+    path: std::path::PathBuf,
+    _listener: std::os::fd::OwnedFd,
+    _queued: Vec<std::io::Result<std::os::unix::net::UnixStream>>,
+}
+
+fn stuck_socket(herdr: &FakeHerdr) -> Stuck {
     use nix::sys::socket::{AddressFamily, Backlog, SockFlag, SockType, UnixAddr};
 
-    let herdr = FakeHerdr::start(vec![]);
-    let socket = herdr.dir.path().join("stuck.sock");
+    let path = herdr.dir.path().join("stuck.sock");
     let listener = nix::sys::socket::socket(
         AddressFamily::Unix,
         SockType::Stream,
@@ -1178,16 +1183,16 @@ fn the_threads_feed_gives_up_on_a_herdr_that_accepts_no_connection() {
     .unwrap();
     nix::sys::socket::bind(
         std::os::fd::AsRawFd::as_raw_fd(&listener),
-        &UnixAddr::new(&socket).unwrap(),
+        &UnixAddr::new(&path).unwrap(),
     )
     .unwrap();
     nix::sys::socket::listen(&listener, Backlog::new(0).unwrap()).unwrap();
     let queued: Vec<_> = (0..2)
         .map_while(|_| {
             let (sender, received) = std::sync::mpsc::channel();
-            let path = socket.clone();
+            let at = path.clone();
             std::thread::spawn(move || {
-                let _ = sender.send(std::os::unix::net::UnixStream::connect(path));
+                let _ = sender.send(std::os::unix::net::UnixStream::connect(at));
             });
             received
                 .recv_timeout(std::time::Duration::from_millis(500))
@@ -1195,10 +1200,20 @@ fn the_threads_feed_gives_up_on_a_herdr_that_accepts_no_connection() {
         })
         .collect();
     assert!(!queued.is_empty(), "the backlog never filled");
+    Stuck {
+        path,
+        _listener: listener,
+        _queued: queued,
+    }
+}
 
+#[test]
+fn the_threads_feed_gives_up_on_a_herdr_that_accepts_no_connection() {
+    let herdr = FakeHerdr::start(vec![]);
+    let stuck = stuck_socket(&herdr);
     let mut feed = herdr
         .command(&["threads", "--json"])
-        .env("HERDR_SOCKET_PATH", &socket)
+        .env("HERDR_SOCKET_PATH", &stuck.path)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -1214,5 +1229,43 @@ fn the_threads_feed_gives_up_on_a_herdr_that_accepts_no_connection() {
     let output = feed.wait_with_output().unwrap();
     assert!(!output.status.success());
     let said = String::from_utf8_lossy(&output.stderr);
-    assert!(said.contains(socket.to_str().unwrap()), "{said}");
+    assert!(said.contains(stuck.path.to_str().unwrap()), "{said}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_server_keeps_one_connection_waiting_on_a_herdr_that_accepts_none() {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+
+    let herdr = FakeHerdr::start(vec![]);
+    let stuck = stuck_socket(&herdr);
+    let mut server = herdr
+        .command(&["mcp"])
+        .env("HERDR_SOCKET_PATH", &stuck.path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let tasks = format!("/proc/{}/task", server.id());
+    let threads = || std::fs::read_dir(&tasks).unwrap().count();
+    let mut stdin = server.stdin.take().unwrap();
+    let mut replies = std::io::BufReader::new(server.stdout.take().unwrap()).lines();
+    let mut call = |id: u64| {
+        let call = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                          "params": {"name": "herdr_threads", "arguments": {}}});
+        writeln!(stdin, "{call}").unwrap();
+        let reply: Value = serde_json::from_str(&replies.next().unwrap().unwrap()).unwrap();
+        assert_eq!(
+            reply["result"]["structuredContent"]["error"]["code"],
+            "herdr_unavailable"
+        );
+    };
+    call(1);
+    let waiting = threads();
+    call(2);
+    call(3);
+    assert_eq!(threads(), waiting, "each call left another thread waiting");
+    drop(stdin);
+    server.wait().unwrap();
 }

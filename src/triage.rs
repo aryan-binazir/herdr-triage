@@ -166,12 +166,12 @@ impl Record {
     }
 
     /// Herdr relaunches restored agents after a restart; their churn then is not new activity.
-    /// A restarted Herdr or a reopened agent starts its counter again, which is a change too.
-    fn take_seq(&mut self, seq: u64, now: i64) {
-        if seq != self.last_seq {
+    /// A restarted Herdr starts its counters again, so a new server is a change even at the same
+    /// count, as is an agent reopened under the same key.
+    fn note_seq(&mut self, generation: &str, seq: u64, now: i64) {
+        if self.generation != generation || self.last_seq != seq {
             self.seq_changed_at = Some(now);
         }
-        self.last_seq = seq;
     }
 
     fn restoring(&self, now: i64) -> bool {
@@ -939,14 +939,14 @@ impl State {
             if existed && record.ended {
                 record.park = None;
             }
-            let restoring = record.restoring(now);
+            record.note_seq(generation, agent.seq, now);
             if record.generation != generation || agent.seq < record.last_seq {
                 generation.clone_into(&mut record.generation);
                 record.ack_seq = None;
                 record.settle_requested = None;
                 record.close_requested = None;
                 record.restored_at = (!returned_by_choice).then_some(now);
-            } else if agent.seq > record.last_seq && !restoring {
+            } else if agent.seq > record.last_seq && !record.restoring(now) {
                 let stays_snoozed = matches!(record.park, Some(Park::Snoozed { .. }))
                     && agent.status != Status::Blocked;
                 if !stays_snoozed {
@@ -955,7 +955,7 @@ impl State {
                 }
                 record.changed_at = Some(now);
             }
-            record.take_seq(agent.seq, now);
+            record.last_seq = agent.seq;
             record.thread = agent.thread.clone();
             record.live = true;
             record.ended = false;

@@ -40,9 +40,10 @@ CREATE TABLE IF NOT EXISTS threads (
     title TEXT,
     launched_by TEXT,
     settle_requested TEXT,
-    close_requested TEXT,
-    seq_changed_at INTEGER
+    close_requested TEXT
 );
+-- Apart from `threads`, which binaries from before it rewrite whole.
+CREATE TABLE IF NOT EXISTS seq_changes (key TEXT PRIMARY KEY, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
@@ -237,7 +238,6 @@ const LATER_COLUMNS: &[(&str, &str)] = &[
     ("launched_by", "TEXT"),
     ("settle_requested", "TEXT"),
     ("close_requested", "TEXT"),
-    ("seq_changed_at", "INTEGER"),
 ];
 
 fn add_missing_columns(connection: &Connection) -> rusqlite::Result<()> {
@@ -269,7 +269,7 @@ fn load(tx: &Transaction) -> rusqlite::Result<State> {
          changed_at, touched_at, live, ended, missing_since, label, agent, cwd, \
          workspace_id, workspace_label, session_source, session_kind, session_value, \
          reopen_pane, reopen_at, reopen_generation, restored_at, title, launched_by, \
-         settle_requested, close_requested, seq_changed_at FROM threads",
+         settle_requested, close_requested FROM threads",
     )?;
     let rows = threads.query_map([], |row| {
         let park = match (row.get::<_, Option<String>>(2)?.as_deref(), row.get(3)?) {
@@ -320,7 +320,7 @@ fn load(tx: &Transaction) -> rusqlite::Result<State> {
             launched_by: row.get(26)?,
             settle_requested: row.get(27)?,
             close_requested: row.get(28)?,
-            seq_changed_at: row.get(29)?,
+            seq_changed_at: None,
         };
         Ok((row.get::<_, String>(0)?, record))
     })?;
@@ -328,6 +328,7 @@ fn load(tx: &Transaction) -> rusqlite::Result<State> {
         let (key, record) = row?;
         state.records.insert(key, record);
     }
+    load_seq_changes(tx, &mut state)?;
     let sections: Option<String> = tx
         .query_row(
             "SELECT value FROM settings WHERE name = 'open_sections'",
@@ -374,6 +375,7 @@ fn save(tx: &Transaction, state: &State, before: &State) -> rusqlite::Result<()>
                 delete.execute([key])?;
             }
         }
+        save_seq_changes(tx, state, before)?;
     }
     // last_status is unread by this release; v0.2.6 still requires it and accepts any text.
     let mut insert = tx.prepare(
@@ -381,9 +383,9 @@ fn save(tx: &Transaction, state: &State, before: &State) -> rusqlite::Result<()>
          last_seq, changed_at, touched_at, live, ended, missing_since, last_status, label, agent, \
          cwd, workspace_id, workspace_label, session_source, session_kind, session_value, \
          reopen_pane, reopen_at, reopen_generation, restored_at, title, launched_by, settle_requested, \
-         close_requested, seq_changed_at) \
+         close_requested) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'unknown', ?14, ?15, ?16, ?17, \
-         ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
+         ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
     )?;
     for (key, r) in &state.records {
         if before.records.get(key) == Some(r) {
@@ -430,7 +432,6 @@ fn save(tx: &Transaction, state: &State, before: &State) -> rusqlite::Result<()>
             r.launched_by,
             r.settle_requested,
             r.close_requested,
-            r.seq_changed_at,
         ])?;
     }
     if before.open_sections != state.open_sections {
@@ -460,6 +461,36 @@ fn save(tx: &Transaction, state: &State, before: &State) -> rusqlite::Result<()>
     }
     if before.last_focused != state.last_focused {
         save_last_focused(tx, state.last_focused.as_deref())?;
+    }
+    Ok(())
+}
+
+fn load_seq_changes(tx: &Transaction, state: &mut State) -> rusqlite::Result<()> {
+    let mut changes = tx.prepare("SELECT key, at FROM seq_changes")?;
+    for change in changes.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))? {
+        let (key, at) = change?;
+        if let Some(record) = state.records.get_mut(&key) {
+            record.seq_changed_at = Some(at);
+        }
+    }
+    Ok(())
+}
+
+/// Runs after `threads` lost its forgotten rows, which binaries from before this table drop too.
+fn save_seq_changes(tx: &Transaction, state: &State, before: &State) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM seq_changes WHERE key NOT IN (SELECT key FROM threads)",
+        [],
+    )?;
+    let mut stamp = tx.prepare("INSERT OR REPLACE INTO seq_changes VALUES (?1, ?2)")?;
+    let mut unstamp = tx.prepare("DELETE FROM seq_changes WHERE key = ?1")?;
+    for (key, r) in &state.records {
+        let was = before.records.get(key).and_then(|b| b.seq_changed_at);
+        match r.seq_changed_at {
+            at if at == was => {}
+            Some(at) => drop(stamp.execute(params![key, at])?),
+            None => drop(unstamp.execute([key])?),
+        }
     }
     Ok(())
 }
@@ -528,9 +559,10 @@ mod tests {
 
     #[test]
     fn migration_version_is_set_and_newer_versions_are_preserved() {
+        let later_tables = ["seq_changes"];
         assert_eq!(
             usize::try_from(SCHEMA_VERSION).unwrap(),
-            LATER_COLUMNS.len() + 1
+            LATER_COLUMNS.len() + later_tables.len() + 1
         );
         let dir = tempfile::tempdir().unwrap();
         let store = Store::at(dir.path().to_owned());
@@ -665,6 +697,48 @@ mod tests {
                     .collect()
             })
             .unwrap()
+    }
+
+    #[test]
+    fn a_binary_from_before_the_counter_time_rewrites_threads_without_losing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().to_owned());
+        store
+            .transact(|s| s.records.insert("k".into(), record()))
+            .unwrap();
+        let db = Connection::open(dir.path().join("triage.sqlite3")).unwrap();
+        let columns: Vec<String> = db
+            .prepare("SELECT name FROM pragma_table_info('threads')")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let known_to_v0_2_7: Vec<String> = columns
+            .into_iter()
+            .filter(|column| column != "seq_changed_at")
+            .collect();
+        let columns = known_to_v0_2_7.join(", ");
+        db.execute_batch(&format!(
+            "INSERT OR REPLACE INTO threads ({columns}) SELECT {columns} FROM threads"
+        ))
+        .unwrap();
+        let loaded = store.transact(|s| s.records["k"].clone()).unwrap();
+        assert_eq!(loaded.seq_changed_at, Some(1_010));
+
+        db.execute("DELETE FROM threads", []).unwrap();
+        let fresh = Record {
+            seq_changed_at: None,
+            ..record()
+        };
+        store
+            .transact(|s| s.records.insert("k".into(), fresh))
+            .unwrap();
+        let loaded = store.transact(|s| s.records["k"].clone()).unwrap();
+        assert_eq!(
+            loaded.seq_changed_at, None,
+            "a forgotten thread's time is not inherited"
+        );
     }
 
     #[test]
