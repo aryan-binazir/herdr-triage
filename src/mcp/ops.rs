@@ -347,7 +347,7 @@ fn starting_tools() -> Vec<Tool> {
                 "effort": {"type": "string", "description": "The harness's reasoning effort, such as low, medium or high."},
                 "branch": {"type": "string", "description": "The new worktree's branch. An existing one is checked out as it is, ignoring `base`."},
                 "base": {"type": "string", "description": "The ref the new branch starts from, such as origin/main."},
-                "request_id": {"type": "string", "description": "Any unique string. Repeat it when retrying a launch whose answer you did not get, so it is not started twice."},
+                "request_id": {"type": "string", "description": "Any unique string. Repeat it when retrying a launch whose answer you did not get, so it is not started twice. Remembered only until this server restarts: after that, the same id starts a new launch."},
             }),
             required: &["title"],
             read_only: false,
@@ -376,8 +376,8 @@ fn thread_tools() -> Vec<Tool> {
             description: "The most recent text on an open thread's terminal, newest last, with the thread's state. It is the screen, not a transcript: ask for more `lines` to see further back.",
             properties: json!({
                 "thread": thread,
-                "lines": {"type": "integer", "description": format!("Rows to read. Default {READ_DEFAULT_LINES}, at most {READ_MAX_LINES}.")},
-                "max_chars": {"type": "integer", "description": format!("Keep this much of the end. Default {READ_DEFAULT_CHARS}, at most {READ_MAX_CHARS}.")},
+                "lines": {"type": "integer", "minimum": 0, "description": format!("Rows to read. Default {READ_DEFAULT_LINES}, at most {READ_MAX_LINES}.")},
+                "max_chars": {"type": "integer", "minimum": 0, "description": format!("Keep this much of the end. Default {READ_DEFAULT_CHARS}, at most {READ_MAX_CHARS}.")},
             }),
             required: &["thread"],
             read_only: true,
@@ -390,7 +390,7 @@ fn thread_tools() -> Vec<Tool> {
             description: "Wait until an open thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn.",
             properties: json!({
                 "thread": thread,
-                "timeout_ms": {"type": "integer", "description": format!("Default {WAIT_DEFAULT_MS}, at most {WAIT_MAX_MS}.")},
+                "timeout_ms": {"type": "integer", "minimum": 0, "description": format!("Default {WAIT_DEFAULT_MS}, at most {WAIT_MAX_MS}.")},
             }),
             required: &["thread"],
             read_only: true,
@@ -405,7 +405,7 @@ fn thread_tools() -> Vec<Tool> {
                 "project": {"type": "string", "description": "Only this project's threads."},
                 "mine": {"type": "boolean", "description": "Only threads you launched."},
                 "include_settled": {"type": "boolean"},
-                "limit": {"type": "integer", "description": format!("Default {LIST_DEFAULT}.")},
+                "limit": {"type": "integer", "minimum": 0, "description": format!("Default {LIST_DEFAULT}.")},
             }),
             required: &[],
             read_only: true,
@@ -415,12 +415,12 @@ fn thread_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_organize",
             title: "Triage a thread",
-            description: "Change a thread's place in the user's triage list. settle / unsettle: done with it, or not after all. snooze / wake: hide it until `until` or for `minutes`. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). undo: take back the last change, by anyone; needs no `thread`. forget: drop a closed thread for good, only when the user asks. An action already in effect changes nothing. Settling closes the agent's pane, and snoozing closes it when the agent can be reopened later and is neither working nor blocked; the last pane of a workspace stays open. Settling a working or blocked agent is refused.",
+            description: "Change a thread's place in the user's triage list. settle / unsettle: done with it, or not after all. snooze / wake: hide it until `until` or for `minutes`. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). undo: take back the last change, by anyone; takes only `action`. forget: drop a closed thread for good, only when the user asks. An action already in effect changes nothing. Settling closes the agent's pane, and snoozing closes it when the agent can be reopened later and is neither working nor blocked; the last pane of a workspace stays open. Settling a working or blocked agent is refused.",
             properties: json!({
                 "action": {"type": "string", "enum": Verb::LISTED},
                 "thread": thread,
                 "until": {"type": "string", "description": "For snooze: an RFC 3339 time with its offset."},
-                "minutes": {"type": "integer", "description": "For snooze: how long from now."},
+                "minutes": {"type": "integer", "minimum": 1, "description": "For snooze: how long from now."},
                 "title": {"type": "string", "description": "For rename."},
             }),
             required: &["action"],
@@ -1212,6 +1212,16 @@ impl OrganizeArgs {
 fn organize_tool(call: &mut Call, arguments: Value) -> Done {
     let args: OrganizeArgs = decode(arguments)?;
     let outcome = if args.action == Verb::Undo {
+        let only_action = args.thread.is_none()
+            && args.until.is_none()
+            && args.minutes.is_none()
+            && args.title.is_none();
+        if !only_action {
+            return Err(Failure::new(
+                "invalid_arguments",
+                "undo takes only `action`: it takes back the last change, whichever thread it was on",
+            ));
+        }
         call.session.undo()?
     } else {
         let id = args.thread.as_deref().ok_or_else(|| {
@@ -1220,8 +1230,6 @@ fn organize_tool(call: &mut Call, arguments: Value) -> Done {
                 "`thread` is required for every action but undo",
             )
         })?;
-        let (threads, id) = call.lookup(id)?;
-        let key = threads.find(&id)?.row.key.clone();
         let action = match args.action {
             Verb::Rename => None,
             Verb::Settle => Some(Action::Ensure(Want::Settled)),
@@ -1236,8 +1244,10 @@ fn organize_tool(call: &mut Call, arguments: Value) -> Done {
             Verb::MarkUnread => Some(Action::Ensure(Want::Unread)),
             Verb::MarkRead => Some(Action::Ensure(Want::Read)),
             Verb::Forget => Some(Action::Forget),
-            Verb::Undo => return Err(Failure::new("invalid_arguments", "undo takes no thread")),
+            Verb::Undo => unreachable!("undo is answered above"),
         };
+        let (threads, id) = call.lookup(id)?;
+        let key = threads.find(&id)?.row.key.clone();
         if let Some(action) = action {
             call.session.act(&key, action)?
         } else {
