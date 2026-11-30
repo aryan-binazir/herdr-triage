@@ -442,25 +442,28 @@ impl Session {
             .map(|w| w.workspace_id.as_str())
             .collect();
         let launch = plan.launch(&self.herdr.server_generation(), &workspaces);
-        if let Some(pane) = launch.focus {
-            let started = if self.focus_reopened {
-                self.herdr.focus_pane(pane).is_ok()
+        let focus = self.focus_reopened;
+        let probe = |herdr: &mut Herdr, pane: &str| {
+            if focus {
+                Ok(herdr.focus_pane(pane).is_ok())
             } else {
-                self.herdr.has_pane(pane)?
-            };
-            if started {
-                return Ok(());
+                herdr.has_pane(pane)
             }
+        };
+        if let Some(pane) = launch.focus
+            && probe(&mut self.herdr, pane)?
+        {
+            return Ok(());
         }
         let cwd = launch.cwd.filter(|dir| Path::new(dir).is_dir());
-        let focus = self.focus_reopened;
         self.locked(|held, state| {
             let now = held.now();
             let herdr = &mut *held.herdr;
             let generation = herdr.server_generation();
-            let focus_pane = |pane: &str| herdr.focus_pane(pane).is_ok();
-            match state.confirm_reopen(plan, launch.focus, &generation, now, focus_pane) {
-                Reopening::Focused => return Ok(()),
+            let reuse = |pane: &str| probe(herdr, pane);
+            match state.confirm_reopen(plan, launch.focus, &generation, now, reuse)? {
+                Reopening::Reused => return Ok(()),
+                Reopening::FindAgent if !focus => return Ok(()),
                 Reopening::FindAgent => {
                     return match herdr.agents()?.iter().find(|a| a.key() == plan.key()) {
                         Some(agent) => herdr.focus(&agent.pane_id),
@@ -1112,17 +1115,24 @@ mod tests {
         assert_eq!(fake.take("tab.create").len(), 1);
     }
 
-    /// Today's behaviour, not the intent: a background reopen should leave focus alone.
     #[test]
-    fn a_background_reopen_overtaken_meanwhile_takes_focus() {
+    fn a_background_reopen_overtaken_meanwhile_leaves_focus_alone() {
         let (fake, mut session) = reopen_overtaken(true, another_reopen_started("w1:p77"));
+        let failing = fake.fail_method.clone();
+        fake.on("pane.get", move |_| drop(failing.lock().unwrap().take()));
         assert_eq!(session.act(KEY, Action::Reopen).unwrap(), Outcome::Reopened);
-        assert_eq!(fake.take("pane.focus"), [json!({"pane_id": "w1:p77"})]);
+        assert_eq!(
+            fake.take("pane.get"),
+            [json!({"pane_id": "w1:p91"}), json!({"pane_id": "w1:p77"})]
+        );
+        assert!(fake.take("pane.focus").is_empty());
+        assert!(fake.take("agent.focus").is_empty());
         assert!(fake.take("tab.create").is_empty());
 
         let (fake, mut session) = reopen_overtaken(true, came_back);
         assert_eq!(session.act(KEY, Action::Reopen).unwrap(), Outcome::Reopened);
-        assert_eq!(fake.take("agent.focus"), [json!({"target": "w1:p1"})]);
+        assert!(fake.take("pane.focus").is_empty());
+        assert!(fake.take("agent.focus").is_empty());
         assert!(fake.take("tab.create").is_empty());
     }
 

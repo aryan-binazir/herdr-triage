@@ -566,7 +566,8 @@ pub enum Closing {
 /// What became of a planned reopen by the time the store lock is held, from `State::confirm_reopen`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reopening {
-    Focused,
+    /// The tab another reopen started is still there.
+    Reused,
     /// The thread is live again, or no longer recorded under the plan's key: focus the agent
     /// Herdr lists under that key, if any.
     FindAgent,
@@ -1090,18 +1091,18 @@ impl State {
         tried: Option<&str>,
         generation: &str,
         now: i64,
-        focus: impl FnOnce(&str) -> bool,
-    ) -> Reopening {
+        reuse: impl FnOnce(&str) -> std::io::Result<bool>,
+    ) -> std::io::Result<Reopening> {
         let record = self.records.get(&plan.key);
         let pending_pane = record
             .filter(|record| record.reopen_generation.as_deref() == Some(generation))
             .and_then(|record| record.pending_reopen(now))
             .filter(|pane| Some(*pane) != tried);
-        match (pending_pane, record) {
-            (Some(pane), _) if focus(pane) => Reopening::Focused,
+        Ok(match (pending_pane, record) {
+            (Some(pane), _) if reuse(pane)? => Reopening::Reused,
             (_, Some(record)) if !record.live => Reopening::Launch,
             _ => Reopening::FindAgent,
-        }
+        })
     }
 
     /// Decides, under the store lock, whether an intended close may still happen.
@@ -3217,7 +3218,9 @@ mod tests {
     }
 
     fn reopening(state: &State, plan: &ReopenPlan, now: i64) -> Reopening {
-        state.confirm_reopen(plan, None, GEN, now, |_| true)
+        state
+            .confirm_reopen(plan, None, GEN, now, |_| Ok(true))
+            .unwrap()
     }
 
     #[test]
@@ -3251,13 +3254,13 @@ mod tests {
         assert_eq!(reopening(&state, &plan, NOW + 21), Reopening::FindAgent);
 
         state.report_reopen(&plan, "pane-late", GEN, NOW + 21);
-        assert_eq!(reopening(&state, &plan, NOW + 21), Reopening::Focused);
-        let tab_gone = state.confirm_reopen(&plan, None, GEN, NOW + 21, |_| false);
-        assert_eq!(tab_gone, Reopening::FindAgent);
+        assert_eq!(reopening(&state, &plan, NOW + 21), Reopening::Reused);
+        let tab_gone = state.confirm_reopen(&plan, None, GEN, NOW + 21, |_| Ok(false));
+        assert_eq!(tab_gone.unwrap(), Reopening::FindAgent);
     }
 
     #[test]
-    fn a_reopen_another_reopen_overtook_focuses_its_tab_on_this_server_for_a_minute() {
+    fn a_reopen_another_reopen_overtook_reuses_its_tab_on_this_server_for_a_minute() {
         let kept = resumable("a", Status::Idle, 4);
         let mut state = State::default();
         closed_settled(&mut state, &kept);
@@ -3265,15 +3268,17 @@ mod tests {
         state.report_reopen(&plan, "pane-new", GEN, NOW);
         let asked = std::cell::RefCell::new(Vec::new());
         let confirm = |tried, generation, now, focused| {
-            state.confirm_reopen(&plan, tried, generation, now, |pane| {
-                asked.borrow_mut().push(pane.to_owned());
-                focused
-            })
+            state
+                .confirm_reopen(&plan, tried, generation, now, |pane| {
+                    asked.borrow_mut().push(pane.to_owned());
+                    Ok(focused)
+                })
+                .unwrap()
         };
 
-        assert_eq!(confirm(None, GEN, NOW + 5, true), Reopening::Focused);
+        assert_eq!(confirm(None, GEN, NOW + 5, true), Reopening::Reused);
         let last = NOW + REOPEN_PENDING_SECS - 1;
-        assert_eq!(confirm(None, GEN, last, true), Reopening::Focused);
+        assert_eq!(confirm(None, GEN, last, true), Reopening::Reused);
         assert_eq!(
             confirm(None, GEN, NOW + 5, false),
             Reopening::Launch,
@@ -3294,6 +3299,14 @@ mod tests {
             "the caller already found that tab gone"
         );
         assert_eq!(asked.borrow().len(), 3, "only a pending tab is tried");
+
+        let unanswered = state.confirm_reopen(&plan, None, GEN, NOW + 5, |_| {
+            Err(std::io::ErrorKind::TimedOut.into())
+        });
+        assert!(
+            unanswered.is_err(),
+            "a tab Herdr gave no answer about is neither reused nor launched again"
+        );
     }
 
     #[test]
