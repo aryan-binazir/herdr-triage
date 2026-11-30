@@ -111,15 +111,13 @@ const FEED_USAGE: &str =
 
 /// `herdr-triage threads --json`: `herdr_threads`'s answer, for a watcher that polls without an
 /// MCP session. It obeys the same settings file and off switch as the server.
-pub fn threads_feed(env: &Env, flags: &[String]) -> io::Result<()> {
+pub fn threads_feed(flags: &[String]) -> io::Result<()> {
     let arguments = feed_arguments(flags).ok_or_else(|| io::Error::other(FEED_USAGE))?;
-    let listed = enabled_config(env)
-        .and_then(|config| ops::threads_tool(&mut Call::open(env, "cli", &config)?, arguments));
+    let env = Env::of_process();
+    let listed = enabled_config(&env)
+        .and_then(|config| ops::threads_tool(&mut Call::open(&env, "cli", &config)?, arguments));
     match listed {
-        Ok(listed) => {
-            println!("{listed}");
-            Ok(())
-        }
+        Ok(listed) => writeln!(io::stdout().lock(), "{listed}"),
         Err(failure) => Err(io::Error::other(format!(
             "{}: {}",
             failure.code, failure.message
@@ -310,6 +308,8 @@ pub fn serve(env: Env, input: impl BufRead, mut output: impl Write) -> io::Resul
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, Ordering};
 
     use chrono::DateTime;
     use serde_json::{Value, json};
@@ -325,6 +325,7 @@ mod tests {
         fake: FakeHerdr,
         server: Server,
         next_id: u64,
+        clock: Arc<AtomicI64>,
     }
 
     fn rig(agents: Vec<Value>, caller_pane: Option<&str>) -> Rig {
@@ -341,6 +342,8 @@ mod tests {
             json!({"workspace_id": "w3", "label": "notes", "tab_count": 1, "pane_count": 1}),
         ];
         let (socket, state) = (fake.socket.clone(), fake.state_dir());
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let now = Arc::clone(&clock);
         let env = Env {
             socket: fake.socket.clone(),
             config: Some(fake.dir.path().join("mcp.yaml")),
@@ -349,7 +352,10 @@ mod tests {
                 let session = Session::new(
                     Herdr::at(&socket)?,
                     Store::at(state.clone()),
-                    || NOW,
+                    {
+                        let now = Arc::clone(&now);
+                        move || now.load(Ordering::Relaxed)
+                    },
                     |_| Ok(()),
                 );
                 Ok(session.in_background())
@@ -365,6 +371,7 @@ mod tests {
             fake,
             server,
             next_id: 0,
+            clock,
         }
     }
 
@@ -1171,6 +1178,27 @@ mod tests {
             );
             assert_eq!(answer["changed_at"], listed["changed_at"]);
         }
+    }
+
+    #[test]
+    fn an_agent_herdr_restored_after_a_restart_reads_as_changed_when_it_came_back() {
+        let mut rig = rig(vec![resumable("w1:p1", "working", 40)], None);
+        rig.threads();
+        let db = rusqlite::Connection::open(rig.fake.state_dir().join("triage.sqlite3")).unwrap();
+        db.execute("UPDATE threads SET generation = 'the server before'", [])
+            .unwrap();
+        let changed_at = |rig: &mut Rig| {
+            let row = &rig.threads()[0];
+            let at = DateTime::parse_from_rfc3339(row["changed_at"].as_str().unwrap());
+            (at.unwrap().timestamp(), row["state_change_seq"].clone())
+        };
+
+        rig.clock.store(NOW + 3_600, Ordering::Relaxed);
+        rig.fake.agents.lock().unwrap()[0]["state_change_seq"] = json!(1);
+        assert_eq!(changed_at(&mut rig), (NOW + 3_600, json!(1)));
+        rig.clock.store(NOW + 3_700, Ordering::Relaxed);
+        rig.fake.agents.lock().unwrap()[0]["state_change_seq"] = json!(2);
+        assert_eq!(changed_at(&mut rig), (NOW + 3_700, json!(2)));
     }
 
     #[test]

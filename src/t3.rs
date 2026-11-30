@@ -176,6 +176,7 @@ fn item(snapshot: &Snapshot, thread: &T3Thread, now: i64) -> Item {
         park,
         pinned: thread.pinned && !thread.settled,
         changed_at: Some(thread.updated_at),
+        restored_at: None,
         status: Status::Unknown,
         settle_pending: false,
         close_pending: false,

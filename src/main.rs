@@ -46,7 +46,7 @@ fn main() -> ExitCode {
             .and_then(|mut herdr| herdr.open_picker(invoked_from(&invocation_context()))),
         Some("picker") => run_picker(),
         Some("mcp") if args.get(1).is_some_and(|arg| arg == "connect") => mcp::connect(),
-        Some("threads") => mcp::threads_feed(&mcp::Env::of_process(), &args[1..]),
+        Some("threads") => mcp::threads_feed(&args[1..]),
         Some("mcp") => mcp::serve(
             mcp::Env::of_process(),
             io::stdin().lock(),

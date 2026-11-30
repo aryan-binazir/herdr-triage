@@ -298,14 +298,16 @@ Every thread row, here and in the tools, carries two fields to compare between p
 - `state_change_seq`: Herdr's counter of the agent's state changes; for a closed thread, the last
   one seen. It starts again when the Herdr server restarts, so look for a different value, not a
   higher one.
-- `changed_at`: when herdr-triage first saw that counter move, as an RFC 3339 time to the second.
-  The plugin's hooks look on every status change and every call looks too, so it trails the
-  change by moments when the plugin runs in that Herdr session, and by up to a poll when it
-  does not.
+- `changed_at`: when herdr-triage first saw that counter move, or saw Herdr bring the agent back
+  after a restart, as an RFC 3339 time to the second; null if it never has. The plugin's hooks
+  look on every status change and every call looks too, so it trails the change by moments when
+  the plugin runs in that Herdr session, and by up to a poll when it does not.
 
-A poll is a snapshot: a turn that starts and ends between two polls shows only as a new counter.
-A thread's id changes once, when its agent reports its session, and a settled thread drops out
-unless `--include-settled` is given.
+A poll is a snapshot: states an agent passes through between two polls are not seen, only where
+it ended up. A thread's id changes once, when its agent reports its session, and a settled thread
+drops out unless `--include-settled` is given. Like every call to Herdr, it waits on Herdr's
+socket, so a watcher should run it under a timeout (`timeout 20 "$server" threads --json`) in
+case Herdr stops answering.
 
 ### What it launches
 

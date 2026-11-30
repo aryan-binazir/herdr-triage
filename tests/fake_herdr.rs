@@ -1129,3 +1129,25 @@ fn the_threads_feed_takes_herdr_threads_filters_as_flags() {
         "a watcher in the launching pane sees its own threads"
     );
 }
+
+#[test]
+fn the_threads_feed_checks_its_flags_before_writing_settings_and_survives_a_closed_stdout() {
+    let herdr = FakeHerdr::start(vec![agent("w1:p1", "idle", 3)]);
+    let settings = herdr.dir.path().join("xdg/herdr-triage/mcp.yaml");
+    let output = herdr.command(&["threads", "--jsn"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        !settings.exists(),
+        "a typo leaves the user's settings alone"
+    );
+
+    let mut reader = herdr
+        .command(&["threads", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(reader.stdout.take());
+    let output = reader.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+}

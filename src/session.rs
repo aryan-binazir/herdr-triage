@@ -2140,6 +2140,7 @@ mod tests {
             park,
             pinned: false,
             changed_at: None,
+            restored_at: None,
             status: triage::Status::Idle,
             settle_pending: false,
             close_pending: false,
