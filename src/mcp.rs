@@ -794,6 +794,66 @@ mod tests {
         assert!(rig.worktrees().is_empty());
     }
 
+    fn other_repo(rig: &Rig) {
+        let listing = json!({
+            "type": "worktree_list",
+            "source": {"repo_key": "/src/other-repo/.git", "repo_name": "other-repo",
+                       "repo_root": "/src/other-repo", "source_checkout_path": "/src/other-repo"},
+            "worktrees": [{"path": "/src/other-repo", "is_linked_worktree": false,
+                           "open_workspace_id": null}],
+        });
+        let mut lists = rig.fake.worktree_lists.lock().unwrap();
+        lists.insert("other-repo".into(), listing);
+    }
+
+    #[test]
+    fn a_launch_into_a_checkout_with_no_workspace_open_has_herdr_open_one() {
+        let mut rig = rig(vec![], None);
+        rig.config("projects: {other-repo: {harness: codex}}\n");
+        other_repo(&rig);
+        let launched = rig.ok(
+            "herdr_launch",
+            json!({"project": "/src/other-repo/src", "title": "Elsewhere", "message": "go"}),
+        );
+        assert_eq!(
+            rig.worktrees(),
+            [
+                json!({"cwd": "/src/other-repo", "branch": "elsewhere", "base": null,
+                    "label": "other-repo", "focus": false})
+            ]
+        );
+        assert_eq!(
+            launched["launched"]["harness"], "codex",
+            "its own settings apply"
+        );
+        assert_eq!(launched["sent"], true);
+        let listed = rig.failure("herdr_threads", json!({"project": "/src/other-repo"}));
+        assert_eq!(
+            listed["code"], "project_not_open",
+            "only a launch opens one"
+        );
+    }
+
+    #[test]
+    fn a_checkout_herdr_will_not_trust_is_not_launched_into() {
+        let mut rig = rig(vec![], None);
+        other_repo(&rig);
+        rig.refuse("worktree.create", "repository_not_trusted");
+        let error = rig.failure(
+            "herdr_launch",
+            json!({"project": "/src/other-repo", "title": "Untrusted"}),
+        );
+        assert_eq!(error["code"], "repository_not_trusted");
+        assert!(rig.fake.take("agent.start").is_empty());
+        let asked = rig.fake.requests.lock().unwrap().clone();
+        assert!(
+            asked
+                .iter()
+                .all(|request| request["params"].get("trust_repository").is_none()),
+            "{asked:?}"
+        );
+    }
+
     #[test]
     fn with_only_a_linked_worktree_open_a_launch_branches_off_the_repository_root() {
         let mut rig = rig(vec![], None);

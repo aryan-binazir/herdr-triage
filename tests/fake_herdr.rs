@@ -1267,3 +1267,32 @@ fn the_server_keeps_one_connection_waiting_on_a_herdr_that_accepts_none() {
     drop(stdin);
     server.wait().unwrap();
 }
+
+#[test]
+fn an_mcp_client_launches_into_a_checkout_no_workspace_has_open() {
+    let herdr = FakeHerdr::start(vec![]);
+    herdr.worktree_lists.lock().unwrap().insert(
+        "other-repo".into(),
+        json!({
+            "source": {"repo_key": "/src/other-repo/.git", "repo_name": "other-repo",
+                       "repo_root": "/src/other-repo"},
+            "worktrees": [{"path": "/src/other-repo", "is_linked_worktree": false,
+                           "open_workspace_id": null}],
+        }),
+    );
+    let launched = herdr.mcp_tool(
+        "herdr_launch",
+        &json!({"project": "/src/other-repo/src", "title": "Elsewhere"}),
+    );
+    let asked = herdr.take("worktree.create");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(
+        (
+            &asked[0]["cwd"],
+            &asked[0]["label"],
+            asked[0].get("trust_repository")
+        ),
+        (&json!("/src/other-repo"), &json!("other-repo"), None)
+    );
+    assert_eq!(launched["ready"], true, "{launched}");
+}

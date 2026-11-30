@@ -346,10 +346,10 @@ fn starting_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_launch",
             title: "Launch an agent",
-            description: "Start a new agent thread in a new Git worktree of a project open in Herdr (its own workspace), and give it its first message. Leave out harness, model and effort to use the user's defaults. Returns its `thread` id. Next: herdr_wait, then herdr_read.",
+            description: "Start a new agent thread in a new Git worktree of a project open in Herdr, or of a local Git checkout given by its path (its own workspace), and give it its first message. Leave out harness, model and effort to use the user's defaults. Returns its `thread` id. Next: herdr_wait, then herdr_read.",
             properties: json!({
                 "title": {"type": "string", "description": "A short name for the work. Names the thread, and the branch unless `branch` is given."},
-                "project": {"type": "string", "description": "A project name from herdr_projects, a workspace id or label, or a path inside the repository. Left out: the project you are running in, when you run inside Herdr."},
+                "project": {"type": "string", "description": "A project name from herdr_projects, a workspace id or label, or an absolute path inside the repository; a Git checkout with no workspace open gets one. Left out: the project you are running in, when you run inside Herdr."},
                 "message": {"type": "string", "description": "The agent's first prompt. Left out, it starts idle."},
                 "harness": {"type": "string", "enum": HARNESSES},
                 "model": {"type": "string", "description": "A model name the harness accepts."},
@@ -473,9 +473,9 @@ fn decode<T: for<'de> Deserialize<'de>>(arguments: Value) -> Result<T, Failure> 
 }
 
 struct Project<'a> {
-    key: &'a str,
-    name: &'a str,
-    root: Option<&'a str>,
+    key: String,
+    name: String,
+    root: Option<String>,
     workspaces: Vec<&'a Workspace>,
 }
 
@@ -488,9 +488,9 @@ impl<'a> Project<'a> {
             .copied()
     }
 
-    fn names(&self) -> Vec<&'a str> {
+    fn names(&self) -> Vec<&str> {
         let labels = self.workspaces.iter().map(|w| w.label.as_str());
-        std::iter::once(self.name).chain(labels).collect()
+        std::iter::once(self.name.as_str()).chain(labels).collect()
     }
 
     fn holds(&self, workspace_id: Option<&str>) -> bool {
@@ -504,23 +504,15 @@ fn projects(workspaces: &[Workspace]) -> Vec<Project<'_>> {
     let mut projects: Vec<Project> = Vec::new();
     for workspace in workspaces {
         let (key, name, root) = match &workspace.worktree {
-            Some(c) => (
-                c.repo_key.as_str(),
-                c.repo_name.as_str(),
-                Some(c.repo_root.as_str()),
-            ),
-            None => (
-                workspace.workspace_id.as_str(),
-                workspace.label.as_str(),
-                None,
-            ),
+            Some(c) => (&c.repo_key, &c.repo_name, Some(&c.repo_root)),
+            None => (&workspace.workspace_id, &workspace.label, None),
         };
-        match projects.iter_mut().find(|project| project.key == key) {
+        match projects.iter_mut().find(|project| &project.key == key) {
             Some(project) => project.workspaces.push(workspace),
             None => projects.push(Project {
-                key,
-                name,
-                root,
+                key: key.clone(),
+                name: name.clone(),
+                root: root.cloned(),
                 workspaces: vec![workspace],
             }),
         }
@@ -528,13 +520,16 @@ fn projects(workspaces: &[Workspace]) -> Vec<Project<'_>> {
     projects
 }
 
+/// `unopened` takes a path in a Git checkout with no workspace open as a project of its own, which
+/// a launch then has Herdr open.
 fn find_project<'a>(
     call: &mut Call,
     workspaces: &'a [Workspace],
     query: &str,
+    unopened: bool,
 ) -> Result<Project<'a>, Failure> {
     let mut all = projects(workspaces);
-    let known: Vec<String> = all.iter().map(|project| project.name.to_owned()).collect();
+    let known: Vec<String> = all.iter().map(|project| project.name.clone()).collect();
     let by_id = all
         .iter()
         .position(|p| p.workspaces.iter().any(|w| w.workspace_id == query));
@@ -543,13 +538,19 @@ fn find_project<'a>(
     }
     if Path::new(query).is_absolute() {
         let found = call.herdr.worktrees(Repository::Containing(query), QUICK);
-        let key = found.map_err(|error| call.late(error))??.repo_key;
-        return match all
+        let found = found.map_err(|error| call.late(error))??;
+        let open = all
             .iter()
-            .position(|project| Some(project.key) == key.as_deref())
-        {
-            Some(at) => Ok(all.swap_remove(at)),
-            None => Err(Failure::new(
+            .position(|project| Some(&project.key) == found.repo_key.as_ref());
+        return match (open, found.repo_key, found.repo_name, found.repo_root) {
+            (Some(at), ..) => Ok(all.swap_remove(at)),
+            (None, Some(key), Some(name), Some(root)) if unopened => Ok(Project {
+                key,
+                name,
+                root: Some(root),
+                workspaces: Vec::new(),
+            }),
+            _ => Err(Failure::new(
                 "project_not_open",
                 format!(
                     "`{query}` is in a repository with no workspace open in Herdr: open one first"
@@ -714,7 +715,7 @@ pub fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done
                 "pass `project`: herdr_projects lists the open ones",
             )
         })?;
-    let project = find_project(call, &workspaces, query)?;
+    let project = find_project(call, &workspaces, query, true)?;
     in_time(deadline)?;
     let selection = config.select(
         &project.names(),
@@ -877,7 +878,7 @@ fn open_worktree(
     let mut worktree = json!({
         "branch": branch,
         "base": base.or(config.worktree.base.as_deref()),
-        "label": project.name,
+        "label": &project.name,
         "focus": false,
     });
     match project.worktree_source() {
@@ -1136,7 +1137,7 @@ pub fn threads_tool(call: &mut Call, arguments: Value) -> Done {
         None => Vec::new(),
     };
     let project = match args.project.as_deref() {
-        Some(query) => Some(find_project(call, &workspaces, query)?),
+        Some(query) => Some(find_project(call, &workspaces, query, false)?),
         None => None,
     };
     let wanted = |item: &&Item| {

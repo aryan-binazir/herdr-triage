@@ -427,6 +427,7 @@ pub enum Repository<'a> {
 /// spares the rest.
 pub struct Worktrees {
     pub repo_key: Option<String>,
+    pub repo_name: Option<String>,
     pub repo_root: Option<String>,
     pub open_by_workspace_id: Vec<(String, Checkout)>,
 }
@@ -453,6 +454,7 @@ impl Worktrees {
             .collect();
         Self {
             repo_key: source["repo_key"].as_str().map(str::to_owned),
+            repo_name: source["repo_name"].as_str().map(str::to_owned),
             repo_root: source["repo_root"].as_str().map(str::to_owned),
             open_by_workspace_id,
         }

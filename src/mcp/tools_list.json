@@ -37,7 +37,7 @@
     {
       "name": "herdr_launch",
       "title": "Launch an agent",
-      "description": "Start a new agent thread in a new Git worktree of a project open in Herdr (its own workspace), and give it its first message. Leave out harness, model and effort to use the user's defaults. Returns its `thread` id. Next: herdr_wait, then herdr_read.",
+      "description": "Start a new agent thread in a new Git worktree of a project open in Herdr, or of a local Git checkout given by its path (its own workspace), and give it its first message. Leave out harness, model and effort to use the user's defaults. Returns its `thread` id. Next: herdr_wait, then herdr_read.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -47,7 +47,7 @@
           },
           "project": {
             "type": "string",
-            "description": "A project name from herdr_projects, a workspace id or label, or a path inside the repository. Left out: the project you are running in, when you run inside Herdr."
+            "description": "A project name from herdr_projects, a workspace id or label, or an absolute path inside the repository; a Git checkout with no workspace open gets one. Left out: the project you are running in, when you run inside Herdr."
           },
           "message": {
             "type": "string",
