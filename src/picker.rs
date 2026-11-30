@@ -1333,16 +1333,22 @@ mod tests {
         ] {
             let mut picker = Picker::new(items, Some("p2"), &closed_sections());
             press(&mut picker, KeyCode::Char(opener));
-            press(&mut picker, KeyCode::Char('j'));
+            assert_eq!(press(&mut picker, KeyCode::Char('j')), Effect::None);
             assert_eq!(
                 picker.selected().map(|item| item.row.label()),
                 Some("fix flaky test"),
                 "{opener}"
             );
-            assert_eq!(
-                picker.prompt().is_some(),
-                opener != 's',
-                "{opener}: only a confirmation goes away"
+            assert!(
+                matches!(
+                    (opener, picker.prompt()),
+                    ('n', Some(Prompt::NewAgent(_)))
+                        | ('r', Some(Prompt::Rename(_)))
+                        | ('z', Some(Prompt::Snooze(_)))
+                        | ('s', None)
+                ),
+                "{opener}: only a confirmation goes away, got {:?}",
+                picker.prompt()
             );
         }
         let mut picker = Picker::new(with_closed(), None, &closed_sections());
@@ -1354,6 +1360,23 @@ mod tests {
             Some("old spike")
         );
         assert!(picker.prompt().is_none());
+    }
+
+    #[test]
+    fn ctrl_c_or_ctrl_g_closes_the_picker_even_mid_prompt() {
+        for c in ['c', 'g'] {
+            let mut picker = Picker::new(items(), Some("p2"), &closed_sections());
+            press(&mut picker, KeyCode::Char('r'));
+            assert_eq!(
+                picker.key(
+                    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+                    NOW,
+                    &chrono::Utc
+                ),
+                Effect::Close,
+                "{c}"
+            );
+        }
     }
 
     #[test]
@@ -1382,17 +1405,18 @@ mod tests {
 
     #[test]
     fn closing_for_good_answers_for_the_pane_it_asked_about() {
-        let sessionless = |seq| {
-            let mut items = items();
-            for item in &mut items {
-                item.row.thread.session = None;
-            }
-            items[1].row.seq = seq;
-            items
-        };
-        let mut picker = Picker::new(sessionless(2), Some("p2"), &closed_sections());
+        let mut sessionless = items();
+        for item in &mut sessionless {
+            item.row.thread.session = None;
+        }
+        let mut picker = Picker::new(sessionless.clone(), Some("p2"), &closed_sections());
         press(&mut picker, KeyCode::Char('s'));
-        picker.refresh(sessionless(9), &closed_sections());
+        sessionless.remove(1);
+        picker.refresh(sessionless, &closed_sections());
+        assert_ne!(
+            picker.selected().map(|item| item.row.label()),
+            Some("fix flaky test")
+        );
         assert_eq!(
             press(&mut picker, KeyCode::Char('y')),
             Effect::Apply {
