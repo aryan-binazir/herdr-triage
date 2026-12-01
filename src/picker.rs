@@ -77,8 +77,7 @@ fn without_last_word(text: &str) -> &str {
     &kept[..cut]
 }
 
-/// The row now showing the thread last seen as `key`, preferring its own terminal.
-fn position(items: &[Item], first_key: &str, key: &str) -> Option<usize> {
+fn row_now_showing(items: &[Item], first_key: &str, key: &str) -> Option<usize> {
     let goes_by = |id| items.iter().position(|item| item.row.goes_by(id));
     goes_by(first_key).or_else(|| goes_by(key))
 }
@@ -236,7 +235,7 @@ impl Picker {
         });
         self.items = items;
         if let Some(Prompt::Rename(prompt)) = &mut self.prompt
-            && let Some(at) = position(&self.items, &prompt.first_key, &prompt.key)
+            && let Some(at) = row_now_showing(&self.items, &prompt.first_key, &prompt.key)
         {
             let row = &self.items[at].row;
             row.first_key().clone_into(&mut prompt.first_key);
@@ -246,7 +245,7 @@ impl Picker {
         self.refilter();
         let at = match selected {
             Some(Ok((first_key, key))) => {
-                position(&self.items, &first_key, &key).and_then(|i| self.entry_showing(i))
+                row_now_showing(&self.items, &first_key, &key).and_then(|i| self.entry_showing(i))
             }
             Some(Err(section)) => self.entries.iter().position(
                 |entry| matches!(entry, Entry::Section { section: s, .. } if *s == section),
