@@ -77,9 +77,16 @@ fn without_last_word(text: &str) -> &str {
     &kept[..cut]
 }
 
+/// The row now showing the thread last seen as `key`, preferring its own terminal.
+fn position(items: &[Item], first_key: &str, key: &str) -> Option<usize> {
+    let goes_by = |id| items.iter().position(|item| item.row.goes_by(id));
+    goes_by(first_key).or_else(|| goes_by(key))
+}
+
 #[derive(Debug, Clone)]
 pub struct RenamePrompt {
     pub key: String,
+    first_key: String,
     pub text: String,
 }
 
@@ -221,23 +228,26 @@ impl Picker {
 
     pub fn refresh(&mut self, items: Vec<Item>, open_sections: &BTreeSet<Section>) {
         let selected = self.entries.get(self.selected).map(|&entry| match entry {
-            Entry::Agent(i) => Ok(self.items[i].row.key.clone()),
+            Entry::Agent(i) => {
+                let row = &self.items[i].row;
+                Ok((row.first_key().to_owned(), row.key.clone()))
+            }
             Entry::Section { section, .. } => Err(section),
         });
         self.items = items;
         if let Some(Prompt::Rename(prompt)) = &mut self.prompt
-            && let Some(item) = self.items.iter().find(|item| item.row.goes_by(&prompt.key))
+            && let Some(at) = position(&self.items, &prompt.first_key, &prompt.key)
         {
-            prompt.key.clone_from(&item.row.key);
+            let row = &self.items[at].row;
+            row.first_key().clone_into(&mut prompt.first_key);
+            prompt.key.clone_from(&row.key);
         }
         self.open_sections.clone_from(open_sections);
         self.refilter();
         let at = match selected {
-            Some(Ok(key)) => self
-                .items
-                .iter()
-                .position(|item| item.row.goes_by(&key))
-                .and_then(|i| self.entry_showing(i)),
+            Some(Ok((first_key, key))) => {
+                position(&self.items, &first_key, &key).and_then(|i| self.entry_showing(i))
+            }
             Some(Err(section)) => self.entries.iter().position(
                 |entry| matches!(entry, Entry::Section { section: s, .. } if *s == section),
             ),
@@ -460,7 +470,11 @@ impl Picker {
                 presets: snooze_presets(now, tz),
                 shown_at: now,
             }),
-            Ask::Rename => Prompt::Rename(RenamePrompt { key, text: label }),
+            Ask::Rename => Prompt::Rename(RenamePrompt {
+                key,
+                first_key: item.row.first_key().to_owned(),
+                text: label,
+            }),
             Ask::Forget => Prompt::Forget(ForgetPrompt { key, label }),
         });
         Effect::None
@@ -1860,6 +1874,36 @@ mod tests {
         assert_eq!(
             picker.selected().map(|i| i.row.key.as_str()),
             Some("session:claude:id:abc")
+        );
+    }
+
+    #[test]
+    fn the_selection_keeps_its_pane_when_another_pane_shares_its_session() {
+        let mut shared = items();
+        learned_session(&mut shared, 1);
+        learned_session(&mut shared, 2);
+        let mut picker = Picker::new(shared.clone(), Some("p3"), &closed_sections());
+        picker.refresh(shared.clone(), &closed_sections());
+        picker.refresh(shared, &closed_sections());
+        assert_eq!(picker.selected().and_then(Item::pane_id), Some("p3"));
+    }
+
+    #[test]
+    fn a_rename_follows_its_pane_when_the_agent_there_starts_a_new_session() {
+        let mut before = items();
+        learned_session(&mut before, 1);
+        let mut picker = Picker::new(before, Some("p2"), &closed_sections());
+        press(&mut picker, KeyCode::Char('r'));
+        let mut after = items();
+        learned_session(&mut after, 1);
+        after[1].row.key = "session:claude:id:new".into();
+        picker.refresh(after, &closed_sections());
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Effect::Rename {
+                key: "session:claude:id:new".into(),
+                title: Some("fix flaky test".into())
+            }
         );
     }
 

@@ -653,7 +653,6 @@ impl ReopenPlan {
 pub struct Row {
     pub agent_index: Option<usize>,
     pub key: String,
-    /// The key Herdr gave this thread before it learned its session.
     pub pre_session_key: Option<String>,
     pub seq: u64,
     pub display: Display,
@@ -674,6 +673,11 @@ impl Row {
     /// Herdr rekeys a thread once it learns its session, so its pre-session key still names it.
     pub fn goes_by(&self, id: &str) -> bool {
         self.key == id || self.pre_session_key.as_deref() == Some(id)
+    }
+
+    /// Unlike the session key, which panes can share or replace, this one names the terminal.
+    pub fn first_key(&self) -> &str {
+        self.pre_session_key.as_deref().unwrap_or(&self.key)
     }
 
     pub fn live(&self) -> bool {
