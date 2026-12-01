@@ -1,6 +1,9 @@
 mod client;
 mod db;
 
+#[cfg(test)]
+pub(crate) use db::fake::FakeT3;
+
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
