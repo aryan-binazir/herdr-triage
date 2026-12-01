@@ -166,19 +166,15 @@ fn optional_millis(at: Option<&str>) -> io::Result<Option<i64>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    use std::collections::BTreeMap;
+pub(crate) mod fake {
     use std::fs;
-    use std::time::Duration;
 
     use rusqlite::{Connection, params};
     use serde_json::{Value, json};
 
-    use crate::t3::T3Thread;
+    use super::Reader;
 
-    const ENV: &str = "env-1";
+    pub(crate) const ENV: &str = "env-1";
 
     const SCHEMA: &str = "
         CREATE TABLE orchestration_v2_projection_threads (
@@ -198,13 +194,13 @@ mod tests {
           deleted_at TEXT);
     ";
 
-    struct FakeT3 {
-        dir: tempfile::TempDir,
-        db: Connection,
+    pub(crate) struct FakeT3 {
+        pub(crate) dir: tempfile::TempDir,
+        pub(crate) db: Connection,
     }
 
     impl FakeT3 {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let userdata = dir.path().join("userdata");
             fs::create_dir_all(&userdata).unwrap();
@@ -220,11 +216,26 @@ mod tests {
             Self { dir, db }
         }
 
-        fn reader(&self) -> Reader {
+        pub(crate) fn reader(&self) -> Reader {
             Reader::new(self.dir.path().to_path_buf())
         }
 
-        fn thread(&self, id: &str, updated_at: &str, payload: &Value) {
+        pub(crate) fn settler(&self) -> impl Fn(&str) + Send + 'static {
+            let path = self.dir.path().join("userdata/statev2.sqlite");
+            move |thread| {
+                Connection::open(&path)
+                    .unwrap()
+                    .execute(
+                        "UPDATE orchestration_v2_projection_threads
+                         SET payload_json = json_set(payload_json, '$.settledOverride', 'settled')
+                         WHERE thread_id = ?1",
+                        params![thread],
+                    )
+                    .unwrap();
+            }
+        }
+
+        pub(crate) fn thread(&self, id: &str, updated_at: &str, payload: &Value) {
             let mut full = json!({"id": id, "lineage": {"relationshipToParent": null}});
             for (key, value) in payload.as_object().unwrap() {
                 full[key] = value.clone();
@@ -238,7 +249,13 @@ mod tests {
                 .unwrap();
         }
 
-        fn run(&self, thread: &str, ordinal: i64, status: &str, completed_at: Option<&str>) {
+        pub(crate) fn run(
+            &self,
+            thread: &str,
+            ordinal: i64,
+            status: &str,
+            completed_at: Option<&str>,
+        ) {
             self.db
                 .execute(
                     "INSERT INTO orchestration_v2_projection_runs VALUES
@@ -254,6 +271,21 @@ mod tests {
                 .unwrap();
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use crate::t3::T3Thread;
+
+    use super::fake::{ENV, FakeT3};
 
     fn at(rfc3339: &str) -> i64 {
         chrono::DateTime::parse_from_rfc3339(rfc3339)
@@ -490,19 +522,12 @@ mod tests {
         use crate::t3::{Done, Op, Update};
         let t3 = FakeT3::new();
         t3.thread("a", "2026-11-14T20:00:00.000Z", &json!({}));
-        let path = t3.dir.path().join("userdata/statev2.sqlite");
+        let settle = t3.settler();
         let poll_interval_beyond_test_deadline = Duration::from_secs(3_600);
         let worker = crate::t3::Worker::spawn(
             Some(t3.reader()),
             move |thread: &str, op: Op| {
-                let db = Connection::open(&path).unwrap();
-                db.execute(
-                    "UPDATE orchestration_v2_projection_threads
-                     SET payload_json = json_set(payload_json, '$.settledOverride', 'settled')
-                     WHERE thread_id = ?1",
-                    params![thread],
-                )
-                .unwrap();
+                settle(thread);
                 match op {
                     Op::Settle => Ok(Done::Applied),
                     _ => Err(io::Error::other("T3: refused")),
