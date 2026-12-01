@@ -13,7 +13,6 @@ use crate::ui;
 
 const REFRESH_EVERY: Duration = Duration::from_secs(1);
 
-/// The interactive picker: what it shows from Herdr and T3, and what each key does to them.
 pub struct Screen {
     session: Session,
     shown: Shown,
@@ -49,7 +48,6 @@ impl Screen {
         })
     }
 
-    /// Takes in whatever T3 has reported since last asked: new threads and finished requests.
     pub fn hear_from_t3(&mut self) {
         for update in self.t3.updates.try_iter() {
             match update {
@@ -69,8 +67,7 @@ impl Screen {
         ui::draw(frame, &mut self.picker, tick, &self.pin_icon);
     }
 
-    /// No key came: rereads Herdr if it has been a while.
-    pub fn idle(&mut self) {
+    pub fn reread_herdr_if_stale(&mut self) {
         if self.refreshed.elapsed() >= REFRESH_EVERY {
             self.refreshed = Instant::now();
             let view = self.session.view();

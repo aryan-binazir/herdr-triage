@@ -104,7 +104,7 @@ fn run_picker() -> io::Result<()> {
         match event::poll(Duration::from_millis(100)) {
             Ok(true) => {}
             Ok(false) => {
-                screen.idle();
+                screen.reread_herdr_if_stale();
                 continue;
             }
             Err(error) => break Err(error),
