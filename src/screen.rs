@@ -30,7 +30,12 @@ pub enum Leave {
 }
 
 impl Screen {
-    pub fn open(mut session: Session, t3: t3::Worker, focus: Option<&str>) -> io::Result<Self> {
+    pub fn open(
+        mut session: Session,
+        focus: Option<&str>,
+        start_t3: impl FnOnce() -> t3::Worker,
+    ) -> io::Result<Self> {
+        let pin_icon = session::pin_icon();
         let shown = Shown {
             herdr: session.view()?,
             t3: None,
@@ -38,13 +43,14 @@ impl Screen {
         let now = session.now();
         let mut picker = Picker::new(shown.items(now), focus, &shown.herdr.open_sections);
         picker.set_undo(shown.herdr.undo.clone());
+        let t3 = start_t3();
         Ok(Self {
             session,
             shown,
             picker,
             t3,
             refreshed: Instant::now(),
-            pin_icon: session::pin_icon(),
+            pin_icon,
         })
     }
 
@@ -177,11 +183,6 @@ impl Screen {
             Err(error) => self.picker.notify(format!("herdr: {error}")),
         }
     }
-
-    #[cfg(test)]
-    fn picker(&self) -> &Picker {
-        &self.picker
-    }
 }
 
 struct Shown {
@@ -205,7 +206,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use rusqlite::{Connection, params};
     use serde_json::json;
 
     use super::*;
@@ -234,7 +234,7 @@ mod tests {
     }
 
     fn screen_on(fake: &FakeHerdr) -> Screen {
-        Screen::open(session_on(fake), without_t3(), Some("w1:p1")).unwrap()
+        Screen::open(session_on(fake), Some("w1:p1"), without_t3).unwrap()
     }
 
     fn press(screen: &mut Screen, c: char) -> Option<Leave> {
@@ -246,14 +246,14 @@ mod tests {
     }
 
     fn pending(screen: &Screen) -> Vec<(&str, bool)> {
-        let items = screen.picker().items().iter();
+        let items = screen.picker.items().iter();
         items
             .map(|item| (item.row.key.as_str(), item.row.settle_pending))
             .collect()
     }
 
     fn selected_label(screen: &Screen) -> Option<&str> {
-        screen.picker().selected().map(|item| item.row.label())
+        screen.picker.selected().map(|item| item.row.label())
     }
 
     #[test]
@@ -269,15 +269,12 @@ mod tests {
         settle_selected(&mut screen);
         let rekeyed = "session:claude:id:id-p1";
         assert!(pending(&screen).contains(&(rekeyed, true)));
-        assert_eq!(
-            screen.picker().message(),
-            Some("settles when its turn ends")
-        );
+        assert_eq!(screen.picker.message(), Some("settles when its turn ends"));
 
         settle_selected(&mut screen);
         assert!(pending(&screen).contains(&(rekeyed, false)));
         assert_eq!(
-            screen.picker().message(),
+            screen.picker.message(),
             Some("won't settle when its turn ends")
         );
     }
@@ -290,10 +287,7 @@ mod tests {
         ]);
         let mut screen = screen_on(&fake);
         settle_selected(&mut screen);
-        assert_eq!(
-            screen.picker().message(),
-            Some("settles when its turn ends")
-        );
+        assert_eq!(screen.picker.message(), Some("settles when its turn ends"));
         {
             let mut agents = fake.agents.lock().unwrap();
             agents[0]["agent_status"] = json!("done");
@@ -301,13 +295,13 @@ mod tests {
         }
         settle_selected(&mut screen);
         let item = screen
-            .picker()
+            .picker
             .items()
             .iter()
             .find(|item| item.pane_id() == Some("w1:p1"));
         let row = &item.unwrap().row;
         assert_eq!((row.park, row.settle_pending), (None, false));
-        assert_eq!(screen.picker().message(), None);
+        assert_eq!(screen.picker.message(), None);
     }
 
     #[test]
@@ -319,9 +313,9 @@ mod tests {
         let mut screen = screen_on(&fake);
         *fake.fail_method.lock().unwrap() = Some("tab.list".into());
         settle_selected(&mut screen);
-        let message = screen.picker().message();
+        let message = screen.picker.message();
         assert!(message.is_some_and(|m| m.starts_with("herdr: ")));
-        assert!(screen.picker().message_is_error());
+        assert!(screen.picker.message_is_error());
     }
 
     #[test]
@@ -331,26 +325,18 @@ mod tests {
         let updated = chrono::DateTime::from_timestamp(NOW - 60, 0).unwrap();
         t3.thread("a", &updated.to_rfc3339(), &json!({}));
         t3.run("a", 1, "completed", Some(&updated.to_rfc3339()));
-        let db = t3.dir.path().join("userdata/statev2.sqlite");
+        let settle = t3.settler();
         let (asked, asks) = std::sync::mpsc::channel();
         let worker = t3::Worker::spawn(
             Some(t3.reader()),
             move |thread: &str, op| {
                 asked.send((thread.to_owned(), op)).unwrap();
-                Connection::open(&db)
-                    .unwrap()
-                    .execute(
-                        "UPDATE orchestration_v2_projection_threads
-                         SET payload_json = json_set(payload_json, '$.settledOverride', 'settled')
-                         WHERE thread_id = ?1",
-                        params![thread],
-                    )
-                    .unwrap();
+                settle(thread);
                 Ok(t3::Done::Applied)
             },
             Duration::from_secs(3_600),
         );
-        let mut screen = Screen::open(session_on(&fake), worker, None).unwrap();
+        let mut screen = Screen::open(session_on(&fake), None, || worker).unwrap();
         let until = |screen: &mut Screen, done: &dyn Fn(&Screen) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !done(screen) {
@@ -359,19 +345,23 @@ mod tests {
                 screen.hear_from_t3();
             }
         };
-        until(&mut screen, &|screen| screen.picker().total() == 2);
-        while selected_label(&screen) != Some("title a") {
+        until(&mut screen, &|screen| screen.picker.total() == 2);
+        for _ in 0..screen.picker.rows().len() {
+            if selected_label(&screen) == Some("title a") {
+                break;
+            }
             press(&mut screen, 'j');
         }
+        assert_eq!(selected_label(&screen), Some("title a"));
 
         assert!(press(&mut screen, 's').is_none());
-        assert_eq!(screen.picker().message(), Some("asking T3…"));
+        assert_eq!(screen.picker.message(), Some("asking T3…"));
         until(&mut screen, &|screen| {
-            screen.picker().message() == Some("done in T3")
+            screen.picker.message() == Some("done in T3")
         });
 
         assert_eq!(asks.try_recv(), Ok(("a".into(), t3::Op::Settle)));
-        let selected = screen.picker().selected().and_then(Item::pane_id);
+        let selected = screen.picker.selected().and_then(Item::pane_id);
         assert_eq!(selected, Some("w1:p1"));
     }
 }

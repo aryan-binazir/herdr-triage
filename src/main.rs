@@ -87,8 +87,9 @@ fn run_picker() -> io::Result<()> {
     }
     let session = Session::connect()?;
     let focus = std::env::var(herdr::PICKER_FOCUS).ok();
-    let t3 = t3::Worker::start(&paths::OF_PROCESS.state_root());
-    let mut screen = Screen::open(session, t3, focus.as_deref())?;
+    let mut screen = Screen::open(session, focus.as_deref(), || {
+        t3::Worker::start(&paths::OF_PROCESS.state_root())
+    })?;
 
     let mut terminal = ratatui::init();
     let started = Instant::now();

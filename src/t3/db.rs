@@ -220,6 +220,21 @@ pub(crate) mod fake {
             Reader::new(self.dir.path().to_path_buf())
         }
 
+        pub(crate) fn settler(&self) -> impl Fn(&str) + Send + 'static {
+            let path = self.dir.path().join("userdata/statev2.sqlite");
+            move |thread| {
+                Connection::open(&path)
+                    .unwrap()
+                    .execute(
+                        "UPDATE orchestration_v2_projection_threads
+                         SET payload_json = json_set(payload_json, '$.settledOverride', 'settled')
+                         WHERE thread_id = ?1",
+                        params![thread],
+                    )
+                    .unwrap();
+            }
+        }
+
         pub(crate) fn thread(&self, id: &str, updated_at: &str, payload: &Value) {
             let mut full = json!({"id": id, "lineage": {"relationshipToParent": null}});
             for (key, value) in payload.as_object().unwrap() {
@@ -266,7 +281,6 @@ mod tests {
     use std::fs;
     use std::time::Duration;
 
-    use rusqlite::{Connection, params};
     use serde_json::json;
 
     use crate::t3::T3Thread;
@@ -508,19 +522,12 @@ mod tests {
         use crate::t3::{Done, Op, Update};
         let t3 = FakeT3::new();
         t3.thread("a", "2026-11-14T20:00:00.000Z", &json!({}));
-        let path = t3.dir.path().join("userdata/statev2.sqlite");
+        let settle = t3.settler();
         let poll_interval_beyond_test_deadline = Duration::from_secs(3_600);
         let worker = crate::t3::Worker::spawn(
             Some(t3.reader()),
             move |thread: &str, op: Op| {
-                let db = Connection::open(&path).unwrap();
-                db.execute(
-                    "UPDATE orchestration_v2_projection_threads
-                     SET payload_json = json_set(payload_json, '$.settledOverride', 'settled')
-                     WHERE thread_id = ?1",
-                    params![thread],
-                )
-                .unwrap();
+                settle(thread);
                 match op {
                     Op::Settle => Ok(Done::Applied),
                     _ => Err(io::Error::other("T3: refused")),
