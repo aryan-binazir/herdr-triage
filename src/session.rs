@@ -2161,6 +2161,7 @@ mod tests {
         let row = |park| Row {
             agent_index: None,
             key: String::new(),
+            pre_session_key: None,
             seq: 0,
             display: triage::Display::Idle,
             park,

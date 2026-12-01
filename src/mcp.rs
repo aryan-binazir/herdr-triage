@@ -1144,6 +1144,18 @@ mod tests {
     }
 
     #[test]
+    fn the_id_a_pane_had_before_its_session_finds_that_pane_when_another_shares_the_session() {
+        let mut shared = resumable("w1:p2", "idle", 3);
+        shared["agent_session"] = resumable("w1:p1", "idle", 4)["agent_session"].clone();
+        let mut rig = rig(vec![resumable("w1:p1", "idle", 4), shared], None);
+        rig.fake.take("agent.list");
+        rig.ok("herdr_read", json!({"thread": "terminal:t-w1:p2"}));
+        let request = &rig.fake.take("agent.read")[0];
+        assert_eq!(request["target"], "w1:p2");
+        assert_eq!(rig.fake.take("agent.list").len(), 1, "one look at Herdr");
+    }
+
+    #[test]
     fn a_message_to_a_blocked_agent_is_refused_with_herdrs_reason() {
         let mut rig = rig(vec![resumable("w1:p1", "blocked", 3)], None);
         rig.refuse("agent.prompt", "agent_blocked");
