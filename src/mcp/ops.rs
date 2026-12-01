@@ -172,22 +172,6 @@ impl<'a> Call<'a> {
         Ok(Threads { items, caller })
     }
 
-    fn lookup(&mut self, id: &str) -> Result<(Threads, String), Failure> {
-        let threads = self.threads()?;
-        if threads.find(id).is_ok() || !id.starts_with("terminal:") {
-            return Ok((threads, id.to_owned()));
-        }
-        let renamed = self
-            .herdr
-            .agents()?
-            .into_iter()
-            .find(|agent| agent.terminal_key() == id);
-        Ok((
-            threads,
-            renamed.map_or_else(|| id.to_owned(), |agent| agent.key()),
-        ))
-    }
-
     /// `workspace.list` names the checkout only for some, so the rest are asked for one
     /// repository at a time.
     fn workspaces(&mut self) -> Result<Vec<Workspace>, Failure> {
@@ -234,7 +218,7 @@ impl Threads {
         let pane = Target::Pane(id.to_owned());
         self.items
             .iter()
-            .find(|item| item.row.key == id || item.target == pane)
+            .find(|item| item.row.goes_by(id) || item.target == pane)
             .ok_or_else(|| {
                 Failure::new(
                     "thread_not_found",
@@ -1004,8 +988,8 @@ fn send_tool(call: &mut Call, arguments: Value) -> Done {
         return Err(Failure::new("invalid_arguments", "message is empty"));
     }
     typeable(&args.message)?;
-    let (threads, id) = call.lookup(&args.thread)?;
-    let (item, pane) = threads.pane(&id)?;
+    let threads = call.threads()?;
+    let (item, pane) = threads.pane(&args.thread)?;
     let mine = threads.mine(item);
     let deadline = Instant::now() + Duration::from_millis(TURN_START_MS) + MARGIN;
     prompt(call, &pane, &args.message, deadline)?;
@@ -1026,8 +1010,8 @@ fn read_tool(call: &mut Call, arguments: Value) -> Done {
         max_chars: Option<usize>,
     }
     let args: Args = decode(arguments)?;
-    let (threads, id) = call.lookup(&args.thread)?;
-    let (item, pane) = threads.pane(&id)?;
+    let threads = call.threads()?;
+    let (item, pane) = threads.pane(&args.thread)?;
     let mut params = json!({
         "target": pane,
         "source": "recent",
@@ -1085,8 +1069,7 @@ fn wait_tool(call: &mut Call, arguments: Value) -> Done {
         timeout_ms: Option<u64>,
     }
     let args: Args = decode(arguments)?;
-    let (threads, id) = call.lookup(&args.thread)?;
-    let (_, pane) = threads.pane(&id)?;
+    let (_, pane) = call.threads()?.pane(&args.thread)?;
     let timeout = args
         .timeout_ms
         .unwrap_or(WAIT_DEFAULT_MS)
@@ -1254,8 +1237,7 @@ fn organize_tool(call: &mut Call, arguments: Value) -> Done {
             Verb::Forget => Some(Action::Forget),
             Verb::Undo => unreachable!("undo is answered above"),
         };
-        let (threads, id) = call.lookup(id)?;
-        let key = threads.find(&id)?.row.key.clone();
+        let key = call.threads()?.find(id)?.row.key.clone();
         if let Some(action) = action {
             call.session.act(&key, action)?
         } else {

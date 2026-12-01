@@ -80,7 +80,6 @@ fn without_last_word(text: &str) -> &str {
 #[derive(Debug, Clone)]
 pub struct RenamePrompt {
     pub key: String,
-    pane_id: Option<String>,
     pub text: String,
 }
 
@@ -226,12 +225,8 @@ impl Picker {
             Entry::Section { section, .. } => Err(section),
         });
         self.items = items;
-        // Herdr rekeys a thread once it learns its session; the pane stays the same.
         if let Some(Prompt::Rename(prompt)) = &mut self.prompt
-            && !self.items.iter().any(|item| item.row.key == prompt.key)
-            && let Some(item) = self.items.iter().find(|item| {
-                item.pane_id().is_some() && item.pane_id() == prompt.pane_id.as_deref()
-            })
+            && let Some(item) = self.items.iter().find(|item| item.row.goes_by(&prompt.key))
         {
             prompt.key.clone_from(&item.row.key);
         }
@@ -241,7 +236,7 @@ impl Picker {
             Some(Ok(key)) => self
                 .items
                 .iter()
-                .position(|item| item.row.key == key)
+                .position(|item| item.row.goes_by(&key))
                 .and_then(|i| self.entry_showing(i)),
             Some(Err(section)) => self.entries.iter().position(
                 |entry| matches!(entry, Entry::Section { section: s, .. } if *s == section),
@@ -465,11 +460,7 @@ impl Picker {
                 presets: snooze_presets(now, tz),
                 shown_at: now,
             }),
-            Ask::Rename => Prompt::Rename(RenamePrompt {
-                key,
-                pane_id: item.pane_id().map(str::to_owned),
-                text: label,
-            }),
+            Ask::Rename => Prompt::Rename(RenamePrompt { key, text: label }),
             Ask::Forget => Prompt::Forget(ForgetPrompt { key, label }),
         });
         Effect::None
@@ -647,7 +638,7 @@ impl Picker {
         let still_listed_unparked = self
             .items
             .iter()
-            .any(|item| item.row.key == key && item.row.park.is_none());
+            .any(|item| item.row.goes_by(key) && item.row.park.is_none());
         if still_listed_unparked {
             return;
         }
@@ -1733,6 +1724,17 @@ mod tests {
             "an unparked thread keeps the selection"
         );
 
+        let mut picker = Picker::new(list(false), Some("p1"), &closed_sections());
+        let mut rekeyed = list(false);
+        learned_session(&mut rekeyed, 0);
+        picker.refresh(rekeyed, &closed_sections());
+        picker.move_on_from("k-p1", 0);
+        assert_eq!(
+            picker.selected().map(|i| i.row.key.as_str()),
+            Some("session:claude:id:abc"),
+            "an unparked thread Herdr rekeyed since keeps the selection"
+        );
+
         let closed_for_good = listed(&Fixture::new(
             NOW,
             &[
@@ -1840,12 +1842,33 @@ mod tests {
         assert_eq!(picker.filter(), "foo\u{3000}");
     }
 
+    fn learned_session(items: &mut [Item], at: usize) {
+        let row = &mut items[at].row;
+        row.pre_session_key = Some(std::mem::replace(
+            &mut row.key,
+            "session:claude:id:abc".into(),
+        ));
+    }
+
+    #[test]
+    fn the_selection_follows_its_thread_when_herdr_learns_the_session_and_it_moves() {
+        let mut picker = Picker::new(items(), Some("p2"), &closed_sections());
+        let mut rekeyed = items();
+        learned_session(&mut rekeyed, 1);
+        rekeyed.swap(0, 1);
+        picker.refresh(rekeyed, &closed_sections());
+        assert_eq!(
+            picker.selected().map(|i| i.row.key.as_str()),
+            Some("session:claude:id:abc")
+        );
+    }
+
     #[test]
     fn a_rename_keeps_its_thread_when_herdr_learns_the_session() {
         let mut picker = Picker::new(items(), Some("p2"), &closed_sections());
         press(&mut picker, KeyCode::Char('r'));
         let mut rekeyed = items();
-        rekeyed[1].row.key = "session:claude:id:abc".into();
+        learned_session(&mut rekeyed, 1);
         picker.refresh(rekeyed, &closed_sections());
         assert_eq!(
             press(&mut picker, KeyCode::Enter),

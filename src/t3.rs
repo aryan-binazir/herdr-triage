@@ -174,6 +174,7 @@ fn item(snapshot: &Snapshot, thread: &T3Thread, now: i64) -> Item {
     let row = Row {
         agent_index: None,
         key: row_key(&thread.id),
+        pre_session_key: None,
         seq: 0,
         display: display(thread),
         park,

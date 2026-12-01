@@ -653,6 +653,8 @@ impl ReopenPlan {
 pub struct Row {
     pub agent_index: Option<usize>,
     pub key: String,
+    /// The key Herdr gave this thread before it learned its session.
+    pub pre_session_key: Option<String>,
     pub seq: u64,
     pub display: Display,
     pub park: Option<Park>,
@@ -669,6 +671,11 @@ pub struct Row {
 }
 
 impl Row {
+    /// Herdr rekeys a thread once it learns its session, so its pre-session key still names it.
+    pub fn goes_by(&self, id: &str) -> bool {
+        self.key == id || self.pre_session_key.as_deref() == Some(id)
+    }
+
     pub fn live(&self) -> bool {
         self.agent_index.is_some()
     }
@@ -1477,6 +1484,7 @@ impl State {
             Row {
                 agent_index: Some(index),
                 key: agent.key.clone(),
+                pre_session_key: agent.pre_session_key.clone(),
                 seq: agent.seq,
                 display: display(agent, record),
                 park: record.and_then(|r| r.park),
@@ -1499,6 +1507,7 @@ impl State {
             .map(|(key, record)| Row {
                 agent_index: None,
                 key: key.clone(),
+                pre_session_key: None,
                 seq: record.last_seq,
                 display: closed_display(record),
                 park: record.park,
