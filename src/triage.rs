@@ -725,7 +725,7 @@ impl Row {
     }
 
     pub fn status_text(&self, now: i64) -> String {
-        let text = self.state_text(now, self.live());
+        let text = self.state_text(now);
         match (self.live(), self.park) {
             (false, _) => format!("{text} · closed"),
             (true, Some(_)) if self.close_pending => format!("{text} · closes when done"),
@@ -762,7 +762,7 @@ impl Row {
         }
     }
 
-    pub fn state_text(&self, now: i64, aged: bool) -> String {
+    fn state_text(&self, now: i64) -> String {
         self.countdown(now).unwrap_or_else(|| {
             let word = match self.display {
                 Display::Blocked => "blocked",
@@ -774,7 +774,7 @@ impl Row {
                 Display::Unknown => "unknown",
             };
             match self.changed_at {
-                Some(at) if aged => format!("{word} {}", age(now - at)),
+                Some(at) if self.live() => format!("{word} {}", age(now - at)),
                 _ => word.into(),
             }
         })

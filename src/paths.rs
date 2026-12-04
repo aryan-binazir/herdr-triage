@@ -45,11 +45,6 @@ impl<F: Fn(&str) -> Option<OsString>> Paths<F> {
         })
     }
 
-    pub fn t3_home(&self) -> Option<PathBuf> {
-        self.dir("T3CODE_HOME")
-            .or_else(|| self.dir("HOME").map(|home| home.join(".t3")))
-    }
-
     fn dir(&self, name: &str) -> Option<PathBuf> {
         self.set(name).map(PathBuf::from)
     }
@@ -94,7 +89,6 @@ mod tests {
         assert_eq!(paths.plugin_id(), "ar.triage");
         assert_eq!(paths.plugin_config_dir(), None);
         assert_eq!(paths.config_home(), None);
-        assert_eq!(paths.t3_home(), None);
     }
 
     #[test]
@@ -119,7 +113,6 @@ mod tests {
             paths.config_home(),
             Some(PathBuf::from("/home/kit/.config"))
         );
-        assert_eq!(paths.t3_home(), Some(PathBuf::from("/home/kit/.t3")));
     }
 
     #[test]
@@ -246,21 +239,5 @@ mod tests {
         assert_eq!(paths.plugin_id(), "ar.triage");
         assert_eq!(paths.socket_path().as_os_str(), odd);
         assert_eq!(paths.state_root().as_os_str(), odd);
-        assert_eq!(paths.t3_home().as_deref().map(Path::as_os_str), Some(odd));
-    }
-
-    #[test]
-    fn t3_passes_over_empty_values_and_takes_relative_ones() {
-        let empty = paths(&[("HOME", "/home/kit"), ("T3CODE_HOME", "")]);
-        assert_eq!(empty.t3_home(), Some(PathBuf::from("/home/kit/.t3")));
-
-        let relative = paths(&[("HOME", "/home/kit"), ("T3CODE_HOME", "t3")]);
-        assert_eq!(relative.t3_home(), Some(PathBuf::from("t3")));
-
-        assert_eq!(
-            paths(&[("HOME", "kit")]).t3_home(),
-            Some(PathBuf::from("kit/.t3"))
-        );
-        assert_eq!(paths(&[("HOME", "")]).t3_home(), None);
     }
 }

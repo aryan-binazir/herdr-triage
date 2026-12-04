@@ -231,9 +231,9 @@ impl Threads {
 
     fn pane(&self, id: &str) -> Result<(&Item, String), Failure> {
         let item = self.find(id)?;
-        match &item.target {
-            Target::Pane(pane) => Ok((item, pane.clone())),
-            _ => Err(Failure::new(
+        match item.pane_id() {
+            Some(pane) => Ok((item, pane.to_owned())),
+            None => Err(Failure::new(
                 "thread_closed",
                 "that thread's pane is closed: herdr_organize with action `reopen` brings it back",
             )),
@@ -264,7 +264,7 @@ impl Threads {
             "snoozed_until": until,
             "pinned": row.pinned,
             "open": row.live(),
-            "pane_id": match &item.target { Target::Pane(pane) => Some(pane), _ => None },
+            "pane_id": item.pane_id(),
             "where": item.location,
             "cwd": row.thread.cwd,
             "mine": self.mine(item),

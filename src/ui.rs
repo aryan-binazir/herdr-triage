@@ -1576,56 +1576,6 @@ mod tests {
     }
 
     #[test]
-    fn the_footer_names_what_each_key_does_on_a_t3_row() {
-        use crate::t3::Op;
-        let items = Item::t3_shelf(NOW);
-        let t3 = |thread: &str, op: Op| {
-            let thread = thread.to_owned();
-            Pressed::Does(Effect::T3 { thread, op })
-        };
-        let key = KeyCode::Char;
-        let opens = Effect::OpenT3("t3code://threads/env/t3-done".into());
-        let t3_only = "rename or forget T3 threads in T3";
-        assert_keys(
-            &items,
-            "t3-done",
-            &[
-                (KeyCode::Enter, Some("open in T3"), Pressed::Does(opens)),
-                (key('s'), Some("settle"), t3("t3-done", Op::Settle)),
-                (key('z'), Some("snooze"), Pressed::Asks("snooze")),
-                (
-                    key('u'),
-                    None,
-                    Pressed::Says("T3 marks a thread read when you open it"),
-                ),
-                (key('p'), Some("pin"), t3("t3-done", Op::Pin)),
-                (key('r'), None, Pressed::Says(t3_only)),
-                (key('D'), None, Pressed::Says(t3_only)),
-            ],
-        );
-        let unread = t3("t3-seen", Op::MarkUnread);
-        assert_keys(&items, "t3-seen", &[(key('u'), Some("unread"), unread)]);
-        let unpins = t3("t3-pinned", Op::Unpin);
-        assert_keys(&items, "t3-pinned", &[(key('p'), Some("unpin"), unpins)]);
-        let wakes = t3("t3-snoozed", Op::Unsnooze);
-        let still_unpins = t3("t3-snoozed", Op::Unpin);
-        assert_keys(
-            &items,
-            "t3-snoozed",
-            &[
-                (key('z'), Some("wake"), wakes),
-                (key('p'), Some("unpin"), still_unpins),
-            ],
-        );
-        let unsettles = t3("t3-settled", Op::Unsettle);
-        assert_keys(
-            &items,
-            "t3-settled",
-            &[(key('s'), Some("unsettle"), unsettles)],
-        );
-    }
-
-    #[test]
     fn the_footer_names_what_enter_does_on_a_section_header() {
         let fixture = Fixture::new(NOW, &[("p1", "release notes", Status::Idle)])
             .act("p1", Action::ToggleSettle);
@@ -2093,50 +2043,10 @@ mod tests {
     }
 
     #[test]
-    fn a_t3_row_shows_its_state_and_offers_only_opening_it_in_t3() {
-        let snapshot = crate::t3::Snapshot {
-            environment_id: "env".into(),
-            projects: std::collections::BTreeMap::from([("p".into(), "bball-lab".into())]),
-            threads: vec![crate::t3::T3Thread {
-                id: "t1".into(),
-                project_id: "p".into(),
-                title: "measure ride home".into(),
-                status: "completed".into(),
-                provider: "codex".into(),
-                settled: false,
-                snoozed_until: None,
-                pinned: false,
-                unseen: true,
-                updated_at: NOW - 120,
-            }],
-        };
-        let mut picker = Picker::new(crate::t3::items(&snapshot, NOW), None, &BTreeSet::new());
-        let (lines, _) = render(&mut picker, 100, 10);
-        let row = &lines[6];
-        assert!(
-            row.contains("●")
-                && row.contains("measure ride home")
-                && row.contains("bball-lab")
-                && row.contains("t3 codex")
-                && row.contains("done 2m"),
-            "{row}"
-        );
-        assert!(!row.contains("◌") && !row.contains("closed"), "{row}");
-        let footer = &lines[9];
-        assert!(
-            footer.contains("enter open in T3") && footer.contains("s settle  z snooze  p pin"),
-            "{footer}"
-        );
-        for hint in ["u ", "rename", "forget"] {
-            assert!(!footer.contains(hint), "{hint} in {footer}");
-        }
-    }
-
-    #[test]
     fn a_notice_that_arrives_during_a_prompt_waits_for_the_prompt_to_close() {
         let mut picker = picker();
         press(&mut picker, KeyCode::Char('z'));
-        picker.inform("done in T3".into());
+        picker.inform("undone".into());
         press(&mut picker, KeyCode::Char('x'));
         let (lines, _) = render(&mut picker, 120, 14);
         assert!(
@@ -2146,9 +2056,9 @@ mod tests {
         );
         press(&mut picker, KeyCode::Esc);
         let (lines, _) = render(&mut picker, 120, 14);
-        assert!(lines[13].contains("done in T3"), "{}", lines[13]);
+        assert!(lines[13].contains("undone"), "{}", lines[13]);
         press(&mut picker, KeyCode::Char('j'));
         let (lines, _) = render(&mut picker, 120, 14);
-        assert!(!lines[13].contains("done in T3"), "{}", lines[13]);
+        assert!(!lines[13].contains("undone"), "{}", lines[13]);
     }
 }

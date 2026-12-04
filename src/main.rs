@@ -5,7 +5,6 @@ mod picker;
 mod screen;
 mod session;
 mod store;
-mod t3;
 mod triage;
 mod ui;
 mod wakers;
@@ -87,9 +86,7 @@ fn run_picker() -> io::Result<()> {
     }
     let session = Session::connect()?;
     let focus = std::env::var(herdr::PICKER_FOCUS).ok();
-    let mut screen = Screen::open(session, focus.as_deref(), || {
-        t3::Worker::start(&paths::OF_PROCESS.state_root())
-    })?;
+    let mut screen = Screen::open(session, focus.as_deref())?;
 
     let mut terminal = ratatui::init();
     let started = Instant::now();
@@ -97,7 +94,6 @@ fn run_picker() -> io::Result<()> {
         if hung_up.load(Ordering::Relaxed) {
             break Ok(Leave::Close);
         }
-        screen.hear_from_t3();
         screen.hear_from_preview();
         let tick = usize::try_from(started.elapsed().as_millis() / 125).unwrap_or(0);
         if let Err(error) = terminal.draw(|frame| screen.draw(frame, tick)) {
