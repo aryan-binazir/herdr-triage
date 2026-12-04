@@ -38,7 +38,13 @@ export default class Triage extends View {
     cx.timer.every(500, (cx) => { if (this.keyboard || this.agents.busy.size) cx.notify(); });
     // When the tab on screen is put away, the app gives the next tab's terminal the keyboard.
     cx.timer.every(20, (cx) => {
-      if (Date.now() >= this.agents.holding || this.handle.is_focused()) return;
+      const list = this.agents;
+      if (Date.now() >= list.holding) return;
+      if (this.handle.is_focused()) {
+        if (list.glancing && list.reclaimed) list.holding = 0;
+        return;
+      }
+      list.reclaimed = true;
       this.handle.focus();
       cx.notify();
     });

@@ -144,6 +144,9 @@ export class AgentList {
     this.glanced = null;
     this.moves = 0;
     this.menued = false;
+    // A glance's hold ends once the list has the keyboard back.
+    this.glancing = false;
+    this.reclaimed = false;
     this.sessions = new Map();
     this.looking = new Set();
     // Tabs a close just took, until the app's listing shows them gone.
@@ -316,7 +319,7 @@ export class AgentList {
       let ran = 0;
       try {
         for (const [kind, ...step] of steps) {
-          if (keepKeyboard && left === this.left) this.holding = Date.now() + 600;
+          if (keepKeyboard && left === this.left) { this.holding = Date.now() + 600; this.glancing = false; }
           if (kind === "run") run(...step);
           else if (kind === "close") this.closePane(thread, step[1]);
           else if (kind === "keep") this.keep(...step);
@@ -389,7 +392,7 @@ export class AgentList {
     const left = this.left;
     this.carry(thread, steps, verb !== "open").then(failed => {
       if (failed && undo && this.undo === undo) this.undo = prior;
-      if (failed && verb === "open" && left === this.left) this.glanced = glanced;
+      if (failed && verb === "open" && left === this.left && !this.glanced) this.glanced = glanced;
       if (!failed && verb === "close") notify({ title: `Closed ${name} for good`, body: "It had no session to resume.", timeout: 6000 });
     });
   }
@@ -464,7 +467,8 @@ export class AgentList {
   take(at) {
     const back = this.menued;
     this.menued = false;
-    if (back && this.glanced) return;
+    if (back && this.glanced && at?.pane === this.glanced) return;
+    this.moves++;
     this.from = at?.pane ?? null;
     this.fromAgent = at?.agent ?? null;
     this.glanced = null;
@@ -497,7 +501,10 @@ export class AgentList {
     const pane = glance(thread, Date.now());
     if (!pane || tabOf(thread.tab)?.settled || pane === focused()?.pane) return;
     this.glanced = pane;
+    // Held only until the list has the keyboard back, so a dialog opened next keeps it.
     this.holding = Date.now() + 600;
+    this.glancing = true;
+    this.reclaimed = false;
     run("pane.focus", { pane });
   }
 
@@ -582,7 +589,10 @@ export class AgentList {
         return;
       case "u": this.act("unread", thread); return;
       case "p": this.act("pin", thread); return;
-      case "r": if (!thread.closed) run("tab.rename", { id: thread.tab }); return;
+      case "r":
+        this.holding = 0;
+        if (!thread.closed) run("tab.rename", { id: thread.tab });
+        return;
       case "shift-d": this.askForget(thread); return;
     }
   }
