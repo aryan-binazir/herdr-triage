@@ -17,6 +17,7 @@ export default class Triage extends View {
         if (command === "next") this.agents.next();
         if (command === "focus") {
           if (this.narrow) toggleSidebar();
+          this.agents.landing = true;
           this.handle.focus();
           const pressed = this.pressed;
           // A popup that sent the command gives the keyboard back to the terminal as it closes.

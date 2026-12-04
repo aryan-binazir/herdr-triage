@@ -93,6 +93,8 @@ export class AgentList {
     this.items = [];
     this.keys = [];
     this.cursor = null;
+    // Set when the list takes the keyboard: the cursor starts on the agent you came from.
+    this.landing = false;
     this.prompt = null;
     try { this.closed = new Set(JSON.parse(localStorage.getItem("triage.closed") ?? '["snoozed","settled"]')); }
     catch { this.closed = new Set(["snoozed", "settled"]); }
@@ -431,6 +433,13 @@ export class AgentList {
       this.parked = null;
     }
     if (keyboard) this.cursor = follow(this.keys, keys, this.cursor);
+    if (keyboard && this.landing) {
+      this.landing = false;
+      const mine = threads.find(thread => thread.agent.focused);
+      const folded = mine && groups.find(({ id, members }) => this.closed.has(id) && members.includes(mine));
+      const key = folded ? `section-${folded.id}` : mine && keyOf(mine);
+      if (keys.includes(key)) this.cursor = key;
+    }
     this.keys = keys;
     this.cursorRow = null;
 
