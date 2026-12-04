@@ -576,7 +576,10 @@ and writes the state above, so the list and the server agree. What changes:
 - `herdr_organize` has no `reopen`, `undo` or `forget`, and its `rename` names the tab. As in
   the plugin, it refuses to settle a working or blocked agent and to mark one unread, and an
   action already in effect changes nothing. Here the refusal is `agent_working` or
-  `agent_blocked`, where the plugin's is `refused`.
+  `agent_blocked`, where the plugin's is `refused`. Two actions that look in effect and are
+  not: pinning a pinned thread that is put away brings it back, and settling an agent at rest
+  with a settle still queued from the list lands it now. A wake, pin or mark-unread ends the
+  snooze before its tab comes back, so the list does not put the tab away again in between.
 - Whether an agent is working or blocked is core's word (`hc get`), not the app's list, which
   can run a moment behind: an agent core says is mid-turn or at a dialog is neither settled,
   marked unread nor sent to, and one whose turn core says is over can be. Only the app knows

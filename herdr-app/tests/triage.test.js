@@ -354,3 +354,44 @@ test("resuming starts the agent again with the options that still apply, then th
   assert.equal(resumeArgv("pi", ["pi"], "s3"), null);
   assert.equal(resumeArgv("claude", ["claude"], null), null);
 });
+
+test("between the MCP server's commands, upkeep leaves the thread alone or takes the server's next step", () => {
+  const pin = ["run", "terminal.pin", { terminal: "t1", pinned: true }];
+  const between = (more, steps, view = {}) => steps.slice(1).map((_, done) => {
+    const at = thread("t1", more);
+    return upkeep({ ...at, ...outcome(at, steps.slice(0, done + 1)) }, NOW, view)?.steps ?? null;
+  });
+  const asleep = { settled: true, until: NOW + HOUR, at: NOW - HOUR };
+
+  assert.deepEqual(between(asleep, [label("triage.until=", "triage.settle="), unsettle]), [null], "wake");
+  assert.deepEqual(between(asleep, [unsettle, label("triage.until=", "triage.settle=")]), [[settle]],
+    "the other way round, a tab that is back and still snoozed is put away again");
+
+  assert.deepEqual(between(asleep, [label("triage.until="), pin, unsettle]), [null, null], "pin");
+  assert.deepEqual(between({ ...asleep, queued: true, resume: ["agent"] }, [label("triage.until=", "triage.settle="), pin, unsettle]),
+    [null, null], "pin, a settle queued: called off before the list can land it");
+  assert.deepEqual(between({ settled: true }, [pin, unsettle]), [null], "pin, settled");
+
+  assert.deepEqual(between(asleep, [label("triage.unread=1", "triage.until="), unsettle]), [null], "mark unread");
+  assert.deepEqual(between({ ...asleep, queued: true, resume: ["agent"] }, [label("triage.unread=1", "triage.until=", "triage.settle="), unsettle]),
+    [null], "mark unread, a settle queued: called off in the same write");
+  assert.deepEqual(between(asleep, [label("triage.unread=1"), unsettle, label("triage.until=")]), [null, [settle]],
+    "in three steps, the tab is put away again before the snooze ends");
+
+  assert.deepEqual(between({ pinned: true, unread: 1, queued: true, resume: ["agent"] },
+    [label("triage.until=", "triage.unread=", "triage.settle="), unpin, settle]), [null, null], "settle");
+  assert.deepEqual(between({ settled: true, queued: true, status: "working" }, [label("triage.settle="), unsettle]), [null], "unsettle");
+
+  const later = [`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=", "triage.settle="];
+  const snoozing = more => ({ ...more, at: NOW });
+  assert.deepEqual(between(snoozing({}), [label(...later), settle]), [[settle]],
+    "snooze: the list would put the tab away, as the server does next");
+  assert.deepEqual(between(snoozing({ until: NOW - 1 }), [settle, label(...later)]), [[unsettle]],
+    "the other way round, a snooze that had run out brings the tab back against the new one");
+
+  const woken = { settled: true, until: NOW - 1 };
+  const read = [unsettle, label("triage.unread=", "triage.until=")];
+  assert.deepEqual(between(woken, read), [null], "mark read, a thread that woke");
+  assert.deepEqual(between(woken, read, { tab: "tab-t1" }), [[label("triage.until=")]],
+    "seen in its tab, the list ends the run-out snooze, as the server does next");
+});
