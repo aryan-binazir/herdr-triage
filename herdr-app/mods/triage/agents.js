@@ -88,6 +88,8 @@ export class AgentList {
     this.busy = new Map();
     // Until when the list keeps the keyboard through what its own key set off.
     this.holding = 0;
+    // Set by the panel: whether the list has the keyboard.
+    this.keyboard = () => false;
     this.on = null;
     this.undo = null;
     this.parked = null;
@@ -103,7 +105,7 @@ export class AgentList {
 
     // The clock that ends snoozes and keeps the rest true: a window that is not on screen
     // does not draw.
-    if (persist) cx.timer.every(5000, cx => { this.tend(null); cx.notify(); });
+    if (persist) cx.timer.every(5000, cx => { this.tend(this.elsewhere()); cx.notify(); });
   }
 
   track(list, now) {
@@ -154,6 +156,11 @@ export class AgentList {
   // Keeps each thread's state true with no key pressed: a snooze that came due, a settle
   // that waited for a turn to end, an unread you have read. `on` is the thread whose
   // terminal holds the keyboard; null while this list does, or the window is not drawn.
+  // The agent whose terminal has the keyboard; none while the list has it.
+  elsewhere() {
+    return this.keyboard() ? null : focused()?.agent ?? null;
+  }
+
   tend(on, threads = this.threads(agents(), terminals())) {
     const now = Date.now();
     for (const [address, until] of this.busy) if (until <= now) this.busy.delete(address);
@@ -385,7 +392,7 @@ export class AgentList {
     this.titles = labelsFor(everyAgent);
     const threads = this.threads(list, all);
 
-    if (this.persist) this.tend(keyboard ? null : focused()?.agent ?? null, threads);
+    if (this.persist) this.tend(this.elsewhere(), threads);
 
     const sections = arrange(threads, now);
     const groups = Object.keys(SECTIONS).map(id => ({ id, members: sections[id] })).filter(group => group.members.length);

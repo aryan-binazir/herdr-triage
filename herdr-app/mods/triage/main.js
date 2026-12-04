@@ -14,6 +14,7 @@ export default class Triage extends View {
   init(_props, cx) {
     this.agents = new AgentList(cx, !checking());
     this.handle = cx.focus_handle();
+    this.agents.keyboard = () => this.handle.is_focused();
     this.scroll = ScrollHandle.new();
     this.pressed = 0;
     cx.spawn(async (cx) => {
