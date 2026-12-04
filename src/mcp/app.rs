@@ -1325,8 +1325,11 @@ fn wait_tool(call: &Call, arguments: Value) -> Done {
     let thread = call.find(&listing, &args.thread)?;
     let mut result = thread.describe();
     result["timed_out"] = timed_out.into();
-    let mid_turn = timed_out || thread.status() == "working";
-    result["next"] = after_wait(mid_turn, thread.status() == "blocked").into();
+    let (mid_turn, blocked) = match thread.status() {
+        "blocked" => (false, true),
+        state => (timed_out || state == "working", false),
+    };
+    result["next"] = after_wait(mid_turn, blocked).into();
     Ok(result)
 }
 
@@ -2972,6 +2975,16 @@ exit 0
             4,
             "the listing twice, the wait and one get"
         );
+        let ran_out = json!({"ended": false, "reason": "timeout", "status": "blocked",
+            "terminal": "t2", "turn": 2});
+        rig.says("hc wait t2", &ran_out);
+        let out = rig.ok("herdr_wait", json!({"thread": "t2"}));
+        assert_eq!(out["timed_out"], true);
+        assert!(
+            out["next"].as_str().unwrap().contains("ask the user"),
+            "a wait that ran out on an agent at a dialog says so"
+        );
+        rig.ran();
         let early = json!({"ended": true, "reason": "status", "status": "idle",
             "terminal": "t1", "turn": 2});
         rig.says("hc wait t1", &early);
@@ -3039,9 +3052,17 @@ exit 0
             rig.organize("settle", "t4", &json!({}))[0],
             "hc label t4 triage.until= triage.unread= triage.settle=",
         );
+        let unread = json!({"action": "mark_unread", "thread": "t3"});
+        rig.ok("herdr_organize", unread);
         assert_eq!(
-            rig.organize("mark_unread", "t3", &json!({})),
-            ["hc label t3 triage.unread=1"]
+            rig.ran(),
+            [
+                "herdr-app ls",
+                "hc get t3 --json",
+                "hc label t3 triage.unread=1",
+                "herdr-app ls",
+                "hc get t3 --json",
+            ]
         );
         assert_eq!(
             rig.organize("settle", "t5", &json!({}))[0],
