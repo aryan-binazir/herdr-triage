@@ -1,3 +1,4 @@
+mod app;
 mod config;
 mod connect;
 mod ops;
@@ -26,8 +27,8 @@ is `blocked` is waiting on an approval or a question that is the user's to answe
 answer it. Use herdr_organize's `forget` only when the user asks for it.";
 
 const TURNED_OFF: &str = "\
-Starts and drives coding agents in the user's Herdr terminal session, but the user has turned it \
-off on this machine, so it offers no tools here. If asked to use Herdr, say that it is turned off \
+Starts and drives coding agents in the user's Herdr, but the user has turned it off on this \
+machine, so it offers no tools here. If asked to use Herdr, say that it is turned off \
 (`enabled: false` in the server's settings file); do not look for another way to do it.";
 
 pub struct Env {
@@ -35,9 +36,18 @@ pub struct Env {
     pub config: Option<PathBuf>,
     pub caller_pane: Option<String>,
     pub session: Box<dyn Fn() -> io::Result<Session>>,
+    /// Set, the tools drive the Herdr desktop app and the socket and session go unused.
+    pub app: Option<app::Desktop>,
 }
 
 impl Env {
+    pub fn of_app() -> Self {
+        Self {
+            app: Some(app::Desktop::of_process()),
+            ..Self::of_process()
+        }
+    }
+
     pub fn of_process() -> Self {
         let config = config::path();
         if let Some(path) = &config {
@@ -50,6 +60,7 @@ impl Env {
                 .ok()
                 .filter(|pane| !pane.is_empty()),
             session: Box::new(|| Session::connect().map(Session::in_background)),
+            app: None,
         }
     }
 }
@@ -107,13 +118,23 @@ fn switched_off_in(settings: Option<&Path>) -> String {
 }
 
 const FEED_USAGE: &str =
-    "usage: herdr-triage threads --json [--mine] [--include-settled] [--limit N]";
+    "usage: herdr-triage threads --json [--app] [--mine] [--include-settled] [--limit N]";
 
 pub fn threads_feed(flags: &[String]) -> io::Result<()> {
+    let app = flags.iter().any(|flag| flag == "--app");
     let arguments = feed_arguments(flags).ok_or_else(|| io::Error::other(FEED_USAGE))?;
-    let env = Env::of_process();
-    let listed = enabled_config(&env)
-        .and_then(|config| ops::threads_tool(&mut Call::open(&env, "cli", &config)?, arguments));
+    let env = if app {
+        Env::of_app()
+    } else {
+        Env::of_process()
+    };
+    let listed = enabled_config(&env).and_then(|config| {
+        if app {
+            app::threads_tool(&app::Call::open(&env, "cli", &config)?, arguments)
+        } else {
+            ops::threads_tool(&mut Call::open(&env, "cli", &config)?, arguments)
+        }
+    });
     match listed {
         Ok(listed) => writeln!(io::stdout().lock(), "{listed}"),
         Err(failure) => Err(io::Error::other(format!(
@@ -130,6 +151,7 @@ fn feed_arguments(flags: &[String]) -> Option<Value> {
     while let Some(flag) = flags.next() {
         match flag.as_str() {
             "--json" => json = true,
+            "--app" => {}
             "--mine" => arguments["mine"] = json!(true),
             "--include-settled" => arguments["include_settled"] = json!(true),
             "--limit" => arguments["limit"] = json!(flags.next()?.parse::<u64>().ok()?),
@@ -166,33 +188,28 @@ impl Server {
         ops::config(&self.env).is_ok_and(|config| !config.enabled)
     }
 
+    fn tools(&self) -> Vec<Tool> {
+        match self.env.app {
+            Some(_) => app::tools(),
+            None => ops::tools(),
+        }
+    }
+
     fn call(&mut self, run: Run, arguments: Value) -> Result<Value, Failure> {
         let config = enabled_config(&self.env)?;
         let who = format!("{}:{}", self.client, self.instance);
-        let run = match run {
-            Run::Plain(run) => return run(&mut Call::open(&self.env, &who, &config)?, arguments),
-            Run::Launch(run) => run,
-        };
-        let args = LaunchArgs::decode(arguments)?;
-        if let Some(first) = args
-            .request_id
-            .as_ref()
-            .and_then(|id| self.launches_by_request_id.get(id))
-        {
-            return first.clone();
+        let (env, launched) = (&self.env, &mut self.launches_by_request_id);
+        match run {
+            Run::Plain(run) => run(&mut Call::open(env, &who, &config)?, arguments),
+            Run::App(run) => run(&app::Call::open(env, &who, &config)?, arguments),
+            Run::Launch(run) => launch_once(launched, arguments, |args| {
+                Call::open(env, &who, &config)
+                    .and_then(|mut call| run(&mut call, args, ops::LAUNCH_BUDGET))
+            }),
+            Run::AppLaunch(run) => launch_once(launched, arguments, |args| {
+                run(&app::Call::open(env, &who, &config)?, args)
+            }),
         }
-        let result = Call::open(&self.env, &who, &config)
-            .and_then(|mut call| run(&mut call, &args, ops::LAUNCH_BUDGET));
-        let worktree_asked_for = result
-            .as_ref()
-            .err()
-            .is_none_or(|failure| failure.detail.contains_key("branch"));
-        if let Some(id) = args.request_id
-            && worktree_asked_for
-        {
-            self.launches_by_request_id.insert(id, result.clone());
-        }
-        result
     }
 
     fn answer(&mut self, request: &Value) -> Option<Value> {
@@ -227,18 +244,22 @@ impl Server {
                     "protocolVersion": protocol.unwrap_or(&NEWEST_PROTOCOL),
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "herdr-triage", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": if self.off() { TURNED_OFF } else { INSTRUCTIONS },
+                    "instructions": match self.env.app {
+                        _ if self.off() => TURNED_OFF,
+                        Some(_) => app::INSTRUCTIONS,
+                        None => INSTRUCTIONS,
+                    },
                 }))
             }
             "ping" => Ok(json!({})),
             "tools/list" => {
-                let offered = if self.off() { Vec::new() } else { ops::tools() };
+                let offered = if self.off() { Vec::new() } else { self.tools() };
                 Ok(json!({"tools": offered.iter().map(Tool::listing).collect::<Vec<_>>()}))
             }
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default();
                 let arguments = params["arguments"].clone();
-                match ops::tools().into_iter().find(|tool| tool.name == name) {
+                match self.tools().into_iter().find(|tool| tool.name == name) {
                     None => {
                         Err(json!({"code": -32602, "message": format!("unknown tool `{name}`")}))
                     }
@@ -255,6 +276,28 @@ impl Server {
             Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
         })
     }
+}
+
+fn launch_once(
+    launched: &mut BTreeMap<String, Result<Value, Failure>>,
+    arguments: Value,
+    launch: impl FnOnce(&LaunchArgs) -> Result<Value, Failure>,
+) -> Result<Value, Failure> {
+    let args = LaunchArgs::decode(arguments)?;
+    if let Some(first) = args.request_id.as_ref().and_then(|id| launched.get(id)) {
+        return first.clone();
+    }
+    let result = launch(&args);
+    let worktree_asked_for = result
+        .as_ref()
+        .err()
+        .is_none_or(|failure| failure.detail.contains_key("branch"));
+    if let Some(id) = args.request_id
+        && worktree_asked_for
+    {
+        launched.insert(id, result.clone());
+    }
+    result
 }
 
 /// A tool that could not do what was asked still answers, with the reason as its content: the
@@ -358,6 +401,7 @@ mod tests {
                 );
                 Ok(session.in_background())
             }),
+            app: None,
         };
         let server = Server {
             env,
@@ -478,6 +522,17 @@ mod tests {
     fn every_tool_takes_the_arguments_it_lists_and_no_others() {
         let mut rig = rig(vec![], None);
         let listed = rig.request("tools/list", json!({}));
+        takes_the_arguments_it_lists(&listed["result"]["tools"], &mut |name, arguments| {
+            let answered = rig.tool(name, arguments);
+            answered.map_err(|content| content["error"].clone())
+        });
+        assert!(rig.worktrees().is_empty());
+    }
+
+    pub(in crate::mcp) fn takes_the_arguments_it_lists(
+        listed: &Value,
+        call: &mut dyn FnMut(&str, Value) -> Result<Value, Value>,
+    ) {
         let samples = [
             ("string", json!("x")),
             ("integer", json!(1)),
@@ -488,7 +543,7 @@ mod tests {
             let (_, plain) = samples.iter().find(of_its_type).unwrap();
             property["enum"].get(0).unwrap_or(plain).clone()
         };
-        for tool in listed["result"]["tools"].as_array().unwrap() {
+        for tool in listed.as_array().unwrap() {
             let name = tool["name"].as_str().unwrap();
             let schema = &tool["inputSchema"];
             assert_eq!(schema["additionalProperties"], false, "{name}");
@@ -515,8 +570,8 @@ mod tests {
                 (every.clone(), with_every),
                 (required_only.clone(), with_required_only),
             ] {
-                let answered = rig.tool(name, arguments.clone());
-                let error = answered.as_ref().err().map(|content| &content["error"]);
+                let answered = call(name, arguments.clone());
+                let error = answered.as_ref().err();
                 assert_eq!(
                     error.and_then(|error| error["code"].as_str()),
                     expected,
@@ -526,8 +581,8 @@ mod tests {
                 assert!(!said.contains(" field `"), "{name} {arguments}: {said}");
             }
 
-            let refused = |rig: &mut Rig, arguments: Value, why: &str| {
-                let error = rig.failure(name, arguments.clone());
+            let mut refused = |arguments: Value, why: &str| {
+                let error = call(name, arguments.clone()).unwrap_err();
                 assert_eq!(error["code"], "invalid_arguments", "{name} {arguments}");
                 let said = error["message"].as_str().unwrap().to_owned();
                 assert!(said.contains(why), "{name} {arguments}: {said}");
@@ -536,11 +591,11 @@ mod tests {
             for required in required_only.as_object().unwrap().keys() {
                 let mut without = required_only.clone();
                 without.as_object_mut().unwrap().remove(required);
-                refused(&mut rig, without, &format!("missing field `{required}`"));
+                refused(without, &format!("missing field `{required}`"));
             }
             let mut with_another = required_only.clone();
             with_another["not_listed"] = json!(1);
-            let said = refused(&mut rig, with_another, "unknown field `not_listed`");
+            let said = refused(with_another, "unknown field `not_listed`");
             let mut listed: Vec<&str> = every
                 .as_object()
                 .unwrap()
@@ -556,11 +611,10 @@ mod tests {
                 for (_, wrong) in of_another_type.chain([&("array", json!([]))]) {
                     let mut mistyped = every.clone();
                     mistyped[property] = wrong.clone();
-                    refused(&mut rig, mistyped, "invalid type");
+                    refused(mistyped, "invalid type");
                 }
             }
         }
-        assert!(rig.worktrees().is_empty());
     }
 
     #[test]

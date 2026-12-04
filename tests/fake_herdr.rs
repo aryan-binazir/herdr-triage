@@ -1205,6 +1205,147 @@ fn stuck_socket(herdr: &FakeHerdr) -> Stuck {
     }
 }
 
+fn herdr_app() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let app = "#!/bin/sh\ndir=$(dirname \"$0\")\n\
+               [ -f \"$dir/down\" ] && { echo 'herdr-app: no Herdr window' >&2; exit 2; }\n\
+               cat \"$dir/ls.json\"\n";
+    let core = "#!/bin/sh\ncat \"$(dirname \"$0\")/get.$2.json\"\n";
+    for (name, script) in [("herdr-app", app), ("hc", core)] {
+        std::fs::write(at("script"), script).unwrap();
+        // Copied by another process: a program this one still holds open cannot be run.
+        let copied = Command::new("install")
+            .args(["-m", "755"])
+            .arg(at("script"))
+            .arg(at(name))
+            .status();
+        assert!(copied.unwrap().success());
+    }
+    let tab = |id: &str, settled: bool, terminal: &str| {
+        json!({"id": id, "name": id, "active": false, "settled": settled,
+            "terminals": [{"terminal": terminal, "pane": format!("p-{terminal}"),
+                "status": "idle", "app": "pi", "name": null, "sub_agents": []}]})
+    };
+    let listing = json!({"spaces": [{"id": "sp1", "name": "alpha", "folder": "/src/alpha",
+        "machine": null, "active": true,
+        "tabs": [tab("tb1", false, "t1"), tab("tb2", false, "t2"), tab("tb3", true, "t3")]}],
+        "recent": []});
+    std::fs::write(at("ls.json"), listing.to_string()).unwrap();
+    for (terminal, labels) in [
+        ("t1", json!({})),
+        ("t2", json!({"triage.by": "terminal:t7"})),
+        ("t3", json!({})),
+    ] {
+        let got = json!({"address": terminal, "cwd": "/src/alpha", "labels": labels,
+            "state": "live", "status": {"app": "pi", "state": "idle"},
+            "status_ms": 1_796_371_601_201_i64, "turn": 2});
+        std::fs::write(at(&format!("get.{terminal}.json")), got.to_string()).unwrap();
+    }
+    dir
+}
+
+fn app_feed(app: &tempfile::TempDir, flags: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_herdr-triage"));
+    command
+        .arg("threads")
+        .args(flags)
+        .env("HERDR_TRIAGE_HC", app.path().join("hc"))
+        .env("HERDR_TRIAGE_APP", app.path().join("herdr-app"))
+        .env("XDG_CONFIG_HOME", app.path().join("xdg"))
+        .env("HOME", app.path().join("home"))
+        .env("HERDR_SOCKET_PATH", app.path().join("no-herdr.sock"))
+        .env_remove("HERDR_APP_HOME")
+        .env_remove("HERDR_PANE_ID")
+        .env_remove("HC_TERMINAL_ID");
+    command
+}
+
+#[test]
+fn the_threads_feed_reads_the_herdr_app_when_asked_to() {
+    let app = herdr_app();
+    let fed = |flags: &[&str], terminal: Option<&str>| {
+        let mut command = app_feed(&app, flags);
+        if let Some(terminal) = terminal {
+            command.env("HC_TERMINAL_ID", terminal);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{flags:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let printed = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(printed.matches('\n').count(), 1, "one line: {printed}");
+        let fed: Value = serde_json::from_str(&printed).unwrap();
+        let threads: Vec<String> = fed["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["thread"].as_str().unwrap().to_owned())
+            .collect();
+        (threads, fed["more"].clone())
+    };
+
+    assert_eq!(
+        fed(&["--json", "--app"], None),
+        (vec!["t1".to_owned(), "t2".to_owned()], json!(0)),
+        "settled threads are left out"
+    );
+    let (with_settled, _) = fed(&["--app", "--json", "--include-settled"], None);
+    assert_eq!(with_settled, ["t1", "t2", "t3"]);
+    let (first, more) = fed(
+        &["--json", "--include-settled", "--limit", "1", "--app"],
+        None,
+    );
+    assert_eq!((first, more), (vec!["t1".to_owned()], json!(2)));
+    let (mine, _) = fed(&["--json", "--mine", "--app"], Some("t7"));
+    assert_eq!(
+        mine,
+        ["t2"],
+        "a watcher in the launching terminal sees its own"
+    );
+}
+
+#[test]
+fn the_app_threads_feed_fails_loudly_with_nothing_on_stdout_when_it_cannot_answer() {
+    let app = herdr_app();
+    let failed = |flags: &[&str]| {
+        let output = app_feed(&app, flags).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{flags:?}");
+        assert!(output.stdout.is_empty(), "{flags:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    for flags in [
+        &["--app"][..],
+        &["--app", "--json", "--limit"],
+        &["--json", "--app", "--project", "x"],
+    ] {
+        let said = failed(flags);
+        assert!(
+            said.contains("usage: herdr-triage threads --json [--app]"),
+            "{said}"
+        );
+    }
+    assert!(
+        !app.path().join("xdg").exists(),
+        "a typo leaves the user's settings alone"
+    );
+
+    std::fs::write(app.path().join("down"), "").unwrap();
+    let said = failed(&["--json", "--app"]);
+    assert!(
+        said.contains("herdr_unavailable: the Herdr app is not running"),
+        "{said}"
+    );
+
+    let settings = app.path().join("xdg/herdr-triage");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(settings.join("mcp.yaml"), "enabled: false\n").unwrap();
+    let said = failed(&["--json", "--app"]);
+    assert!(said.contains("disabled"), "{said}");
+}
+
 #[test]
 fn the_threads_feed_gives_up_on_a_herdr_that_accepts_no_connection() {
     let herdr = FakeHerdr::start(vec![]);

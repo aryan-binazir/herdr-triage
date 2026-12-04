@@ -45,17 +45,20 @@ fn main() -> ExitCode {
         Some("picker") => run_picker(),
         Some("mcp") if args.get(1).is_some_and(|arg| arg == "connect") => mcp::connect(),
         Some("threads") => mcp::threads_feed(&args[1..]),
-        Some("mcp") => mcp::serve(
-            mcp::Env::of_process(),
-            io::stdin().lock(),
-            io::stdout().lock(),
-        ),
+        Some("mcp") => {
+            let env = if args.get(1).is_some_and(|arg| arg == "--app") {
+                mcp::Env::of_app()
+            } else {
+                mcp::Env::of_process()
+            };
+            mcp::serve(env, io::stdin().lock(), io::stdout().lock())
+        }
         Some("wake-at") => match args.get(1).and_then(|at| at.parse().ok()) {
             Some(until) => wakers::wake_at(until),
             None => Err(io::Error::other("wake-at needs a unix time")),
         },
         _ => Err(io::Error::other(
-            "usage: herdr-triage <open|sync|startup|next|threads --json|mcp [connect]|wake-at TIME>",
+            "usage: herdr-triage <open|sync|startup|next|threads --json [--app]|mcp [connect|--app]|wake-at TIME>",
         )),
     };
     match result {
