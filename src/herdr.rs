@@ -293,6 +293,20 @@ impl Herdr {
         self.list("tab.list", "tabs")
     }
 
+    /// The command line of each process in the foreground of a pane.
+    pub fn foreground_argvs(&mut self, pane_id: &str) -> io::Result<Vec<Vec<String>>> {
+        #[derive(Deserialize)]
+        struct Process {
+            #[serde(default)]
+            argv: Option<Vec<String>>,
+        }
+        let mut result = self.call("pane.process_info", &json!({"pane_id": pane_id}))?;
+        let processes: Vec<Process> =
+            serde_json::from_value(result["process_info"]["foreground_processes"].take())
+                .map_err(io::Error::other)?;
+        Ok(processes.into_iter().filter_map(|p| p.argv).collect())
+    }
+
     /// The text on an agent's terminal, newest last. [`Reach::ScrollBack`] reads past the screen:
     /// Herdr does that for an agent showing a full-screen view only while it is idle, by scrolling
     /// the agent's own view, which moves it on screen; a blocked one is read as it shows now.

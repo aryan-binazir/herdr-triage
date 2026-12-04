@@ -126,7 +126,12 @@ and refused. A time that has passed while the prompt was open is refused too:
   are not treated as new activity, so parked threads stay parked.
 - **Reopening:** unsettling, waking or opening a closed thread starts a new tab in its workspace (or
   the current one, if that workspace is gone) and runs `claude --resume <id>`, `codex resume <id>`,
-  `opencode --session <id>`, `pi --session <id>` or `agy --conversation <id>`. A closed snooze that comes due shows as
+  `opencode --session <id>`, `pi --session <id>` or `agy --conversation <id>`. Claude and Codex
+  come back as the program they were started as, with the options they were started with (model,
+  effort, permission mode, settings, agent, fallback model; Codex config, sandbox, approval,
+  profile, enable and disable), never their first prompt: herdr-triage reads them from Herdr
+  while the agent runs. An agent started with an option not on that list, or one whose command
+  line could not be read, comes back with the bare command. A closed snooze that comes due shows as
   `woke · closed` and waits for you. OpenCode uses its configured server and creates a session if
   the saved ID no longer exists; reopening does not recover deleted conversation history.
   Herdr accepting the launch command does not guarantee that the application starts successfully;

@@ -71,6 +71,105 @@ impl Thread {
     }
 }
 
+/// The options an agent can be started again with, as the app mod lists them (`CARRIED` in
+/// herdr-app/mods/triage/triage.js): those taking one value, those taking none, and those
+/// naming a session, with whether they take a value.
+struct Carried {
+    values: &'static [&'static str],
+    flags: &'static [&'static str],
+    sessions: &'static [(&'static str, bool)],
+}
+
+const CLAUDE_CARRIED: Carried = Carried {
+    values: &[
+        "--permission-mode",
+        "--model",
+        "--settings",
+        "--agent",
+        "--effort",
+        "--fallback-model",
+    ],
+    flags: &[
+        "--dangerously-skip-permissions",
+        "--verbose",
+        "--strict-mcp-config",
+    ],
+    sessions: &[
+        ("--resume", true),
+        ("-r", true),
+        ("--session-id", true),
+        ("--continue", false),
+        ("-c", false),
+        ("--fork-session", false),
+    ],
+};
+
+const CODEX_CARRIED: Carried = Carried {
+    values: &[
+        "-c",
+        "--config",
+        "-s",
+        "--sandbox",
+        "-a",
+        "--ask-for-approval",
+        "-m",
+        "--model",
+        "-p",
+        "--profile",
+        "--enable",
+        "--disable",
+    ],
+    flags: &[
+        "--no-daemon",
+        "--search",
+        "--full-auto",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--yolo",
+    ],
+    sessions: &[],
+};
+
+/// The program `argv` started and the options it was started with: what a resume of its
+/// session starts again. Its prompt and the session it named are left out. `None` when an
+/// option's meaning can't be kept: one not listed, or one missing its single value.
+pub fn launch_options(kind: &str, argv: &[String]) -> Option<Vec<String>> {
+    let carried = match kind {
+        "claude" => CLAUDE_CARRIED,
+        "codex" => CODEX_CARRIED,
+        _ => return None,
+    };
+    let (program, mut words) = (argv.first()?, argv.iter().skip(1).peekable());
+    let mut options = vec![program.clone()];
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        if !word.starts_with('-') {
+            continue;
+        }
+        let (name, joined) = match word.split_once('=') {
+            Some((name, _)) => (name, true),
+            None => (word.as_str(), false),
+        };
+        let mut value = || words.next_if(|next| !joined && !next.starts_with('-'));
+        if carried.values.contains(&name) {
+            options.push(word.clone());
+            if !joined {
+                options.push(value()?.clone());
+            }
+        } else if carried.flags.contains(&word.as_str()) {
+            options.push(word.clone());
+        } else if let Some(&(_, valued)) = carried.sessions.iter().find(|(flag, _)| *flag == name) {
+            if valued {
+                value();
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(options)
+}
+
 #[derive(Debug, Clone)]
 pub struct Observed {
     pub key: String,
@@ -81,6 +180,9 @@ pub struct Observed {
     pub seq: u64,
     pub focused: bool,
     pub thread: Thread,
+    /// The agent's [`launch_options`], when this sync read them: empty when they can't be
+    /// carried over.
+    pub launch_argv: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +260,10 @@ pub struct Record {
     pub settle_requested: Option<String>,
     #[serde(default)]
     pub close_requested: Option<String>,
+    /// The [`launch_options`] of the process the thread's agent runs in, or last ran in: `None`
+    /// until they are read, empty when they can't be carried over.
+    #[serde(default)]
+    pub launch_argv: Option<Vec<String>>,
 }
 
 fn live_by_default() -> bool {
@@ -191,6 +297,31 @@ impl Record {
 
     fn resumable(&self) -> bool {
         self.thread.resume_argv().is_some()
+    }
+
+    /// The command that resumes the thread's session: with the options its agent was started
+    /// with where they are known and can all be kept, otherwise the bare one.
+    fn resume_argv(&self) -> Option<Vec<String>> {
+        let bare = self.thread.resume_argv()?;
+        Some(match self.launch_argv.as_deref() {
+            Some(options @ [_, ..]) => options.iter().chain(&bare[1..]).cloned().collect(),
+            _ => bare,
+        })
+    }
+
+    /// Options read from another process are not this one's.
+    fn note_launch(&mut self, agent: &Observed, generation: &str) {
+        if agent.launch_argv.is_some() || !self.runs_in(agent, generation) {
+            self.launch_argv.clone_from(&agent.launch_argv);
+        }
+    }
+
+    /// Whether `agent` is, as far as a sync can tell, the process this thread was last seen in.
+    fn runs_in(&self, agent: &Observed, generation: &str) -> bool {
+        self.live
+            && self.missing_since.is_none()
+            && self.generation == generation
+            && self.thread.agent == agent.thread.agent
     }
 
     fn label(&self) -> &str {
@@ -943,6 +1074,7 @@ impl State {
                 });
             // A thread that ended or is being reopened comes back by choice, not by Herdr's restore.
             let returned_by_choice = existed && (record.ended || record.reopen_pane.is_some());
+            record.note_launch(agent, generation);
             if existed && record.ended {
                 record.park = None;
             }
@@ -1025,6 +1157,18 @@ impl State {
             woke,
             closes,
         }
+    }
+
+    /// Whether to read how `agent` was started: a reopen carries its options over, and its
+    /// thread has none from the process it runs in now.
+    pub fn wants_launch_argv(&self, agent: &Observed, generation: &str) -> bool {
+        let carried = matches!(agent.thread.agent.as_deref(), Some("claude" | "codex"));
+        let record = [Some(&agent.key), agent.pre_session_key.as_ref()]
+            .into_iter()
+            .flatten()
+            .find_map(|key| self.records.get(key));
+        let known = |r: &Record| r.launch_argv.is_some() && r.runs_in(agent, generation);
+        carried && !record.is_some_and(known)
     }
 
     fn settle_landed(&mut self, key: &str) {
@@ -1513,7 +1657,6 @@ impl Record {
 
 fn reopen_plan(key: &str, record: &Record, now: i64) -> Result<After, Refusal> {
     let argv = record
-        .thread
         .resume_argv()
         .ok_or_else(|| Refusal("this thread has no session to resume".into()))?;
     Ok(After::Reopen(Box::new(ReopenPlan {
@@ -1588,6 +1731,7 @@ impl Fixture {
                     }),
                     ..Thread::default()
                 },
+                launch_argv: None,
             })
             .collect();
         let mut state = State::default();
@@ -1661,6 +1805,7 @@ mod tests {
             status,
             seq,
             focused: false,
+            launch_argv: None,
         }
     }
 
@@ -3767,6 +3912,94 @@ mod tests {
         state.reconcile(GEN, std::slice::from_ref(&resumed), NOW + 25);
         assert!(!state.records.contains_key("a"));
         assert!(state.records.contains_key("a2"));
+    }
+
+    /// The app mod's rule (herdr-app/mods/triage/triage.js) runs these same cases. Where the
+    /// mod has no command, a reopen here starts the bare one it always has.
+    #[test]
+    fn launch_options_are_carried_over_as_the_app_mod_carries_them() {
+        #[derive(Deserialize)]
+        struct Case {
+            why: String,
+            kind: String,
+            argv: Vec<String>,
+            session: Option<String>,
+            want: Option<Vec<String>>,
+        }
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("../herdr-app/tests/resume-argv.json")).unwrap();
+        assert!(cases.len() > 10);
+        for case in cases {
+            let options = launch_options(&case.kind, &case.argv);
+            let thread = Thread {
+                agent: Some(case.kind.clone()),
+                session: case.session.map(|value| SessionRef {
+                    source: format!("herdr:{}", case.kind),
+                    kind: "id".into(),
+                    value,
+                }),
+                ..Thread::default()
+            };
+            let bare = thread.resume_argv();
+            if bare.is_some() && !case.argv.is_empty() {
+                let (kept, wanted) = (options.is_some(), case.want.is_some());
+                assert_eq!(kept, wanted, "{}", case.why);
+            }
+            let record = Record {
+                thread,
+                launch_argv: Some(options.unwrap_or_default()),
+                ..Record::default()
+            };
+            assert_eq!(record.resume_argv(), case.want.or(bare), "{}", case.why);
+        }
+    }
+
+    #[test]
+    fn launch_options_last_as_long_as_the_process_they_were_read_from() {
+        let read = |argv: &[&str]| Some(argv.iter().map(|&word| word.to_owned()).collect());
+        let mut claude = resumable("a", Status::Idle, 1);
+        let mut state = State::default();
+        assert!(state.wants_launch_argv(&claude, GEN));
+        claude.launch_argv = read(&["claude", "--model", "opus"]);
+        state.reconcile(GEN, std::slice::from_ref(&claude), NOW);
+        claude.launch_argv = None;
+        assert!(!state.wants_launch_argv(&claude, GEN), "read once");
+        state.reconcile(GEN, std::slice::from_ref(&claude), NOW + 1);
+        assert_eq!(
+            state.records["a"].launch_argv,
+            read(&["claude", "--model", "opus"])
+        );
+
+        assert!(state.wants_launch_argv(&claude, "g2"), "herdr restarted");
+        state.reconcile(GEN, &[], NOW + 2);
+        assert!(state.wants_launch_argv(&claude, GEN), "it went missing");
+        state.reconcile(GEN, &[], NOW + 2 + EXIT_GRACE_SECS);
+        let closed = &state.records["a"];
+        assert!(!closed.live);
+        assert_eq!(
+            closed.launch_argv,
+            read(&["claude", "--model", "opus"]),
+            "kept closed"
+        );
+        state.reconcile(GEN, std::slice::from_ref(&claude), NOW + 60);
+        assert_eq!(
+            state.records["a"].launch_argv, None,
+            "back in a process not read yet"
+        );
+
+        claude.launch_argv = read(&["claude"]);
+        state.reconcile(GEN, std::slice::from_ref(&claude), NOW + 61);
+        let mut other = agent("a", Status::Idle, 2);
+        other.thread.agent = Some("opencode".into());
+        assert!(
+            !state.wants_launch_argv(&other, GEN),
+            "not a harness it is carried for"
+        );
+        state.reconcile(GEN, std::slice::from_ref(&other), NOW + 62);
+        assert_eq!(
+            state.records["a"].launch_argv, None,
+            "another agent took the pane"
+        );
     }
 
     #[test]

@@ -277,6 +277,22 @@ fn agent_api(
                 "pane_id": pane, "workspace_id": workspace, "terminal_id": terminal,
             }})
         }
+        // The agent's own process, started with no options unless `started_as` says how,
+        // beside whatever else `foreground` lists.
+        "pane.process_info" => {
+            let found = agents.iter().find(|a| a["pane_id"] == params["pane_id"]);
+            let process = |argv: &Value| json!({"pid": 4242, "name": "agent", "argv": argv});
+            let mut foreground = Vec::new();
+            if let Some(agent) = found {
+                let bare = json!([agent["agent"]]);
+                foreground.push(process(agent.get("started_as").unwrap_or(&bare)));
+                let others = agent["foreground"].as_array();
+                foreground.extend(others.into_iter().flatten().map(process));
+            }
+            json!({"type": "pane_process_info", "process_info": {
+                "pane_id": params["pane_id"], "foreground_processes": foreground,
+            }})
+        }
         "agent.wait" => json!({"type": "wait_matched"}),
         "agent.read" | "pane.read" => json!({"type": "pane_read", "read": {
             "pane_id": params["target"], "text": *screen.lock().unwrap(), "truncated": false,

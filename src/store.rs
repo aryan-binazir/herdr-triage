@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::triage::{Park, Record, Section, SessionRef, State, Thread, Unread};
 
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS threads (
@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS threads (
 );
 -- Apart from `threads`, which binaries from before it rewrite whole.
 CREATE TABLE IF NOT EXISTS seq_changes (key TEXT PRIMARY KEY, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS launch_argv (key TEXT PRIMARY KEY, argv TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
@@ -330,6 +331,7 @@ fn load(tx: &Transaction) -> rusqlite::Result<State> {
             settle_requested: row.get(27)?,
             close_requested: row.get(28)?,
             seq_changed_at: None,
+            launch_argv: None,
         };
         Ok((row.get::<_, String>(0)?, record))
     })?;
@@ -338,6 +340,7 @@ fn load(tx: &Transaction) -> rusqlite::Result<State> {
         state.records.insert(key, record);
     }
     load_seq_changes(tx, &mut state)?;
+    load_launch_argv(tx, &mut state)?;
     state.open_sections = load_open_sections(tx)?;
     let undo: Option<String> = tx
         .query_row(
@@ -369,6 +372,7 @@ fn save(tx: &Transaction, state: &State, before: &State) -> rusqlite::Result<()>
             }
         }
         save_seq_changes(tx, state, before)?;
+        save_launch_argv(tx, state, before)?;
     }
     // last_status is unread by this release; v0.2.6 still requires it and accepts any text.
     let mut insert = tx.prepare(
@@ -510,6 +514,40 @@ fn save_seq_changes(tx: &Transaction, state: &State, before: &State) -> rusqlite
     Ok(())
 }
 
+fn load_launch_argv(tx: &Transaction, state: &mut State) -> rusqlite::Result<()> {
+    let mut launches = tx.prepare("SELECT key, argv FROM launch_argv")?;
+    let rows = launches.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    for row in rows {
+        let (key, argv): (String, String) = row?;
+        if let Some(record) = state.records.get_mut(&key) {
+            record.launch_argv = serde_json::from_str(&argv).ok();
+        }
+    }
+    Ok(())
+}
+
+fn save_launch_argv(tx: &Transaction, state: &State, before: &State) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM launch_argv WHERE key NOT IN (SELECT key FROM threads)",
+        [],
+    )?;
+    let mut keep = tx.prepare("INSERT OR REPLACE INTO launch_argv VALUES (?1, ?2)")?;
+    let mut forget = tx.prepare("DELETE FROM launch_argv WHERE key = ?1")?;
+    for (key, r) in &state.records {
+        let was = before.records.get(key).and_then(|b| b.launch_argv.as_ref());
+        match &r.launch_argv {
+            argv if argv.as_ref() == was => {}
+            Some(argv) => {
+                let json = serde_json::to_string(argv)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
+                keep.execute(params![key, json])?;
+            }
+            None => drop(forget.execute([key])?),
+        }
+    }
+    Ok(())
+}
+
 fn save_last_focused(tx: &Transaction, key: Option<&str>) -> rusqlite::Result<()> {
     match key {
         Some(key) => tx.execute(
@@ -569,12 +607,13 @@ mod tests {
             launched_by: Some("client:claude-code".into()),
             settle_requested: Some("term-7".into()),
             close_requested: Some("term-8".into()),
+            launch_argv: Some(vec!["codex".into(), "-m".into(), "gpt".into()]),
         }
     }
 
     #[test]
     fn migration_version_is_set_and_newer_versions_are_preserved() {
-        let later_tables = ["seq_changes"];
+        let later_tables = ["seq_changes", "launch_argv"];
         assert_eq!(
             usize::try_from(SCHEMA_VERSION).unwrap(),
             LATER_COLUMNS.len() + later_tables.len() + 1
@@ -757,6 +796,53 @@ mod tests {
     }
 
     #[test]
+    fn a_store_from_before_launch_options_gains_them_in_place_and_older_binaries_keep_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().to_owned());
+        let before = Record {
+            launch_argv: None,
+            ..record()
+        };
+        store
+            .transact(|s| s.records.insert("k".into(), before.clone()))
+            .unwrap();
+        let db = Connection::open(dir.path().join("triage.sqlite3")).unwrap();
+        db.execute_batch("DROP TABLE launch_argv").unwrap();
+        db.pragma_update(None, "user_version", 9).unwrap();
+
+        let loaded = store.transact(|s| s.records["k"].clone()).unwrap();
+        assert_eq!(loaded, before, "a thread from before has none");
+        store
+            .transact(|s| s.records.get_mut("k").unwrap().launch_argv = record().launch_argv)
+            .unwrap();
+
+        db.execute_batch("UPDATE threads SET title = 'renamed by an older binary'")
+            .unwrap();
+        let columns: Vec<String> = db
+            .prepare("SELECT name FROM pragma_table_info('threads')")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let columns = columns.join(", ");
+        db.execute_batch(&format!(
+            "INSERT OR REPLACE INTO threads ({columns}) SELECT {columns} FROM threads"
+        ))
+        .unwrap();
+        let loaded = store.transact(|s| s.records["k"].clone()).unwrap();
+        assert_eq!(loaded.launch_argv, record().launch_argv);
+        assert_eq!(loaded.title.as_deref(), Some("renamed by an older binary"));
+
+        store.transact(|s| s.records.remove("k")).unwrap();
+        store
+            .transact(|s| s.records.insert("k".into(), before.clone()))
+            .unwrap();
+        let loaded = store.transact(|s| s.records["k"].clone()).unwrap();
+        assert_eq!(loaded.launch_argv, None, "a forgotten thread's is gone");
+    }
+
+    #[test]
     fn rows_written_by_v0_2_6_load_and_are_rewritten_in_the_same_shape() {
         let dir = tempfile::tempdir().unwrap();
         let old = Connection::open(dir.path().join("triage.sqlite3")).unwrap();
@@ -790,6 +876,7 @@ mod tests {
         let store = Store::at(dir.path().to_owned());
         let from_v0_2_6 = Record {
             seq_changed_at: None,
+            launch_argv: None,
             ..record()
         };
         assert_eq!(
