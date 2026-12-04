@@ -6,9 +6,10 @@ Herdr terminal: the threads that need you on top with no heading, then **Working
 
 Before adding it, tell the person: it runs `hc label` (to keep when a snooze ends, the
 unread mark and a queued settle on the terminal) and app commands (`tab.settle`,
-`tab.unsettle`, `terminal.pin`, `tab.rename`, `tab.new`, `pane.focus`); `n` starts the
-agent program the person picks. It reaches no network and reads no files outside its
-folder.
+`tab.unsettle`, `terminal.pin`, `tab.rename`, `tab.new`, `pane.focus`, `pane.close`); `n`
+starts the agent program the person picks. To resume an agent it closes, it reads Claude
+Code's `~/.claude/sessions/<pid>.json` and runs `lsof` on a Codex process. It reaches no
+network.
 
 ## Install
 
@@ -83,4 +84,16 @@ folder.
 - Rows are two lines, as the shipped Agents list draws them: where it is (space, tab),
   then the agent, its state in the status color, and `woke` or `unread`. Snoozed rows show
   the time they come back; pinned rows a pin.
+- Settling closes the agent's pane when it can be resumed: Claude Code's session is
+  `sessionId` in `sessions/<pid>.json` (its config folder, `CLAUDE_CONFIG_DIR` or
+  `~/.claude`), Codex's the UUID of the open `rollout-…jsonl` (`lsof -p <pid>`), with the pid
+  and argv from `hc get <t> --json`'s `foreground`. The thread is kept in `localStorage`
+  (`triage.shelf`) with its resume command, space, folder and triage state, and shown as
+  closed; unsettle, wake and open run `tab.new` with that command; `U` reopens it; `D`
+  forgets it. A snooze closes it too, once its turn ends and the person is not in its tab. The
+  last pane of a space gets a blank tab beside it first. An agent with no session asks: `y`
+  closes it for good, `n` settles it open with `tab.settle`.
+- Right-click on a row opens the mod itself as a popup (`props: {menu: "thread"}`), drawn as
+  sheet-side's space menu. It sets the shared value `triage.ask`; the list's copy carries the
+  action out, so undo stays in one place.
 - Keep the rules in a module with no imports (`triage.js`) so `node --test` runs them.

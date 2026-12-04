@@ -1,11 +1,14 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, checking, focused, layout, nextCommand, run, theme } from "herdr";
+import { agents, checking, focused, layout, nextCommand, props, run, shared, theme } from "herdr";
 import { AgentList } from "./agents.js";
+import { ThreadMenu } from "./menu.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, toggleSidebar } from "./sidebar.js";
 
 export default class Triage extends View {
   init(_props, cx) {
+    const options = props();
+    if (options?.menu === "thread") { this.menu = new ThreadMenu(options, cx); return; }
     this.agents = new AgentList(cx, !checking());
     this.handle = cx.focus_handle();
     this.agents.keyboard = () => this.handle.is_focused();
@@ -17,7 +20,8 @@ export default class Triage extends View {
         if (command === "next") this.agents.next();
         if (command === "focus") {
           if (this.narrow) toggleSidebar();
-          this.agents.landing = true;
+          // Back from its right-click menu, the cursor stays on the thread that was clicked.
+          this.agents.landing = Date.now() > this.agents.pointed;
           this.handle.focus();
           const pressed = this.pressed;
           // A popup that sent the command gives the keyboard back to the terminal as it closes.
@@ -50,6 +54,12 @@ export default class Triage extends View {
 
   render() {
     const t = theme();
+    if (this.menu) return this.menu.render(t);
+    const ask = shared("triage.ask");
+    if (ask?.id && ask.id !== this.asked && Date.now() - ask.at < 5000) {
+      this.asked = ask.id;
+      this.agents.request(ask);
+    }
     const sidebar = findNode(layout(), SIDEBAR.id);
     const narrow = this.narrow = Boolean(sidebar) && !expanded(sidebar.size?.px ?? DEFAULT_SIDEBAR_WIDTH);
     const keyboard = this.keyboard = this.handle.is_focused();
@@ -58,7 +68,7 @@ export default class Triage extends View {
     if (cursor !== this.scrolledTo && this.agents.cursorRow !== null) this.scroll.scroll_to_item(this.agents.cursorRow);
     this.scrolledTo = cursor;
     const undo = this.agents.undo;
-    const hint = undo ? `U undo ${undo.verb} “${undo.name}”` : "j k ⏎ s z u p r n U esc";
+    const hint = undo ? `U undo ${undo.verb} “${undo.name}”` : "j k ⏎ s z u p r n U D esc";
     const count = agents().length;
     return v_flex().id("triage-panel").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
       .size_full().min_h(0).text_size(13)
