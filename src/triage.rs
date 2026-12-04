@@ -318,6 +318,8 @@ impl Record {
         self.launch_argv.is_some()
             && self.launch_terminal.as_deref() == Some(agent.terminal_id.as_str())
             && self.missing_since.is_none()
+            // An open thread's change counter going back is its agent started again.
+            && !(self.live && agent.seq < self.last_seq)
             && self.generation == generation
             && self.thread.agent == agent.thread.agent
     }
@@ -1177,9 +1179,7 @@ impl State {
             .into_iter()
             .flatten()
             .find_map(|key| self.records.get(key));
-        // A change counter that went back is an agent started again.
-        let same = |r: &Record| r.launched_as_kept(agent, generation) && agent.seq >= r.last_seq;
-        carried && !record.is_some_and(same)
+        carried && !record.is_some_and(|r| r.launched_as_kept(agent, generation))
     }
 
     fn settle_landed(&mut self, key: &str) {
@@ -4289,6 +4289,9 @@ mod tests {
             ..with_session.clone()
         };
         assert!(state.wants_launch_argv(&started_again, GEN));
+        let mut unread = state.clone();
+        unread.reconcile(GEN, std::slice::from_ref(&started_again), NOW + 23);
+        assert_eq!(unread.records["a2"].launch_argv, None, "not the old one's");
 
         let elsewhere = Observed {
             terminal_id: "term-other".into(),
