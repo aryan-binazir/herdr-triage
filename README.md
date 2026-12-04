@@ -417,8 +417,7 @@ missing that you turned the server off.
   dialog is read as it shows now.
 - **Waiting** holds for 30 seconds by default (50 at most) and then says the agent is still
   working. An agent stopped at a prompt Herdr does not recognize as one also reads as working, so
-  the answer tells the caller to read the thread. The server answers one request at a time, so a
-  wait delays a call made alongside it.
+  the answer tells the caller to read the thread.
 - **Waiting on several threads** takes `threads` (up to 20 ids) in place of `thread` and returns
   when the first of them stops, or at the timeout. The answer lists every one at rest by then
   under `stopped`, each as a wait on it alone would answer and with its own `next` (a blocked one
@@ -428,8 +427,16 @@ missing that you turned the server off.
   gone with nothing kept, comes back as just its id with `open: false`. A stop is told even when
   the thread is at work again by the time the answer is read. Herdr waits on one agent at a time, so the server asks it for its list of agents five
   times a second, once however many threads are named.
+- **A wait or a launch holds up nothing else**: the other calls are answered in the order they
+  were sent while it runs, and its own answer comes when it is done. Launches run one at a
+  time. A client that cancels a call (`notifications/cancelled`, as on Esc) ends a wait within
+  a second and gets no answer to it. Anything else it cancels is finished rather than left
+  half done, its answer dropped; a cancelled launch is still there for a retry with the same
+  `request_id`. When the client hangs up, waits end and the server exits once the other calls
+  have finished.
 - A retried launch with the same `request_id` returns the first launch instead of starting a
-  second, for as long as the server process lives.
+  second, for as long as the server process lives, and waits for that launch when it is still
+  under way.
 
 ## Sidebar
 
@@ -584,7 +591,8 @@ terminal Herdr, `mcp --app` the app. `mcp connect` names the plugin's entry `her
 this one another name, as above, to have both; the tools are named the same in each.
 
 `mcp --app` offers the same eight tools over `hc` and `herdr-app`, with the app open, and reads
-and writes the state above, so the list and the server agree. What changes:
+and writes the state above, so the list and the server agree. Waits and launches run beside other
+calls, and calls are cancelled, as they are there. What changes:
 
 - A thread's id is its terminal (`t7`).
 - `herdr_launch` makes the worktree itself, under the app's `worktrees.directory`, and opens it

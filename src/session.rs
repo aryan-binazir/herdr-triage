@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use chrono::Local;
@@ -102,6 +104,12 @@ impl Session {
 
     pub fn in_background(mut self) -> Self {
         self.focus_reopened = false;
+        self
+    }
+
+    /// Has every request this session makes of Herdr given up on once `stop` is set.
+    pub fn stopped_by(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.herdr.stop = Some(stop);
         self
     }
 
