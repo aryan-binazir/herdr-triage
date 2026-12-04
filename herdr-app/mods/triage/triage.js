@@ -1,6 +1,8 @@
-// A thread: { address, tab, pane, status, turn, pinned, settled, until, at, unread, queued, seen, changed }.
+// A thread: { address, space, tab, pane, status, turn, pinned, settled, until, at, unread, queued, seen, changed,
+//   resume, closed }.
 //   settled: its tab is put away (the app's tab.settle). The app brings the tab back by
-//            itself when an agent in it finishes or blocks, or when it is shown.
+//            itself when an agent in it finishes or blocks, or when it is shown. On a closed
+//            thread: settled while closed.
 //   until:   label triage.until, the time in ms a snooze ends, or null.
 //   at:      label triage.at, the time in ms that snooze was made. It outlives the snooze.
 //   unread:  label triage.unread: 1 marked unread, 2 marked and you have gone elsewhere since.
@@ -8,6 +10,10 @@
 //   seen:    the app's own label herdr.seen, the turn you have seen: it shows an agent
 //            that finished a later one as done.
 //   changed: when its status last changed, in ms.
+//   resume:  the command that brings its conversation back in a new tab, null when it has no
+//            session to resume, undefined while that is not known yet. A settle closes the pane
+//            of an agent that has one.
+//   closed:  its pane is gone: the thread is kept (the mod's store) until it is reopened.
 
 export const snoozed = (thread, now) => thread.until != null && thread.until > now;
 export const woke = (thread, now) => thread.until != null && thread.until <= now;
@@ -57,8 +63,9 @@ function age(ms) {
 }
 
 export function words(thread, now) {
-  if (snoozed(thread, now)) return { word: "snoozed", aside: age(thread.until - now + 59000) };
-  const word = settled(thread) ? "settled" : display(thread, now);
+  const tail = thread.closed ? " · closed" : "";
+  if (snoozed(thread, now)) return { word: `snoozed${tail}`, aside: age(thread.until - now + 59000) };
+  const word = (settled(thread) ? "settled" : display(thread, now)) + tail;
   return { word: thread.queued ? `${word} · settles when done` : word, aside: thread.changed ? age(now - thread.changed) : "" };
 }
 
@@ -79,14 +86,45 @@ function tools(thread) {
     label("triage.until=", "triage.unread=", "triage.settle=", ...seen),
     ...(thread.settled ? [] : [tab("tab.settle")]),
   ];
-  return { tab, label, pin, seen, settleNow };
+  // Its pane goes; `kept` is the thread as it is kept closed (null: closed for good).
+  const close = kept => [["close", thread.address, { pane: thread.pane, tab: thread.tab, space: thread.space, kept }]];
+  const shelveSettled = close({ settled: true, until: null, at: thread.at, unread: 0, pinned: false });
+  return { tab, label, pin, seen, settleNow, close, shelveSettled };
+}
+
+// What a key does to a closed thread: it changes how the thread is kept, or reopens it.
+function planClosed(verb, thread, now, until) {
+  const keep = patch => [["keep", thread.address, patch]];
+  const reopen = focus => [["reopen", thread.address, { focus }]];
+  switch (verb) {
+    case "settle":
+      return settled(thread) ? reopen(false) : keep({ settled: true, until: null, unread: 0, pinned: false });
+    case "snooze":
+      if (until == null) return snoozed(thread, now) ? reopen(false) : [];
+      return keep({ until, at: now, unread: 0, settled: false });
+    case "unread": {
+      const up = woke(thread, now);
+      if (!up && !thread.unread) return keep({ unread: 1, settled: false, until: null });
+      return keep({ ...(up ? { until: null } : {}), unread: 0 });
+    }
+    case "pin":
+      return parked(thread, now) ? keep({ pinned: true, settled: false, until: null }) : keep({ pinned: !thread.pinned });
+    case "open":
+      return reopen(true);
+    case "forget":
+      return [["forget", thread.address]];
+  }
+  return [];
 }
 
 // What a key does to a thread: the app commands to run and the labels to write, in order.
 // `until` is the chosen end of a snooze, `on` the agent whose terminal you are in. `held`:
-// another agent in its tab is asking, so the tab is not put away.
+// another agent in its tab is asking, so the tab is not put away. A settle of an agent with no
+// session to resume asks first (`ask: "close"`); the answer is the verb `close` (for good) or
+// `settle-open` (its tab put away, still running).
 export function plan(verb, thread, now, { until, on, held = false } = {}) {
-  const { tab, label, pin, seen, settleNow } = tools(thread);
+  if (thread.closed) return { steps: planClosed(verb, thread, now, until) };
+  const { tab, label, pin, seen, settleNow, close, shelveSettled } = tools(thread);
   const labels = (...pairs) => pairs.length ? [label(...pairs)] : [];
   const unsettle = thread.settled ? [tab("tab.unsettle")] : [];
   const awake = thread.until != null ? ["triage.until="] : [];
@@ -99,9 +137,18 @@ export function plan(verb, thread, now, { until, on, held = false } = {}) {
         if (settled(thread)) return back;
         if (thread.queued) return [label("triage.settle=")];
         if (thread.status === "blocked") return refuse("settle");
-        if (held) return { steps: [], refused: "can't settle: another agent in this tab is blocked" };
+        if (held && !thread.resume) return { steps: [], refused: "can't settle: another agent in this tab is blocked" };
         if (thread.status === "working") return [label("triage.settle=1")];
+        return thread.resume ? shelveSettled : { steps: [], ask: "close" };
+      case "settle-open":
+        if (busy) return refuse("settle");
+        if (held) return { steps: [], refused: "can't settle: another agent in this tab is blocked" };
         return settleNow;
+      case "close":
+        if (busy) return refuse("close");
+        return close(null);
+      case "forget":
+        return { steps: [], refused: "only closed threads can be forgotten" };
       case "snooze":
         if (until == null) return snoozed(thread, now) ? back : [];
         return [...(thread.settled || held ? [] : [tab("tab.settle")]),
@@ -129,10 +176,14 @@ export function plan(verb, thread, now, { until, on, held = false } = {}) {
 // `on` is the agent whose terminal holds the keyboard and `tab` its tab (none while the list
 // holds it), `wasTab` the tab that held it the time before. `awake`: another agent in the
 // thread's tab holds it out (`holdsTab`); `held`: one is asking.
+// A queued settle waits until it is known whether the agent can be resumed.
 export function upkeep(thread, now, { on = null, tab = null, wasTab = null, awake = false, held = false } = {}) {
-  const { tab: turn, label, settleNow } = tools(thread);
+  if (thread.closed) return null;
+  const { tab: turn, label, settleNow, shelveSettled } = tools(thread);
   if (thread.queued && thread.status !== "working") {
     if (thread.status === "blocked") return { steps: [label("triage.settle=")] };
+    if (thread.resume === undefined) return null;
+    if (thread.resume) return { steps: shelveSettled };
     if (held) return null;
     return { steps: settleNow };
   }
@@ -177,7 +228,8 @@ export function outcome(thread, steps) {
   const set = { "triage.until": v => { next.until = Number(v) || null; }, "triage.unread": v => { next.unread = v ? 1 : 0; },
     "triage.settle": v => { next.queued = Boolean(v); }, "herdr.seen": v => { next.seen = v === "" ? null : Number(v); } };
   for (const [kind, name, ...rest] of steps) {
-    if (kind === "label") for (const pair of rest) set[pair.slice(0, pair.indexOf("="))]?.(pair.slice(pair.indexOf("=") + 1));
+    if (kind === "keep") Object.assign(next, Object.fromEntries(Object.entries(rest[0]).filter(([field]) => field in next)));
+    else if (kind === "label") for (const pair of rest) set[pair.slice(0, pair.indexOf("="))]?.(pair.slice(pair.indexOf("=") + 1));
     else if (name === "tab.settle" || name === "tab.unsettle") next.settled = name === "tab.settle";
     else if (name === "terminal.pin") next.pinned = rest[0].pinned;
   }
@@ -191,6 +243,10 @@ export function restore({ before, after, at }, thread, { held = false } = {}) {
   const now = snapshot(thread);
   const moved = thread.changed > at;
   const mine = field => before[field] !== after[field] && now[field] === after[field];
+  if (thread.closed) {
+    const patch = Object.fromEntries(["pinned", "settled", "until", "unread"].filter(mine).map(field => [field, before[field]]));
+    return Object.keys(patch).length ? [["keep", thread.address, patch]] : [];
+  }
   const park = !moved || (!before.settled && before.until == null);
   const pairs = [
     ...(park && mine("until") ? [`triage.until=${before.until ?? ""}`] : []),
@@ -203,6 +259,40 @@ export function restore({ before, after, at }, thread, { held = false } = {}) {
     ...(pairs.length ? [label(...pairs)] : []),
     ...(park && mine("settled") && !(before.settled && held) ? [tab(before.settled ? "tab.settle" : "tab.unsettle")] : []),
   ];
+}
+
+// The command that resumes an agent's conversation: its program and the options it was started
+// with, then the session. A prompt or another session is not carried over. An option whose
+// meaning can't be kept (one not listed, or one taking several values) makes it null: resuming
+// without it could run the agent with other permissions than it had. `kind` is "claude" or
+// "codex"; null for any other.
+const CARRIED = {
+  claude: { values: ["--permission-mode", "--model", "--settings", "--agent", "--effort", "--fallback-model"],
+    flags: ["--dangerously-skip-permissions", "--verbose", "--strict-mcp-config"],
+    sessions: { "--resume": true, "-r": true, "--session-id": true, "--continue": false, "-c": false, "--fork-session": false } },
+  codex: { values: ["-c", "--config", "-s", "--sandbox", "-a", "--ask-for-approval", "-m", "--model", "-p", "--profile", "--enable", "--disable"],
+    flags: ["--no-daemon", "--search", "--full-auto", "--dangerously-bypass-approvals-and-sandbox", "--yolo"], sessions: {} },
+};
+
+export function resumeArgv(kind, argv, session) {
+  const carried = CARRIED[kind];
+  if (!carried || !session || !argv?.length) return null;
+  const kept = [];
+  for (let i = 1; i < argv.length; i++) {
+    const word = argv[i];
+    if (word === "--") break;
+    if (!word.startsWith("-")) continue;
+    const [name] = word.split("=", 1);
+    const valued = !word.includes("=") && i + 1 < argv.length && !argv[i + 1].startsWith("-");
+    if (carried.values.includes(name)) {
+      if (word.includes("=")) kept.push(word);
+      else if (valued) kept.push(word, argv[++i]);
+      else return null;
+    } else if (carried.flags.includes(word)) kept.push(word);
+    else if (name in carried.sessions) { if (carried.sessions[name] && valued) i++; }
+    else return null;
+  }
+  return kind === "claude" ? [argv[0], ...kept, "--resume", session] : [argv[0], ...kept, "resume", session];
 }
 
 // Snooze choices as the plugin's picker offers them: [text, time in ms, offered]. `shown` is

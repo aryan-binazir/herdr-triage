@@ -466,16 +466,21 @@ reaches no network.
 |---|---|
 | `j` / `k`, arrows | Move. `g` / `G` jump to the first and last row |
 | `enter` | Go to the thread, or fold the section under the cursor |
-| `s` | Settle, or take a settle back. On a working agent: settle it when its turn ends (`s` again calls it off) |
+| `s` | Settle: closes the agent's tab and keeps the thread to reopen (see below). On a settled thread: unsettle, reopening a closed one. On a working agent: settle it when its turn ends (`s` again calls it off) |
 | `z` | Snooze: `1`–`5` pick 1h, 3h, today 18:00, tomorrow 09:00 or next Mon 09:00. On a snoozed thread: wake |
 | `u` | Mark a done, unread or woke thread read; any other, unread |
 | `p` | Pin, or unpin |
 | `r` | Rename the thread's tab |
 | `n` | New agent where the thread's agent is working (with no thread under the cursor: in the space on screen): `1`–`4` start claude, codex, opencode or pi in a new tab. `w` first starts it in a new worktree: the app's dialog asks for the branch |
-| `U` | Undo the last settle, snooze, wake, unread or pin, once (the header names it: `U undo settle “docs”`). It puts back what that key changed and leaves what has changed since |
+| `U` | Undo the last settle, snooze, wake, unread or pin, once (the header names it: `U undo settle “docs”`). It puts back what that key changed and leaves what has changed since; a settle that closed the agent is undone by reopening it |
+| `D` | Forget a closed thread (asks `y`) |
 | `esc` / `q` | Back to the terminal you were in |
 
 <img src="docs/app-snooze.png" alt="The snooze choices at the top of the list after pressing z" width="320">
+
+Right-click a thread for the same actions in a menu drawn like the Spaces menu: open (or reopen),
+pin, settle, snooze (its five times open under it), mark read or unread, rename, a new agent
+there, and forget for a closed thread. Each shows its key, and the key works in the menu too.
 
 The mod also has a `triage.next` command, which goes to the thread that needs you most: blocked
 first, then done, unread or woke, never a parked one or the one you are on. Bind a key to it in
@@ -488,17 +493,31 @@ in each state, what is refused (`can't settle a blocked agent`), where the curso
 settle or snooze, the snooze times and when `today 18:00` is crossed out. What differs comes from
 the app:
 
-- **Settle and snooze put the thread's tab away** with the app's own `tab.settle`; nothing is
-  closed and nothing has to be resumed, so there are no closed threads, no reopening and no
-  `D`. The agent keeps running. The shipped tab bar still lists a settled tab; `tab.next` and
-  `tab.prev` skip it.
+- **Settle closes the agent's pane**, as the plugin does, when the list can resume it: Claude
+  Code (from the session it writes in `~/.claude/sessions/<pid>.json`) and Codex run with
+  `--no-daemon` (from the rollout file it keeps open). Closing the last pane of a space opens a
+  blank tab there first. A settled working agent closes when its turn ends. The thread stays in
+  the list as closed (`settled · closed`), kept in the mod's own store; snoozing it, pinning it
+  or marking it unread changes how it is kept, and unsettling, waking or opening it starts a
+  tab in its space (or another on the same machine) running `claude … --resume <id>` or
+  `codex … resume <id>` with the options it was started with, never its first prompt. An agent
+  started with an option the list can't carry over is treated as having no session, so it never
+  comes back with other permissions. Settling an agent with no session to resume (Pi, OpenCode,
+  Codex with its app-server) asks first: `y` closes it for good, `n` settles it and keeps it
+  running with its tab put away (`tab.settle`). A reopened thread is a new agent, so it does
+  not keep its pin, and the reopen can't be undone. Closed threads are forgotten after 30 days
+  untouched unless pinned. The MCP server sees only open threads, and its `settle` puts the tab
+  away without closing it.
+- **Snooze puts the thread's tab away** with the app's own `tab.settle`; the agent keeps
+  running. The shipped tab bar still lists a put-away tab; `tab.next` and `tab.prev` skip it.
 - **The app brings a put-away tab back** by itself when its agent finishes or blocks. For a
   settled thread that is the rule anyway. A snoozed one wakes early only if it blocked or you
   went to it: one that just finished is put away again, within five seconds.
 - **It is by tab.** Two agents split in one tab are put away and brought back together. Going
   to either wakes a snooze, and the tab is not put away again while the other needs you.
-  While the other is blocked the tab is not put away at all: settle is refused (`can't
-  settle: another agent in this tab is blocked`), and a snooze or a queued settle waits for
+  While the other is blocked the tab is not put away at all: settling one that would stay
+  open is refused (`can't settle: another agent in this tab is blocked`; one that can be
+  resumed closes its own pane and leaves the tab), and a snooze or a queued settle waits for
   it. An undo then puts back the rest and leaves the tab out.
 - **A blocked agent is not left put away**, in whatever way its tab got there, unless you
   snoozed it as it stood; that one comes back when it asks again. Over MCP, `settle` is
@@ -527,6 +546,7 @@ programs can read and change it (`hc get t7 --json`, `hc label t7 triage.unread=
 | Settles when done | The label `triage.settle=1` |
 | Read | The app's `herdr.seen`: the agent's turn you have seen. A later turn that finished shows as done |
 | Pinned | The app's pin (`terminal.pin`, label `herdr.pinned`) |
+| Closed | The mod's own store (`localStorage` key `triage.shelf` in `~/.config/herdr-app/data/triage/`): the resume command, space, folder and the state above, for a thread whose pane was closed |
 
 ### MCP server
 
