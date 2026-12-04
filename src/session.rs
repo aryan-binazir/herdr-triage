@@ -528,7 +528,7 @@ impl Session {
                 }
                 None => Ok(()),
             }
-            .and_then(|()| herdr.run_command(&pane, &shell_command(launch.argv)));
+            .and_then(|()| herdr.run_command(&pane, &shell_command(&state.reopen_command(plan))));
             if let Err(error) = launched {
                 let _ = herdr.close_pane(&pane);
                 return Err(error);
@@ -586,11 +586,9 @@ fn sync_locked<R>(
             agent.launch_argv = launch_argv(held.herdr, agent);
         }
     }
-    // Pane ids are reused across Herdr servers.
     if held.herdr.server_generation() != generation {
-        for agent in &mut observed {
-            agent.launch_argv = None;
-        }
+        let restarted = io::Error::other("herdr restarted while it was being read");
+        return (Reconciled::default(), Err(restarted));
     }
     let now = held.now();
     let reconciled = state.reconcile(&generation, &observed, now);
@@ -676,7 +674,7 @@ fn observe(agent: &Agent, workspaces: &[Workspace]) -> Observed {
     }
 }
 
-/// The agent's [`launch_options`], empty when they can't be carried over. `None` when Herdr
+/// The agent's [`triage::launch_options`], empty when they can't be carried over. `None` when Herdr
 /// can't say which process is the agent's, to ask again on the next sync.
 fn launch_argv(herdr: &mut Herdr, agent: &Observed) -> Option<Vec<String>> {
     let program = agent.thread.agent.as_deref()?;
@@ -1259,13 +1257,13 @@ mod tests {
         assert_eq!(fake.take("pane.process_info").len(), 2, "then read once");
 
         let resumed = resumed_with(&fake, &mut session, KEY);
-        assert_eq!(resumed, "claude --model opus --resume id-w1:p1");
+        assert_eq!(resumed, "command claude --model opus --resume id-w1:p1");
         let mut back = resumable_agent("w1:p91", "idle", 1);
         back["agent_session"]["value"] = json!("id-w1:p1");
         back["started_as"] = json!(["claude", "--model", "sonnet", "--resume", "id-w1:p1"]);
         fake.agents.lock().unwrap().push(back);
         let resumed = resumed_with(&fake, &mut session, KEY);
-        assert_eq!(resumed, "claude --model sonnet --resume id-w1:p1");
+        assert_eq!(resumed, "command claude --model sonnet --resume id-w1:p1");
     }
 
     fn reopen_overtaken(

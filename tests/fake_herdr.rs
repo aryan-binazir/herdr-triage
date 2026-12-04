@@ -1441,7 +1441,7 @@ fn an_mcp_client_reopens_a_thread_with_the_options_its_agent_was_started_with() 
     );
     assert_eq!(
         herdr.take("pane.send_input")[0]["text"],
-        "codex -m gpt --sandbox workspace-write resume id-1"
+        "command codex -m gpt --sandbox workspace-write resume id-1"
     );
 }
 

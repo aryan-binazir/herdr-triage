@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -44,7 +45,7 @@ CREATE TABLE IF NOT EXISTS threads (
 );
 -- Apart from `threads`, which binaries from before it rewrite whole.
 CREATE TABLE IF NOT EXISTS seq_changes (key TEXT PRIMARY KEY, at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS launch_argv (key TEXT PRIMARY KEY, argv TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS launch_argv (key TEXT PRIMARY KEY, argv TEXT NOT NULL, terminal TEXT);
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
@@ -162,6 +163,11 @@ impl Store {
         if version < SCHEMA_VERSION {
             connection.execute_batch(SCHEMA).map_err(broken)?;
             add_missing_columns(&connection).map_err(broken)?;
+            // Options an agent was started with can carry settings meant for its user only.
+            fs::set_permissions(
+                self.dir.join("triage.sqlite3"),
+                fs::Permissions::from_mode(0o600),
+            )?;
             connection
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(broken)?;
@@ -332,6 +338,7 @@ fn load(tx: &Transaction) -> rusqlite::Result<State> {
             close_requested: row.get(28)?,
             seq_changed_at: None,
             launch_argv: None,
+            launch_terminal: None,
         };
         Ok((row.get::<_, String>(0)?, record))
     })?;
@@ -515,12 +522,13 @@ fn save_seq_changes(tx: &Transaction, state: &State, before: &State) -> rusqlite
 }
 
 fn load_launch_argv(tx: &Transaction, state: &mut State) -> rusqlite::Result<()> {
-    let mut launches = tx.prepare("SELECT key, argv FROM launch_argv")?;
-    let rows = launches.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let mut launches = tx.prepare("SELECT key, argv, terminal FROM launch_argv")?;
+    let rows = launches.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
     for row in rows {
-        let (key, argv): (String, String) = row?;
+        let (key, argv, terminal): (String, String, Option<String>) = row?;
         if let Some(record) = state.records.get_mut(&key) {
             record.launch_argv = serde_json::from_str(&argv).ok();
+            record.launch_terminal = terminal.filter(|_| record.launch_argv.is_some());
         }
     }
     Ok(())
@@ -531,16 +539,18 @@ fn save_launch_argv(tx: &Transaction, state: &State, before: &State) -> rusqlite
         "DELETE FROM launch_argv WHERE key NOT IN (SELECT key FROM threads)",
         [],
     )?;
-    let mut keep = tx.prepare("INSERT OR REPLACE INTO launch_argv VALUES (?1, ?2)")?;
+    let mut keep = tx.prepare("INSERT OR REPLACE INTO launch_argv VALUES (?1, ?2, ?3)")?;
     let mut forget = tx.prepare("DELETE FROM launch_argv WHERE key = ?1")?;
+    let launch = |r: &Record| (r.launch_argv.clone(), r.launch_terminal.clone());
     for (key, r) in &state.records {
-        let was = before.records.get(key).and_then(|b| b.launch_argv.as_ref());
+        if before.records.get(key).map(launch) == Some(launch(r)) {
+            continue;
+        }
         match &r.launch_argv {
-            argv if argv.as_ref() == was => {}
             Some(argv) => {
                 let json = serde_json::to_string(argv)
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
-                keep.execute(params![key, json])?;
+                keep.execute(params![key, json, r.launch_terminal])?;
             }
             None => drop(forget.execute([key])?),
         }
@@ -608,6 +618,7 @@ mod tests {
             settle_requested: Some("term-7".into()),
             close_requested: Some("term-8".into()),
             launch_argv: Some(vec!["codex".into(), "-m".into(), "gpt".into()]),
+            launch_terminal: Some("term-7".into()),
         }
     }
 
@@ -801,6 +812,7 @@ mod tests {
         let store = Store::at(dir.path().to_owned());
         let before = Record {
             launch_argv: None,
+            launch_terminal: None,
             ..record()
         };
         store
@@ -809,11 +821,18 @@ mod tests {
         let db = Connection::open(dir.path().join("triage.sqlite3")).unwrap();
         db.execute_batch("DROP TABLE launch_argv").unwrap();
         db.pragma_update(None, "user_version", 9).unwrap();
+        fs::set_permissions(
+            dir.path().join("triage.sqlite3"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
 
         let loaded = store.transact(|s| s.records["k"].clone()).unwrap();
         assert_eq!(loaded, before, "a thread from before has none");
+        let mode = fs::metadata(dir.path().join("triage.sqlite3")).unwrap();
+        assert_eq!(mode.permissions().mode() & 0o777, 0o600);
         store
-            .transact(|s| s.records.get_mut("k").unwrap().launch_argv = record().launch_argv)
+            .transact(|s| s.records.insert("k".into(), record()))
             .unwrap();
 
         db.execute_batch("UPDATE threads SET title = 'renamed by an older binary'")
@@ -831,7 +850,8 @@ mod tests {
         ))
         .unwrap();
         let loaded = store.transact(|s| s.records["k"].clone()).unwrap();
-        assert_eq!(loaded.launch_argv, record().launch_argv);
+        let kept = (loaded.launch_argv, loaded.launch_terminal);
+        assert_eq!(kept, (record().launch_argv, record().launch_terminal));
         assert_eq!(loaded.title.as_deref(), Some("renamed by an older binary"));
 
         store.transact(|s| s.records.remove("k")).unwrap();
@@ -877,6 +897,7 @@ mod tests {
         let from_v0_2_6 = Record {
             seq_changed_at: None,
             launch_argv: None,
+            launch_terminal: None,
             ..record()
         };
         assert_eq!(

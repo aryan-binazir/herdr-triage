@@ -264,6 +264,9 @@ pub struct Record {
     /// until they are read, empty when they can't be carried over.
     #[serde(default)]
     pub launch_argv: Option<Vec<String>>,
+    /// The terminal `launch_argv` was read in, until the agent there is seen to have exited.
+    #[serde(default)]
+    pub launch_terminal: Option<String>,
 }
 
 fn live_by_default() -> bool {
@@ -309,19 +312,25 @@ impl Record {
         })
     }
 
-    /// Options read from another process are not this one's.
-    fn note_launch(&mut self, agent: &Observed, generation: &str) {
-        if agent.launch_argv.is_some() || !self.runs_in(agent, generation) {
-            self.launch_argv.clone_from(&agent.launch_argv);
-        }
-    }
-
-    /// Whether `agent` is, as far as a sync can tell, the process this thread was last seen in.
-    fn runs_in(&self, agent: &Observed, generation: &str) -> bool {
-        self.live
+    /// Whether the options kept were read from the process `agent` is, as far as a sync can
+    /// tell.
+    fn launched_as_kept(&self, agent: &Observed, generation: &str) -> bool {
+        self.launch_argv.is_some()
+            && self.launch_terminal.as_deref() == Some(agent.terminal_id.as_str())
             && self.missing_since.is_none()
             && self.generation == generation
             && self.thread.agent == agent.thread.agent
+    }
+
+    /// Options read from another process are not this one's.
+    fn note_launch(&mut self, agent: &Observed, generation: &str) {
+        if agent.launch_argv.is_some() {
+            self.launch_argv.clone_from(&agent.launch_argv);
+            self.launch_terminal = Some(agent.terminal_id.clone());
+        } else if !self.launched_as_kept(agent, generation) {
+            self.launch_argv = None;
+            self.launch_terminal = None;
+        }
     }
 
     fn label(&self) -> &str {
@@ -451,6 +460,7 @@ impl Record {
         self.live = false;
         self.ended = true;
         self.missing_since = None;
+        self.launch_terminal = None;
     }
 }
 
@@ -1167,8 +1177,7 @@ impl State {
             .into_iter()
             .flatten()
             .find_map(|key| self.records.get(key));
-        let known = |r: &Record| r.launch_argv.is_some() && r.runs_in(agent, generation);
-        carried && !record.is_some_and(known)
+        carried && !record.is_some_and(|r| r.launched_as_kept(agent, generation))
     }
 
     fn settle_landed(&mut self, key: &str) {
@@ -1201,10 +1210,15 @@ impl State {
                 .map(|(key, _)| key.clone())
         };
         if let Some(reopened) = reopened_here() {
-            if let Some(provisional) = &agent.pre_session_key {
-                self.records.remove(provisional);
-            }
+            let provisional = agent.pre_session_key.as_ref();
+            let provisional = provisional.and_then(|key| self.records.remove(key));
             self.rekey(&reopened, &agent.key);
+            if let (Some(seen), Some(record)) = (provisional, self.records.get_mut(&agent.key))
+                && seen.launched_as_kept(agent, generation)
+            {
+                record.launch_argv = seen.launch_argv;
+                record.launch_terminal = seen.launch_terminal;
+            }
             return;
         }
         if let Some(previous) = &agent.pre_session_key
@@ -1239,6 +1253,20 @@ impl State {
             record.reopen_at = Some(now);
             record.reopen_generation = Some(generation.to_owned());
         }
+    }
+
+    /// The words a planned reopen types into a shell, as the thread's record has them now.
+    /// Options kept from a running agent are all the program received, so a shell alias for
+    /// it must not add its own again.
+    pub fn reopen_command(&self, plan: &ReopenPlan) -> Vec<String> {
+        let record = self.records.get(&plan.key);
+        let Some(argv) = record.and_then(Record::resume_argv) else {
+            return plan.argv.clone();
+        };
+        let kept = record.and_then(|r| r.launch_argv.as_deref());
+        let aliased = matches!(kept, Some([program, _, ..]) if !program.contains('/'));
+        let unaliased = aliased.then(|| "command".to_owned());
+        unaliased.into_iter().chain(argv).collect()
     }
 
     pub fn mark_left_if_elsewhere(&mut self, key: &str, agents: &[Observed]) {
@@ -4217,6 +4245,43 @@ mod tests {
             state.records["a2"].pinned,
             "the reopened thread's pin carries over"
         );
+    }
+
+    #[test]
+    fn options_read_before_a_reopened_session_reports_its_id_stay_with_its_thread() {
+        let read = Some(vec!["claude".to_owned(), "--model".into(), "opus".into()]);
+        let a = resumable("a", Status::Idle, 1);
+        let mut state = State::default();
+        closed_settled(&mut state, &a);
+        let plan = reopen(&mut state, "a", NOW + 20);
+        state.report_reopen(&plan, "pane-new", GEN, NOW + 20);
+        let mut terminal_first = Observed {
+            pane_id: "pane-new".into(),
+            launch_argv: read.clone(),
+            ..agent("terminal:t9", Status::Idle, 1)
+        };
+        terminal_first.thread.agent = Some("claude".into());
+        state.reconcile(GEN, std::slice::from_ref(&terminal_first), NOW + 21);
+        let with_session = Observed {
+            pane_id: "pane-new".into(),
+            terminal_id: terminal_first.terminal_id.clone(),
+            pre_session_key: Some("terminal:t9".into()),
+            ..resumable("a2", Status::Idle, 2)
+        };
+        assert!(!state.wants_launch_argv(&with_session, GEN));
+        state.reconcile(GEN, std::slice::from_ref(&with_session), NOW + 22);
+        assert_eq!(state.records["a2"].launch_argv, read);
+
+        let elsewhere = Observed {
+            terminal_id: "term-other".into(),
+            ..with_session
+        };
+        assert!(
+            state.wants_launch_argv(&elsewhere, GEN),
+            "the session runs in another terminal"
+        );
+        state.reconcile(GEN, std::slice::from_ref(&elsewhere), NOW + 23);
+        assert_eq!(state.records["a2"].launch_argv, None);
     }
 
     #[test]

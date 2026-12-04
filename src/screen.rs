@@ -423,7 +423,7 @@ mod tests {
         assert!(matches!(screen.key(enter), Some(Leave::Close)));
         assert_eq!(
             fake.take("pane.send_input")[0]["text"],
-            "claude --permission-mode plan --resume id-p1"
+            "command claude --permission-mode plan --resume id-p1"
         );
     }
 
