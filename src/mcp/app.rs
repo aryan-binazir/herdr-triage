@@ -70,7 +70,6 @@ pub struct Call<'a> {
     config: &'a Config,
     config_file: Option<&'a PathBuf>,
     caller: String,
-    /// When the launch this call runs has to have answered.
     deadline: Option<Instant>,
 }
 
@@ -591,7 +590,6 @@ impl Thread<'_> {
 
 const GIT_PATIENCE: Duration = Duration::from_secs(120);
 
-/// How long Git gets: none once the launch that runs it is out of time.
 fn git_patience(until: Option<Instant>) -> Option<Duration> {
     let Some(until) = until else {
         return Some(GIT_PATIENCE);
