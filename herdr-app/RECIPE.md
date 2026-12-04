@@ -81,9 +81,12 @@ the agent runs on. It makes no other network requests.
   it first.
 - A `next` command goes to the thread that needs the person most, skipping parked
   threads and the one they are on.
-- Rows are two lines, as the shipped Agents list draws them: where it is (space, tab),
-  then the agent, its state in the status color, and `woke` or `unread`. Snoozed rows show
-  the time they come back; pinned rows a pin.
+- Rows are two lines. First where it is: the machine, if another, and the space. Then the
+  agent's icon, the thread's name (its tab or the agent's own title) and its state in the
+  status color, or `woke` or `unread`. The agent's name is there too when it has no icon,
+  and stands in for a thread with no name. The space, the thread's name and `· settles
+  when done` after the state truncate; the state does not. Snoozed rows
+  show the time they come back; pinned rows a pin.
 - Settling closes the agent's pane when it can be resumed: Claude Code's session is
   `sessionId` in `sessions/<pid>.json` (its config folder, `CLAUDE_CONFIG_DIR` or
   `~/.claude`), Codex's the UUID of the open `rollout-…jsonl` (`lsof -p <pid>`), with the pid
