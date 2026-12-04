@@ -537,6 +537,7 @@ export class AgentList {
     const shown = display(thread, now);
     const machine = thread.closed ? thread.machine : machineOf(a.address);
     const pic = appIcon(a.program, 12, t);
+    const harness = a.program?.name ?? a.app ?? "agent";
     const note = shown === "woke" || shown === "unread";
     const helperStatus = members.reduce((top, kid) => urgency(kid.status) > urgency(top) ? kid.status : top, null);
     const parked = word === "settled" || word === "snoozed";
@@ -546,7 +547,7 @@ export class AgentList {
       // With the keyboard in the list, the row under the cursor is the one its keys act on.
       .when(cursor || (a.focused && !keyboard), el => el.bg(t.selected))
       .hover(s => s.bg(t.hover)).cursor_pointer()
-      .tooltip([name, detail, machine].filter(Boolean).join(" · "))
+      .tooltip([name, detail, harness, machine].filter(Boolean).join(" · "))
       .on_hover((over, cx) => {
         if (over) this.hovered = a.address;
         else if (this.hovered === a.address) this.hovered = null;
@@ -558,13 +559,14 @@ export class AgentList {
       .child(div().flex_1().min_w(0)
         .child(h_flex().min_w(0).items_center().gap(5)
           .when(Boolean(machine), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(machine)))
-          .child(div().min_w(0).truncate().text_color(quiet ? t.muted : t.foreground).when(note, el => el.font_semibold()).child(name))
-          .when(Boolean(detail), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${detail}`))))
+          .child(div().min_w(0).truncate().text_color(quiet ? t.muted : t.foreground).when(note, el => el.font_semibold()).child(name)))
         .child(h_flex().min_w(0).mt(2).items_center().gap(6).text_size(11.5)
           .when(Boolean(pic), el => el.child(div().id(`agent-icon-${a.address}`).flex_none().child(pic)
             .when(members.length > 0 && !forced, icon => icon.on_click(toggle))))
-          .when(!thread.queued, el => el.child(div().min_w(0).truncate().text_color(t.muted).child(a.program?.name ?? a.app ?? "agent")))
-          .child(div().min_w(0).truncate().text_color(note ? t.accent : parked || shown === "idle" ? t.dim : t[shown])
+          // The thread's own name takes the harness name's place: the icon and the tooltip still say which it is.
+          .when(detail ? !pic : !thread.queued, el => el.child(div().min_w(0).truncate().text_color(t.muted).child(harness)))
+          .when(Boolean(detail), el => el.child(div().min_w(0).truncate().text_color(t.muted).child(detail)))
+          .child(div().flex_none().text_color(note ? t.accent : parked || shown === "idle" ? t.dim : t[shown])
             .when(!parked && shown !== "idle", el => el.font_semibold()).child(word))))
       .when(members.length > 0, el => el.child(h_flex().id(`helper-fold-${a.address}`).gap(2).flex_none().items_center()
         .text_size(11.5).text_color(folded ? t[helperStatus] ?? t.dim : t.dim)
