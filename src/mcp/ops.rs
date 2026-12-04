@@ -13,7 +13,7 @@ use super::config::{Config, HARNESSES, Selection};
 use crate::herdr::{self, Herdr, Reach, Refused, Repository, Workspace};
 use crate::picker::Item;
 use crate::session::{Outcome, Session};
-use crate::triage::{Action, Display, Park, Want};
+use crate::triage::{Action, Display, Park, Status, Want};
 
 /// Inside the five minutes the README tells Codex to allow (it allows 60 by default).
 pub const LAUNCH_BUDGET: Duration = Duration::from_secs(240);
@@ -229,6 +229,14 @@ impl Threads {
             })
     }
 
+    fn id<'t>(&'t self, item: &'t Item) -> &'t str {
+        let panes_sharing_session_key = self.items.iter().filter(|i| i.row.key == item.row.key);
+        match panes_sharing_session_key.count() {
+            1 => &item.row.key,
+            _ => item.row.first_key(),
+        }
+    }
+
     fn pane(&self, id: &str) -> Result<(&Item, String), Failure> {
         let item = self.find(id)?;
         match item.pane_id.as_deref() {
@@ -382,12 +390,13 @@ fn thread_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_wait",
             title: "Wait for an agent",
-            description: "Wait until an open thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn.",
+            description: "Wait until an open thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn. Pass `threads` in place of `thread` to wait on several: it returns when the first stops, with every one at rest by then under `stopped`, each as a wait on it alone answers (one closed or no longer listed says so in its `next`), and the ids still going under `working`.",
             properties: json!({
                 "thread": thread,
+                "threads": wait_threads(),
                 "timeout_ms": {"type": "integer", "minimum": 0, "description": format!("Default {WAIT_DEFAULT_MS}; kept between 1 and {WAIT_MAX_MS}.")},
             }),
-            required: &["thread"],
+            required: &[],
             read_only: true,
             destructive: false,
             run: Run::Plain(wait_tool),
@@ -424,6 +433,13 @@ fn thread_tools() -> Vec<Tool> {
             run: Run::Plain(organize_tool),
         },
     ]
+}
+
+pub(super) fn wait_threads() -> Value {
+    json!({
+        "type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": WAIT_MAX_THREADS,
+        "description": "Thread ids to wait on together, in place of `thread`: pass one or the other.",
+    })
 }
 
 impl Tool {
@@ -1045,19 +1061,66 @@ fn read_tool(call: &mut Call, arguments: Value) -> Done {
     Ok(result)
 }
 
-fn wait_tool(call: &mut Call, arguments: Value) -> Done {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Args {
-        thread: String,
-        timeout_ms: Option<u64>,
+pub(super) const WAIT_MAX_THREADS: usize = 20;
+
+pub(super) enum Awaited {
+    One(String),
+    Many(Vec<String>),
+}
+
+pub(super) struct WaitArgs {
+    pub awaited: Awaited,
+    pub timeout_ms: u64,
+}
+
+impl WaitArgs {
+    pub(super) fn decode(arguments: Value) -> Result<Self, Failure> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            thread: Option<String>,
+            threads: Option<Vec<String>>,
+            timeout_ms: Option<u64>,
+        }
+        let refused = |why: &str| Err(Failure::new("invalid_arguments", why));
+        if arguments["thread"].is_null() && arguments.get("thread").is_some()
+            || arguments["threads"].is_null() && arguments.get("threads").is_some()
+        {
+            return refused("`thread` and `threads` take an id and a list of ids, not null");
+        }
+        let args: Args = decode(arguments)?;
+        let awaited = match (args.thread, args.threads) {
+            (Some(thread), None) => Awaited::One(thread),
+            (None, Some(threads)) if threads.is_empty() => return refused("`threads` is empty"),
+            (None, Some(threads)) if threads.len() > WAIT_MAX_THREADS => {
+                return Err(Failure::new(
+                    "invalid_arguments",
+                    format!("`threads` takes at most {WAIT_MAX_THREADS} ids"),
+                ));
+            }
+            (None, Some(threads)) => Awaited::Many(threads),
+            (Some(_), Some(_)) => return refused("pass `thread` or `threads`, not both"),
+            (None, None) => return refused("pass `thread`, or `threads` to wait on several"),
+        };
+        let timeout_ms = args
+            .timeout_ms
+            .unwrap_or(WAIT_DEFAULT_MS)
+            .clamp(1, WAIT_MAX_MS);
+        Ok(Self {
+            awaited,
+            timeout_ms,
+        })
     }
-    let args: Args = decode(arguments)?;
-    let (_, pane) = call.threads()?.pane(&args.thread)?;
-    let timeout = args
-        .timeout_ms
-        .unwrap_or(WAIT_DEFAULT_MS)
-        .clamp(1, WAIT_MAX_MS);
+}
+
+fn wait_tool(call: &mut Call, arguments: Value) -> Done {
+    let args = WaitArgs::decode(arguments)?;
+    let timeout = args.timeout_ms;
+    let thread = match args.awaited {
+        Awaited::One(thread) => thread,
+        Awaited::Many(threads) => return wait_for_first(call, &threads, timeout),
+    };
+    let (_, pane) = call.threads()?.pane(&thread)?;
     let params = json!({
         "target": pane, "until": ["idle", "done", "blocked"], "timeout_ms": timeout,
     });
@@ -1073,6 +1136,117 @@ fn wait_tool(call: &mut Call, arguments: Value) -> Done {
     result["timed_out"] = timed_out.into();
     result["next"] = after_wait(timed_out, item.row.display == Display::Blocked).into();
     Ok(result)
+}
+
+fn at_rest(status: Status) -> bool {
+    matches!(status, Status::Idle | Status::Done | Status::Blocked)
+}
+
+/// Herdr waits on one agent at a time, so several are watched in its one list of them all.
+fn wait_for_first(call: &mut Call, ids: &[String], timeout_ms: u64) -> Done {
+    let until = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut threads = call.threads()?;
+    let mut awaited: Vec<(String, String)> = Vec::new();
+    for id in ids {
+        let row = &threads.find(id)?.row;
+        let terminal = row.first_key();
+        if !awaited.iter().any(|(known, _)| known == terminal) {
+            awaited.push((terminal.to_owned(), row.key.clone()));
+        }
+    }
+    let mut seen_at_rest: Vec<(String, Status)> = Vec::new();
+    loop {
+        let expired = Instant::now() >= until;
+        let (mut stopped, mut working) = (Vec::new(), Vec::new());
+        for (terminal, session_key) in &awaited {
+            let named = threads.items.iter().find(|i| i.row.first_key() == terminal);
+            let closed_under_session_key = || {
+                threads
+                    .items
+                    .iter()
+                    .find(|i| !i.row.live() && i.row.goes_by(session_key))
+            };
+            let Some(item) = named.or_else(closed_under_session_key) else {
+                let session_key_names_another_pane =
+                    threads.items.iter().any(|i| i.row.goes_by(session_key))
+                        || awaited
+                            .iter()
+                            .filter(|(_, other)| other == session_key)
+                            .count()
+                            > 1;
+                let id = if session_key_names_another_pane {
+                    terminal
+                } else {
+                    session_key
+                };
+                stopped.push(stopped_thread(json!({"thread": id, "open": false}), GONE));
+                continue;
+            };
+            let row = &item.row;
+            let stop_the_poll_saw = seen_at_rest.iter().find(|(seen, _)| seen == terminal);
+            let status = match stop_the_poll_saw {
+                Some((_, stop)) if row.live() && !at_rest(row.status) => *stop,
+                _ => row.status,
+            };
+            if row.live() && !at_rest(status) {
+                working.push(threads.id(item).to_owned());
+                continue;
+            }
+            let next = if row.live() {
+                after_wait(false, status == Status::Blocked)
+            } else {
+                CLOSED
+            };
+            let mut entry = stopped_thread(threads.describe(item), next);
+            entry["thread"] = threads.id(item).into();
+            if status != row.status {
+                entry["state"] = serde_json::to_value(status).unwrap_or_default();
+            }
+            stopped.push(entry);
+        }
+        if expired || !stopped.is_empty() {
+            return Ok(waited_for_several(&stopped, &working));
+        }
+        seen_at_rest.clear();
+        while seen_at_rest.is_empty() {
+            let left = until.saturating_duration_since(Instant::now());
+            thread::sleep(POLL.min(left));
+            if Instant::now() >= until {
+                break;
+            }
+            let agents = call.herdr.agents().map_err(|error| call.late(error))?;
+            for (terminal, _) in &awaited {
+                match agents.iter().find(|a| a.terminal_key() == *terminal) {
+                    Some(agent) if !at_rest(agent.agent_status) => {}
+                    Some(agent) => seen_at_rest.push((terminal.clone(), agent.agent_status)),
+                    None => seen_at_rest.push((terminal.clone(), Status::Unknown)),
+                }
+            }
+        }
+        threads = call.threads()?;
+    }
+}
+
+const CLOSED: &str = "Its pane is closed: herdr_organize with action `reopen` brings it back.";
+pub(super) const GONE: &str = "It is no longer listed: herdr_threads shows the threads there are.";
+
+pub(super) fn stopped_thread(mut described: Value, next: &str) -> Value {
+    described["timed_out"] = false.into();
+    described["next"] = next.into();
+    described
+}
+
+pub(super) fn waited_for_several(stopped: &[Value], working: &[String]) -> Value {
+    let timed_out = stopped.is_empty();
+    let next = match (timed_out, working.is_empty()) {
+        (true, _) => after_wait(true, false),
+        (false, true) => "Each stopped thread says what to do next.",
+        (false, false) => {
+            "Each stopped thread says what to do next. herdr_wait again with the `working` ids \
+             for the rest."
+        }
+    };
+    json!({"stopped": stopped, "working": working, "timed_out": timed_out, "next": next})
 }
 
 pub(super) fn after_wait(timed_out: bool, blocked: bool) -> &'static str {
