@@ -40,12 +40,15 @@ command = "ar.triage.next"
 description = "next agent that needs you"
 ```
 
-To show pin and unread marks in the sidebar, add the `$triage` token to your agent rows, for example:
+To show pin and unread marks in the sidebar, add the `$triage` token to your agent rows, and
+`$triage_title` for each thread's title as the picker shows it (your rename if you gave one), for
+example:
 
 ```toml
 [ui.sidebar.agents]
 rows = [
   ["state_icon", "machine", "workspace", "tab"],
+  ["$triage_title"],
   ["agent", { token = "$triage", rules = [
     { contains = "unread", bold = true },
     { contains = "woke", bold = true },
@@ -432,12 +435,13 @@ missing that you turned the server off.
 The plugin owns Herdr's Agents view while it is enabled. It hides snoozed and settled agents and
 counts the snoozed ones in the header (`2 snoozed`); settled ones pile up for 30 days, so they are not
 counted there. The picker lists both. Herdr's sort toggle is
-disabled until the plugin is disabled. Each agent pane gets two tokens:
+disabled until the plugin is disabled. Each agent pane gets three tokens:
 
 | Token | Values |
 | --- | --- |
 | `triage_rank` | `0` pinned, `1` open, `2` snoozed, `3` settled |
 | `triage` | pin icon, `unread`, `woke`, or nothing |
+| `triage_title` | the picker's title: your rename, else the agent's terminal title without its leading brand (`Claude Code`, `codex`, `pi`...); cut to 80 characters; nothing for an untitled thread |
 
 The sidebar only displays triage; act on agents from the picker. Marking a done agent read in the
 picker cannot clear Herdr's own done icon in the sidebar; viewing the agent does.

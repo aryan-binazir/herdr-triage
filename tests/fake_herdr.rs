@@ -83,7 +83,7 @@ fn sync_publishes_rank_tokens_and_installs_the_agents_view() {
     assert_eq!(reports[0]["source"], "plugin:ar.triage");
     assert_eq!(
         reports[0]["tokens"],
-        json!({"triage_rank": "1", "triage": null})
+        json!({"triage_rank": "1", "triage": null, "triage_title": null})
     );
 
     let views = herdr.take("agent.view.set");
@@ -101,6 +101,33 @@ fn sync_publishes_rank_tokens_and_installs_the_agents_view() {
             {"field": "state_change_seq", "order": "desc"}
         ])
     );
+}
+
+#[test]
+fn the_sidebar_title_follows_the_picker_through_a_rename_and_its_undo() {
+    let mut titled = agent("w1:p1", "idle", 3);
+    titled["terminal_title_stripped"] = json!("Claude Code · Tidy the parser");
+    let herdr = FakeHerdr::start(vec![titled, agent("w1:p2", "idle", 4)]);
+    let title = |pane: &str| {
+        let agents = herdr.agents.lock().unwrap();
+        let agent = agents.iter().find(|a| a["pane_id"] == pane).unwrap();
+        agent["tokens"].get("triage_title").cloned()
+    };
+    herdr.run(&["sync"]);
+    assert_eq!(title("w1:p1"), Some(json!("Tidy the parser")));
+    assert_eq!(title("w1:p2"), None, "an untitled thread carries no title");
+
+    let thread = "terminal:t-w1:p1";
+    herdr.mcp_tool(
+        "herdr_organize",
+        &json!({"action": "rename", "thread": thread, "title": "Parser cleanup"}),
+    );
+    herdr.run(&["sync"]);
+    assert_eq!(title("w1:p1"), Some(json!("Parser cleanup")));
+
+    herdr.mcp_tool("herdr_organize", &json!({"action": "undo"}));
+    herdr.run(&["sync"]);
+    assert_eq!(title("w1:p1"), Some(json!("Tidy the parser")));
 }
 
 #[test]
@@ -290,7 +317,7 @@ fn sync_and_next_do_not_depend_on_tabs() {
     );
     assert_eq!(
         requests[2]["params"]["tokens"],
-        json!({"triage_rank": "1", "triage": null})
+        json!({"triage_rank": "1", "triage": null, "triage_title": null})
     );
     let view = requests[3]["params"].clone();
     assert_eq!(view["label"], "triage");

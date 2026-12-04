@@ -13,6 +13,7 @@ const REOPEN_PENDING_SECS: i64 = 60;
 const RESTORE_SETTLE_SECS: i64 = 20;
 const REOPEN_ADOPT_SECS: i64 = 300;
 pub const UNTITLED: &str = "Untitled thread";
+const SIDEBAR_TITLE_CHARS: usize = 80;
 pub const CLOSED_FOR_GOOD: &str = "closed for good: it has no session to resume";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -760,6 +761,21 @@ impl Row {
             .collect::<Vec<_>>()
             .join(" ");
         (!label.is_empty()).then_some(label)
+    }
+
+    /// The picker's title for the sidebar, cut to Herdr's 80-character token cap; `None` when untitled.
+    pub fn sidebar_title(&self) -> Option<String> {
+        let title = self.title.as_deref().unwrap_or(&self.thread.label);
+        if title.is_empty() || (self.title.is_none() && title == UNTITLED) {
+            return None;
+        }
+        Some(match title.char_indices().nth(SIDEBAR_TITLE_CHARS) {
+            Some(_) => {
+                let cut: String = title.chars().take(SIDEBAR_TITLE_CHARS - 1).collect();
+                format!("{}…", cut.trim_end())
+            }
+            None => title.to_owned(),
+        })
     }
 
     pub fn rank(&self) -> Rank {
@@ -3050,6 +3066,25 @@ mod tests {
         }
         state.rename("a", Some("renamed".into()), NOW);
         assert_eq!(summary(&state).as_deref(), Some("rename renamed"));
+    }
+
+    #[test]
+    fn a_sidebar_title_fits_herdrs_80_character_token_cap() {
+        let agents = [resumable("long", Status::Idle, 2)];
+        let mut state = State::default();
+        state.reconcile(GEN, &agents, NOW);
+        let title = |state: &State| state.ordered(&agents).remove(0).sidebar_title();
+        assert_eq!(title(&state).as_deref(), Some("thread long"));
+
+        let long = "é".repeat(79) + " tail";
+        state.rename("long", Some(long), NOW);
+        let cut = title(&state).unwrap();
+        assert_eq!(cut.chars().count(), 80);
+        assert_eq!(cut, "é".repeat(79) + "…");
+
+        let exact = "é".repeat(80);
+        state.rename("long", Some(exact.clone()), NOW);
+        assert_eq!(title(&state), Some(exact));
     }
 
     #[test]
