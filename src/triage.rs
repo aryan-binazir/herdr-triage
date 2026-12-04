@@ -1177,7 +1177,9 @@ impl State {
             .into_iter()
             .flatten()
             .find_map(|key| self.records.get(key));
-        carried && !record.is_some_and(|r| r.launched_as_kept(agent, generation))
+        // A change counter that went back is an agent started again.
+        let same = |r: &Record| r.launched_as_kept(agent, generation) && agent.seq >= r.last_seq;
+        carried && !record.is_some_and(same)
     }
 
     fn settle_landed(&mut self, key: &str) {
@@ -1194,6 +1196,7 @@ impl State {
 
     fn adopt_previous_key(&mut self, agent: &Observed, generation: &str, now: i64) {
         if self.records.contains_key(&agent.key) {
+            self.carry_launch(agent, generation);
             return;
         }
         let reopened_here = || {
@@ -1210,14 +1213,10 @@ impl State {
                 .map(|(key, _)| key.clone())
         };
         if let Some(reopened) = reopened_here() {
-            let provisional = agent.pre_session_key.as_ref();
-            let provisional = provisional.and_then(|key| self.records.remove(key));
             self.rekey(&reopened, &agent.key);
-            if let (Some(seen), Some(record)) = (provisional, self.records.get_mut(&agent.key))
-                && seen.launched_as_kept(agent, generation)
-            {
-                record.launch_argv = seen.launch_argv;
-                record.launch_terminal = seen.launch_terminal;
+            self.carry_launch(agent, generation);
+            if let Some(provisional) = &agent.pre_session_key {
+                self.records.remove(provisional);
             }
             return;
         }
@@ -1225,6 +1224,19 @@ impl State {
             && self.records.contains_key(previous)
         {
             self.rekey(previous, &agent.key);
+        }
+    }
+
+    /// Options read while `agent` was known only by its terminal belong to its thread.
+    fn carry_launch(&mut self, agent: &Observed, generation: &str) {
+        let provisional = agent.pre_session_key.as_ref();
+        let Some(seen) = provisional.and_then(|key| self.records.get(key)) else {
+            return;
+        };
+        let kept = seen.launched_as_kept(agent, generation);
+        let (argv, terminal) = (seen.launch_argv.clone(), seen.launch_terminal.clone());
+        if let (true, Some(record)) = (kept, self.records.get_mut(&agent.key)) {
+            (record.launch_argv, record.launch_terminal) = (argv, terminal);
         }
     }
 
@@ -4272,6 +4284,12 @@ mod tests {
         state.reconcile(GEN, std::slice::from_ref(&with_session), NOW + 22);
         assert_eq!(state.records["a2"].launch_argv, read);
 
+        let started_again = Observed {
+            seq: 1,
+            ..with_session.clone()
+        };
+        assert!(state.wants_launch_argv(&started_again, GEN));
+
         let elsewhere = Observed {
             terminal_id: "term-other".into(),
             ..with_session
@@ -4282,6 +4300,28 @@ mod tests {
         );
         state.reconcile(GEN, std::slice::from_ref(&elsewhere), NOW + 23);
         assert_eq!(state.records["a2"].launch_argv, None);
+    }
+
+    #[test]
+    fn options_read_before_a_session_returns_under_its_own_id_stay_with_its_thread() {
+        let read = Some(vec!["claude".to_owned(), "--model".into(), "sonnet".into()]);
+        let a = resumable("a", Status::Idle, 1);
+        let mut state = State::default();
+        closed_settled(&mut state, &a);
+        let mut terminal_first = Observed {
+            launch_argv: read.clone(),
+            ..agent("terminal:t9", Status::Idle, 1)
+        };
+        terminal_first.thread.agent = Some("claude".into());
+        state.reconcile(GEN, std::slice::from_ref(&terminal_first), NOW + 21);
+        let with_session = Observed {
+            pane_id: terminal_first.pane_id.clone(),
+            terminal_id: terminal_first.terminal_id.clone(),
+            pre_session_key: Some("terminal:t9".into()),
+            ..resumable("a", Status::Idle, 2)
+        };
+        state.reconcile(GEN, std::slice::from_ref(&with_session), NOW + 22);
+        assert_eq!(state.records["a"].launch_argv, read);
     }
 
     #[test]

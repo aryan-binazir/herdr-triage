@@ -136,8 +136,9 @@ and refused. A time that has passed while the prompt was open is refused too:
   `--enable`, `--disable`, `--no-daemon`, `--search`, `--full-auto`,
   `--dangerously-bypass-approvals-and-sandbox` and `--yolo`. With options to keep, the command is
   typed as `command claude …` so a shell alias does not add its own a second time. An agent
-  started with any other option, or one whose command line could not be read, comes back with
-  the bare command. A closed snooze that comes due shows as
+  started with any other option, with a value a shell would not type back as it was (a backslash
+  or control character), or in another directory than its pane's, or one whose command line
+  could not be read, comes back with the bare command. A closed snooze that comes due shows as
   `woke · closed` and waits for you. OpenCode uses its configured server and creates a session if
   the saved ID no longer exists; reopening does not recover deleted conversation history.
   Herdr accepting the launch command does not guarantee that the application starts successfully;

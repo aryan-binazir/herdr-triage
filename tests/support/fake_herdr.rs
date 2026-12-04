@@ -281,7 +281,9 @@ fn agent_api(
         // beside whatever else `foreground` lists.
         "pane.process_info" => {
             let found = agents.iter().find(|a| a["pane_id"] == params["pane_id"]);
-            let process = |argv: &Value| json!({"pid": 4242, "name": "agent", "argv": argv});
+            let cwd = found.map(|a| a.get("started_in").unwrap_or(&a["cwd"]));
+            let process =
+                |argv: &Value| json!({"pid": 4242, "name": "agent", "argv": argv, "cwd": cwd});
             let mut foreground = Vec::new();
             if let Some(agent) = found {
                 let bare = json!([agent["agent"]]);

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use serde_json::{Map, Value};
 
-use crate::herdr::{Agent, Herdr, Tab, Workspace};
+use crate::herdr::{Agent, Herdr, Process, Tab, Workspace};
 use crate::picker::{Item, NewAgent};
 use crate::store::Store;
 use crate::triage::{
@@ -674,19 +674,27 @@ fn observe(agent: &Agent, workspaces: &[Workspace]) -> Observed {
     }
 }
 
-/// The agent's [`triage::launch_options`], empty when they can't be carried over. `None` when Herdr
-/// can't say which process is the agent's, to ask again on the next sync.
+/// The agent's [`triage::launch_options`], empty when they can't be carried over: a reopen
+/// types them into a shell in the thread's directory, so not ones a shell may read differently
+/// or a process started elsewhere. `None` when Herdr can't say which process is the agent's,
+/// to ask again on the next sync.
 fn launch_argv(herdr: &mut Herdr, agent: &Observed) -> Option<Vec<String>> {
     let program = agent.thread.agent.as_deref()?;
-    let runs_it = |argv: &Vec<String>| {
-        let started = argv.first().map(Path::new).and_then(Path::file_name);
-        started.is_some_and(|name| name == program)
+    let runs_it = |process: &Process| {
+        let started = process.argv.as_ref().and_then(|argv| argv.first());
+        started.is_some_and(|path| Path::new(path).file_name() == Some(program.as_ref()))
     };
-    let mut foreground = herdr.foreground_argvs(&agent.pane_id).ok()?;
+    let mut foreground = herdr.foreground(&agent.pane_id).ok()?;
     foreground.retain(runs_it);
     foreground.dedup();
-    let [argv] = &foreground[..] else { return None };
-    Some(triage::launch_options(program, argv).unwrap_or_default())
+    let [process] = &foreground[..] else {
+        return None;
+    };
+    let elsewhere = process.cwd.is_some() && process.cwd != agent.thread.cwd;
+    let typed_as_is = |word: &String| !word.contains(|c: char| c == '\\' || c.is_control());
+    let options = triage::launch_options(program, process.argv.as_ref()?)
+        .filter(|options| !elsewhere && options.iter().all(typed_as_is));
+    Some(options.unwrap_or_default())
 }
 
 fn publish(herdr: &mut Herdr, agents: &[Agent], rows: &[Row], now: i64) -> io::Result<()> {
@@ -1230,6 +1238,19 @@ mod tests {
         let (mut session, _) = connect(&fake);
         let resumed = resumed_with(&fake, &mut session, KEY);
         assert_eq!(resumed, "claude --resume id-w1:p1", "two it could be");
+
+        let fake = two_resumable_agents();
+        started_as(&fake, "w1:p1", &["claude", "--settings", "s.json"]);
+        fake.agents.lock().unwrap()[0]["started_in"] = json!("/elsewhere");
+        let (mut session, _) = connect(&fake);
+        let resumed = resumed_with(&fake, &mut session, KEY);
+        assert_eq!(resumed, "claude --resume id-w1:p1", "started elsewhere");
+
+        let fake = two_resumable_agents();
+        started_as(&fake, "w1:p1", &["claude", "--settings", r"a\b"]);
+        let (mut session, _) = connect(&fake);
+        let resumed = resumed_with(&fake, &mut session, KEY);
+        assert_eq!(resumed, "claude --resume id-w1:p1", "not typed as is");
 
         let fake = opencode_and_claude();
         started_as(&fake, "w1:p1", &["opencode", "--model", "opus"]);
