@@ -655,20 +655,14 @@ fn publish(herdr: &mut Herdr, agents: &[Agent], rows: &[Row], now: i64) -> io::R
         let agent = &agents[index];
         let rank = row.rank().token().to_owned();
         let label = row.sidebar_label(&pin_icon, now, &Local);
-        let title = row.sidebar_title();
         if agent.tokens.get("triage_rank") == Some(&rank)
             && agent.tokens.get("triage") == label.as_ref()
-            && agent.tokens.get("triage_title") == title.as_ref()
         {
             continue;
         }
         let mut tokens = Map::new();
         tokens.insert("triage_rank".into(), Value::String(rank));
         tokens.insert("triage".into(), label.map_or(Value::Null, Value::String));
-        tokens.insert(
-            "triage_title".into(),
-            title.map_or(Value::Null, Value::String),
-        );
         // A pane can close between the snapshot and here; the others still need their tokens.
         if let Err(error) = herdr.report_tokens(&agent.pane_id, &tokens) {
             failure.get_or_insert(error);
@@ -925,7 +919,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             methods(&fake),
-            [&read[..], &["tab.list", report, view_set]].concat()
+            [&read[..], &["tab.list", view_set]].concat()
         );
 
         session.toggle_section(Section::Working).unwrap();
