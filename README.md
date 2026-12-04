@@ -576,11 +576,16 @@ and writes the state above, so the list and the server agree. What changes:
 
 - A thread's id is its terminal (`t7`).
 - `herdr_launch` makes the worktree itself, under the app's `worktrees.directory`, and opens it
-  as a new space named by `label` (left out: the branch). It then waits up to 40 seconds for the
+  as a new space named by `label` (left out: the branch). A new branch starts from `base`, or
+  from `worktree.base`, or with neither from where the repository's own checkout is, whichever
+  of its checkouts the app has open. It then waits up to 40 seconds for the
   agent to come up and types the first message, as `herdr_send` would. An agent that comes up
   at a dialog is not sent it (`ready: false`), nor is one still in a turn of its own after
   those 40 seconds (`ready: true, sent: false`); one that never comes up fails the launch
-  with what its terminal shows, and the worktree stays. A client started outside a Herdr terminal
+  with what its terminal shows, and the worktree stays. A launch takes at most four minutes, as
+  in the terminal: past that it fails with `launch_timeout`, naming the worktree, branch and
+  thread it made (`agent_prompt_stalled` when the first message was being typed, which may have
+  gone in). A client started outside a Herdr terminal
   has to pass `project`, and a space on another machine takes no launch.
 - `herdr_organize` has no `reopen`, `undo` or `forget`, and its `rename` names the tab. As in
   the plugin, it refuses to settle a working or blocked agent and to mark one unread, and an

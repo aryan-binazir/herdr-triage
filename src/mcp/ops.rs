@@ -305,7 +305,7 @@ pub enum Run {
     Plain(fn(&mut Call, Value) -> Done),
     Launch(fn(&mut Call, &LaunchArgs, Duration) -> Done),
     App(fn(&app::Call, Value) -> Done),
-    AppLaunch(fn(&app::Call, &LaunchArgs) -> Done),
+    AppLaunch(fn(&mut app::Call, &LaunchArgs, Duration) -> Done),
 }
 
 pub fn tools() -> Vec<Tool> {
@@ -823,7 +823,7 @@ fn in_time(deadline: Instant) -> Result<(), Failure> {
     Err(out_of_time())
 }
 
-fn out_of_time() -> Failure {
+pub(super) fn out_of_time() -> Failure {
     Failure::new(
         "launch_timeout",
         "the launch ran out of time before its next step",

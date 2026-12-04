@@ -2,6 +2,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,8 +14,8 @@ use super::config::{Config, HARNESSES};
 use super::ops::{
     Awaited, Done, Failure, GONE, LIST_DEFAULT, LaunchArgs, READ_DEFAULT_CHARS, READ_DEFAULT_LINES,
     READ_MAX_CHARS, READ_MAX_LINES, Run, SENT, Tool, WAIT_DEFAULT_MS, WAIT_MAX_MS, WaitArgs,
-    after_launch, after_wait, capabilities, decode, one_line, rfc3339, selection_json, slug,
-    snooze_until, stopped_thread, suffix, typeable, wait_threads, waited_for_several,
+    after_launch, after_wait, capabilities, decode, one_line, out_of_time, rfc3339, selection_json,
+    slug, snooze_until, stopped_thread, suffix, typeable, wait_threads, waited_for_several,
 };
 use crate::herdr::compact_screen;
 
@@ -69,6 +70,8 @@ pub struct Call<'a> {
     config: &'a Config,
     config_file: Option<&'a PathBuf>,
     caller: String,
+    /// When the launch this call runs has to have answered.
+    deadline: Option<Instant>,
 }
 
 impl<'a> Call<'a> {
@@ -88,19 +91,33 @@ impl<'a> Call<'a> {
             config,
             config_file: env.config.as_ref(),
             caller,
+            deadline: None,
         })
     }
 }
 
 /// Reads a pipe as it is written: a program that fills one nobody reads never ends.
-fn all(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
+fn all(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (said, heard) = mpsc::channel();
     thread::spawn(move || {
-        let mut said = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut said);
+        let Some(mut pipe) = pipe else { return };
+        let mut chunk = [0; 8192];
+        while let Ok(read @ 1..) = pipe.read(&mut chunk) {
+            if said.send(chunk[..read].to_vec()).is_err() {
+                break;
+            }
         }
-        said
-    })
+    });
+    heard
+}
+
+/// What a pipe said by `until`: something the program started can hold it open after it ends.
+fn said_by(pipe: &mpsc::Receiver<Vec<u8>>, until: Instant) -> Vec<u8> {
+    let mut said = Vec::new();
+    while let Ok(chunk) = pipe.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        said.extend(chunk);
+    }
+    said
 }
 
 /// A program's output, or `TimedOut` once it has had `patience` and been killed.
@@ -123,10 +140,11 @@ fn output(mut command: Command, patience: Duration) -> io::Result<Output> {
         }
         thread::sleep(Duration::from_millis(2));
     };
+    let until = asked + patience;
     Ok(Output {
         status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout: said_by(&stdout, until),
+        stderr: said_by(&stderr, until),
     })
 }
 
@@ -158,12 +176,44 @@ fn complaint(output: &Output) -> String {
 }
 
 impl Call<'_> {
+    /// How much of `patience` a step gets: all of it, or what its launch has left.
+    fn left(&self, patience: Duration) -> Result<Duration, Failure> {
+        let Some(deadline) = self.deadline else {
+            return Ok(patience);
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(out_of_time());
+        }
+        Ok(patience.min(left))
+    }
+
+    fn run(
+        &self,
+        program: &Path,
+        args: &[&str],
+        patience: Duration,
+    ) -> Result<(Output, Value), Failure> {
+        let within = self.left(patience)?;
+        run(program, args, within).map_err(|failure| {
+            if within == patience || self.left(patience).is_ok() {
+                return failure;
+            }
+            let (program, asked) = (program.display(), args.first().copied());
+            let asked = asked.unwrap_or_default();
+            Failure::new(
+                "launch_timeout",
+                format!("the launch ran out of time waiting for `{program} {asked}`"),
+            )
+        })
+    }
+
     fn hc(&self, args: &[&str]) -> Done {
         self.hc_within(args, self.app.patience)
     }
 
     fn hc_within(&self, args: &[&str], patience: Duration) -> Done {
-        let (output, said) = run(&self.app.hc, args, patience)?;
+        let (output, said) = self.run(&self.app.hc, args, patience)?;
         let refused: Value = serde_json::from_slice(&output.stderr).unwrap_or_default();
         let error = &refused["error"];
         if let Some(kind) = error["kind"].as_str() {
@@ -185,7 +235,7 @@ impl Call<'_> {
     }
 
     fn herdr_app(&self, args: &[&str]) -> Done {
-        let (output, said) = run(&self.app.herdr_app, args, self.app.patience)?;
+        let (output, said) = self.run(&self.app.herdr_app, args, self.app.patience)?;
         if output.status.success() {
             return Ok(said);
         }
@@ -254,11 +304,16 @@ impl Call<'_> {
 
     fn listing(&self) -> Result<Listing, Failure> {
         let listed = self.herdr_app(&["ls"])?;
-        serde_json::from_value(listed).map_err(|error| {
+        let listing: Result<Listing, _> = serde_json::from_value(listed);
+        let listing = listing.map_err(|error| {
             Failure::new(
                 "herdr_unavailable",
                 format!("`herdr-app ls` answered something else than its spaces: {error}"),
             )
+        })?;
+        Ok(Listing {
+            until: self.deadline,
+            ..listing
         })
     }
 
@@ -316,6 +371,9 @@ impl Call<'_> {
 struct Listing {
     #[serde(default)]
     spaces: Vec<Space>,
+    /// When the launch that asked for it has to have answered: Git is given no longer.
+    #[serde(skip)]
+    until: Option<Instant>,
 }
 
 #[derive(Deserialize)]
@@ -533,10 +591,19 @@ impl Thread<'_> {
 
 const GIT_PATIENCE: Duration = Duration::from_secs(120);
 
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
+/// How long Git gets: none once the launch that runs it is out of time.
+fn git_patience(until: Option<Instant>) -> Option<Duration> {
+    let Some(until) = until else {
+        return Some(GIT_PATIENCE);
+    };
+    let left = until.saturating_duration_since(Instant::now());
+    (!left.is_zero()).then_some(left.min(GIT_PATIENCE))
+}
+
+fn git(dir: &Path, args: &[&str], until: Option<Instant>) -> Option<String> {
     let mut git = Command::new("git");
     git.arg("-C").arg(dir).args(args);
-    let ran = output(git, GIT_PATIENCE).ok()?;
+    let ran = output(git, git_patience(until)?).ok()?;
     let said = String::from_utf8_lossy(&ran.stdout).into_owned();
     ran.status.success().then_some(said)
 }
@@ -546,7 +613,7 @@ struct Checkout {
     linked: bool,
 }
 
-fn checkout(folder: &Path) -> Option<Checkout> {
+fn checkout(folder: &Path, until: Option<Instant>) -> Option<Checkout> {
     if !folder.is_absolute() {
         return None;
     }
@@ -556,7 +623,7 @@ fn checkout(folder: &Path) -> Option<Checkout> {
         "--git-common-dir",
         "--git-dir",
     ];
-    let said = git(folder, &asked)?;
+    let said = git(folder, &asked, until)?;
     let mut dirs = said.lines().map(fs::canonicalize);
     let common = dirs.next()?.ok()?;
     let own = dirs.next()?.ok()?;
@@ -615,7 +682,7 @@ fn projects(listing: &Listing) -> Vec<Project<'_>> {
     let mut projects: Vec<Project> = Vec::new();
     for space in &listing.spaces {
         let here = space.folder.as_deref().filter(|_| space.machine.is_none());
-        let checkout = checkout(Path::new(here.unwrap_or_default()));
+        let checkout = checkout(Path::new(here.unwrap_or_default()), listing.until);
         let project = match &checkout {
             Some(checkout) => Project::of_repository(&checkout.common),
             None => Project {
@@ -649,7 +716,7 @@ fn find_project<'l>(
     if let Some(at) = by_id {
         return Ok(all.swap_remove(at));
     }
-    if let Some(checkout) = checkout(Path::new(query)) {
+    if let Some(checkout) = checkout(Path::new(query), listing.until) {
         let open = all.iter().position(|open| open.key == checkout.common);
         return match open {
             Some(at) => Ok(all.swap_remove(at)),
@@ -937,13 +1004,18 @@ fn launch_project<'l>(
     Ok((project, checkout))
 }
 
-fn launch_tool(call: &Call, args: &LaunchArgs) -> Done {
+fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done {
+    call.deadline = Some(Instant::now() + budget);
+    let call = &*call;
     let message = args
         .message
         .as_deref()
         .filter(|text| !text.trim().is_empty());
     let listing = call.listing()?;
-    let (project, checkout) = launch_project(call, &listing, args.project.as_deref())?;
+    let found = launch_project(call, &listing, args.project.as_deref());
+    // Git cut off at the deadline looks like a folder that is no repository.
+    call.left(GIT_PATIENCE)?;
+    let (project, checkout) = found?;
     let config = call.config;
     let selection = config.select(
         &project.names(),
@@ -980,12 +1052,8 @@ fn launch_tool(call: &Call, args: &LaunchArgs) -> Done {
         Path::new(path.as_ref()),
         &branch,
         base,
-    )
-    .map_err(|failure| {
-        failure
-            .with("branch", branch.as_str())
-            .with("path", path.as_ref())
-    })?;
+        call.deadline,
+    )?;
 
     let left = |mut failure: Failure| {
         let said = failure.message.trim_end_matches('.');
@@ -1077,7 +1145,7 @@ fn bring_up(
         if started.elapsed() >= call.app.startup {
             break at_work;
         }
-        thread::sleep(STARTUP_POLL);
+        thread::sleep(call.left(STARTUP_POLL).unwrap_or_default());
     };
     if at_work {
         return Ok((true, false, WORKS_UNSENT));
@@ -1115,7 +1183,7 @@ fn send(call: &Call, thread: &Thread, message: &str) -> Result<(), Failure> {
         _ => &[],
     };
     let typed = [&["send", id, "--json"], checked, &["--", message]].concat();
-    let within = call.app.send;
+    let within = call.left(call.app.send)?;
     let asked = Instant::now();
     let typed = call.hc_within(&typed, within).map_err(|refused| {
         let said = refused.message.trim_end_matches('.');
@@ -1131,10 +1199,15 @@ fn send(call: &Call, thread: &Thread, message: &str) -> Result<(), Failure> {
                 "agent_working",
                 format!("{said}. herdr_wait for its turn to end, then send."),
             ),
-            "herdr_unavailable" if asked.elapsed() >= within => stalled(format!(
-                "{said}, so the message may or may not have been typed: read the thread before \
+            // The launch's own time runs out only once the message is on its way.
+            "herdr_unavailable" | "launch_timeout"
+                if refused.code == "launch_timeout" || asked.elapsed() >= within =>
+            {
+                stalled(format!(
+                    "{said}, so the message may or may not have been typed: read the thread before \
                  sending again."
-            )),
+                ))
+            }
             _ => refused,
         }
     })?;
@@ -1161,12 +1234,16 @@ fn never_came_up(call: &Call, terminal: &str) -> (Failure, String) {
             call.app.startup.as_secs_f32()
         ),
     );
-    let read = call.hc(&["read", terminal, "--json", "--lines", "20"]);
-    let screen = compact_screen(
-        read.unwrap_or_default()["text"]
-            .as_str()
-            .unwrap_or_default(),
-    );
+    let read = match call.hc(&["read", terminal, "--json", "--lines", "20"]) {
+        Err(late) if late.code == "launch_timeout" => {
+            return (
+                late,
+                format!("Its agent was started in it as `{terminal}`."),
+            );
+        }
+        read => read.unwrap_or_default(),
+    };
+    let screen = compact_screen(read["text"].as_str().unwrap_or_default());
     let cut = screen.chars().count().saturating_sub(STARTUP_SCREEN_CHARS);
     let shown: String = screen.chars().skip(cut).collect();
     let state = match shown.trim() {
@@ -1191,6 +1268,7 @@ fn add_worktree(
     path: &Path,
     branch: &str,
     base: Option<&str>,
+    until: Option<Instant>,
 ) -> Result<(), Failure> {
     let asked = [
         "rev-parse",
@@ -1200,7 +1278,7 @@ fn add_worktree(
         "--abbrev-ref",
         "HEAD",
     ];
-    if let Some(there) = git(path, &asked) {
+    if let Some(there) = git(path, &asked, until) {
         let mut said = there.lines();
         let mut dir = || said.next().and_then(|dir| fs::canonicalize(dir).ok());
         let (of, top) = (dir(), dir());
@@ -1212,32 +1290,55 @@ fn add_worktree(
     let known = format!("refs/heads/{branch}");
     let mut add = Command::new("git");
     add.arg("-C").arg(root).args(["worktree", "add"]);
-    if git(root, &["show-ref", "--verify", "--quiet", &known]).is_some() {
+    if git(root, &["show-ref", "--verify", "--quiet", &known], until).is_some() {
         add.arg("--").arg(path).arg(branch);
     } else {
-        add.args(["-b", branch, "--"])
-            .arg(path)
-            .arg(base.unwrap_or("HEAD"));
+        // Whichever checkout Git runs in, a new branch starts where the repository's own is. As
+        // a commit, because a branch can be named like that ref and make it ambiguous.
+        let own = "main-worktree/HEAD";
+        let asked = ["rev-parse", "--verify", "--quiet", own];
+        let at = || git(root, &asked, until).map(|at| at.trim().to_owned());
+        let at = base.map_or_else(at, |base| Some(base.to_owned()));
+        let start = at.as_deref().unwrap_or(own);
+        add.args(["-b", branch, "--"]).arg(path).arg(start);
     }
-    let ran = output(add, GIT_PATIENCE).map_err(|error| {
-        let said = match error.kind() {
-            io::ErrorKind::TimedOut => format!(
-                "`git worktree add` did not finish in {}s: the worktree may be partly there",
-                GIT_PATIENCE.as_secs()
+    // Naming the branch has a retry answered with this failure, so one that began nothing names
+    // none.
+    let patience = git_patience(until).ok_or_else(out_of_time)?;
+    let asked = |failure: Failure| {
+        failure
+            .with("branch", branch)
+            .with("path", path.to_string_lossy())
+    };
+    let ran = output(add, patience).map_err(|error| {
+        let partly = "the worktree may be partly there";
+        asked(match error.kind() {
+            io::ErrorKind::TimedOut if patience < GIT_PATIENCE => Failure::new(
+                "launch_timeout",
+                format!("the launch ran out of time waiting for `git worktree add`: {partly}"),
             ),
-            _ => format!("can't run `git worktree add`: {error}"),
-        };
-        Failure::new("worktree_create_failed", said)
+            io::ErrorKind::TimedOut => Failure::new(
+                "worktree_create_failed",
+                format!(
+                    "`git worktree add` did not finish in {}s: {partly}",
+                    GIT_PATIENCE.as_secs()
+                ),
+            ),
+            _ => {
+                let said = format!("can't run `git worktree add`: {error}");
+                return Failure::new("worktree_create_failed", said);
+            }
+        })
     })?;
     if ran.status.success() {
         return Ok(());
     }
     let complaint = complaint(&ran);
     let said = complaint.trim_end_matches('.');
-    Err(Failure::new(
+    Err(asked(Failure::new(
         "worktree_create_failed",
         format!("{said}. If the branch is taken, pass another `branch`."),
-    ))
+    )))
 }
 
 fn send_tool(call: &Call, arguments: Value) -> Done {
@@ -4032,6 +4133,148 @@ exit 0
         assert_eq!(worktrees(&acme), 3);
     }
 
+    fn launch_within(rig: &Rig, arguments: Value, budget: Duration) -> (Failure, Duration) {
+        let env = rig.env();
+        let config = super::super::ops::config(&env).unwrap();
+        let args = LaunchArgs::decode(arguments).unwrap();
+        let mut call = Call::open(&env, "tester:i1", &config).unwrap();
+        let asked = Instant::now();
+        let failure = launch_tool(&mut call, &args, budget).unwrap_err();
+        (failure, asked.elapsed())
+    }
+
+    #[test]
+    fn a_launch_whose_agent_never_comes_up_ends_at_its_budget_and_names_what_it_made() {
+        let mut rig = rig();
+        rig.startup = Duration::from_secs(30);
+        let (acme, ..) = launching(&rig);
+        rig.opens(None);
+        rig.ran();
+        let budget = Duration::from_millis(1500);
+        let arguments = json!({"project": "acme-api", "title": "Slow", "message": "fix it"});
+        let (failure, took) = launch_within(&rig, arguments, budget);
+
+        assert_eq!(failure.code, "launch_timeout", "{}", failure.message);
+        assert!(took >= budget, "it waited its budget out: {took:?}");
+        assert!(took < budget + Duration::from_secs(1), "{took:?}");
+        let made = |name: &str| failure.detail.get(name).cloned().unwrap_or_default();
+        assert_eq!(
+            (made("thread"), made("space"), made("tab")),
+            (json!("t4"), json!("sp9"), json!("tb9"))
+        );
+        let branch = made("branch");
+        let branch = branch.as_str().unwrap();
+        assert!(branch.starts_with("slow-"), "{branch}");
+        let path = rig.at("home/.herdr/worktrees/acme-api").join(branch);
+        assert_eq!(made("path"), json!(path));
+        assert_eq!(head(&path).0, branch, "the worktree is there");
+        let said = &failure.message;
+        let left = format!(
+            ". The worktree at {} (branch `{branch}`) is still there. Its agent was started in it \
+             as `t4`.",
+            path.display()
+        );
+        assert!(said.starts_with("the launch ran out of time "), "{said}");
+        assert!(said.ends_with(&left), "{said}");
+        assert!(!rig.ran().iter().any(|ran| ran.starts_with("hc send ")));
+        assert_eq!(worktrees(&acme), 3);
+    }
+
+    #[test]
+    fn a_launch_with_no_time_left_adds_no_worktree_and_names_no_branch() {
+        let rig = rig();
+        let (acme, ..) = launching(&rig);
+        rig.ran();
+        let arguments = json!({"project": "acme-api", "title": "Late"});
+        let (failure, _) = launch_within(&rig, arguments, Duration::ZERO);
+        assert_eq!(failure.code, "launch_timeout");
+        assert!(!failure.detail.contains_key("branch"), "nothing was made");
+        assert!(rig.ran().is_empty());
+        assert_eq!(worktrees(&acme), 2);
+    }
+
+    #[test]
+    fn a_command_still_running_at_the_budget_is_cut_off_there() {
+        let rig = rig();
+        let (acme, ..) = launching(&rig);
+        fs::write(rig.at("herdr-app.do.space.new.sleep"), "5").unwrap();
+        let budget = Duration::from_millis(1500);
+        let arguments = json!({"project": "acme-api", "title": "Stuck"});
+        let (failure, took) = launch_within(&rig, arguments, budget);
+
+        assert_eq!(failure.code, "launch_timeout");
+        assert!(took < budget + Duration::from_secs(1), "{took:?}");
+        let said = &failure.message;
+        let waited = format!(
+            "the launch ran out of time waiting for `{} do`. The worktree at ",
+            rig.at("herdr-app").display()
+        );
+        assert!(said.starts_with(&waited), "{said}");
+        assert!(failure.detail.contains_key("branch"));
+        assert_eq!(worktrees(&acme), 3);
+    }
+
+    #[test]
+    fn a_worktree_still_being_added_at_the_budget_is_named_as_maybe_partly_there() {
+        let rig = rig();
+        let (acme, ..) = launching(&rig);
+        let hook = acme.join(".git/hooks/post-checkout");
+        fs::write(&hook, "#!/bin/sh\nexec sleep 5\n").unwrap();
+        let made = Command::new("chmod").arg("+x").arg(&hook).status();
+        assert!(made.unwrap().success());
+        rig.ran();
+        let budget = Duration::from_millis(1500);
+        let arguments = json!({"project": "acme-api", "title": "Big", "branch": "big"});
+        let (failure, took) = launch_within(&rig, arguments, budget);
+
+        assert_eq!(failure.code, "launch_timeout");
+        assert!(took < budget + Duration::from_secs(1), "{took:?}");
+        assert_eq!(
+            failure.message,
+            "the launch ran out of time waiting for `git worktree add`: the worktree may be \
+             partly there"
+        );
+        assert_eq!(failure.detail.get("branch"), Some(&json!("big")));
+        let path = rig.at("home/.herdr/worktrees/acme-api/big");
+        assert_eq!(failure.detail.get("path"), Some(&json!(path)));
+        assert!(rig.started().is_empty());
+    }
+
+    #[test]
+    fn a_program_is_not_waited_for_past_its_patience_by_what_it_left_running() {
+        let mut left = Command::new("sh");
+        left.args(["-c", "echo done; sleep 5 &"]);
+        let asked = Instant::now();
+        let ran = output(left, Duration::from_millis(500)).unwrap();
+        assert!(
+            asked.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            asked.elapsed()
+        );
+        assert!(ran.status.success());
+        assert_eq!(ran.stdout, b"done\n");
+    }
+
+    #[test]
+    fn a_first_message_still_being_typed_at_the_budget_may_have_gone_in() {
+        let rig = rig();
+        launching(&rig);
+        fs::write(rig.at("hc.send.t4.sleep"), "5").unwrap();
+        let budget = Duration::from_millis(1500);
+        let arguments = json!({"project": "acme-api", "title": "Typing", "message": "fix it"});
+        let (failure, took) = launch_within(&rig, arguments, budget);
+
+        assert_eq!(failure.code, "agent_prompt_stalled");
+        assert!(took < budget + Duration::from_secs(1), "{took:?}");
+        let said = &failure.message;
+        assert!(said.contains("may or may not have been typed"), "{said}");
+        assert!(
+            said.ends_with("Its agent is running in it as `t4`."),
+            "{said}"
+        );
+        assert_eq!(failure.detail.get("thread"), Some(&json!("t4")));
+    }
+
     #[test]
     fn a_launch_takes_its_harness_branch_and_base_from_the_call_and_its_project_from_the_caller() {
         let mut rig = rig();
@@ -4194,6 +4437,51 @@ exit 0
         let path = PathBuf::from(launched["path"].as_str().unwrap());
         assert_ne!(head(&acme).1, head(&fix).1);
         assert_eq!(head(&path), ("next".to_owned(), head(&acme).1));
+    }
+
+    #[test]
+    fn a_new_branch_starts_from_the_repositorys_own_checkout_when_no_space_shows_it() {
+        let rig = rig();
+        let (acme, fix, _) = launching(&rig);
+        git(
+            &fix,
+            &["commit", "--quiet", "--allow-empty", "-m", "on the fix"],
+        );
+        let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let mut listing: Value = serde_json::from_str(&listed).unwrap();
+        let spaces = listing["spaces"].as_array_mut().unwrap();
+        spaces.retain(|space| space["id"] != "sp1");
+        rig.says("herdr-app ls", &listing);
+        let launched = rig.ok(
+            "herdr_launch",
+            json!({"project": "sp2", "title": "t", "branch": "next"}),
+        );
+        let path = PathBuf::from(launched["path"].as_str().unwrap());
+        assert_ne!(head(&acme).1, head(&fix).1);
+        assert_eq!(head(&path), ("next".to_owned(), head(&acme).1));
+
+        git(&fix, &["branch", "main-worktree/HEAD"]);
+        let launched = rig.ok(
+            "herdr_launch",
+            json!({"project": "sp2", "title": "t", "branch": "beside"}),
+        );
+        let path = PathBuf::from(launched["path"].as_str().unwrap());
+        assert_eq!(
+            head(&path),
+            ("beside".to_owned(), head(&acme).1),
+            "a branch named like the repository's own checkout changes nothing"
+        );
+
+        let launched = rig.ok(
+            "herdr_launch",
+            json!({"project": "sp2", "title": "t", "branch": "after", "base": "HEAD"}),
+        );
+        let path = PathBuf::from(launched["path"].as_str().unwrap());
+        assert_eq!(
+            head(&path),
+            ("after".to_owned(), head(&fix).1),
+            "a `base` is read where the space is, as before"
+        );
     }
 
     #[test]

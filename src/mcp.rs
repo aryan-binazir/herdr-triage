@@ -207,7 +207,8 @@ impl Server {
                     .and_then(|mut call| run(&mut call, args, ops::LAUNCH_BUDGET))
             }),
             Run::AppLaunch(run) => launch_once(launched, arguments, |args| {
-                run(&app::Call::open(env, &who, &config)?, args)
+                app::Call::open(env, &who, &config)
+                    .and_then(|mut call| run(&mut call, args, ops::LAUNCH_BUDGET))
             }),
         }
     }
