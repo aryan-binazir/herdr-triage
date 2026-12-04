@@ -76,11 +76,10 @@ rows = [
 The picker opens as a popup 95% wide and 90% tall, on the agent you invoked it from. Below the list
 it previews the selected agent's terminal: its most recent lines, read the way `herdr_read` reads
 them and refreshed every second, so you can see what an agent is doing without focusing it. The
-read never holds up a key, and a failed one says so in the preview. Closed threads and T3 threads
-have no screen to show. In a short terminal the preview goes first, so the list keeps at least
-eight rows. The Workspace column names each thread's project:
-a Herdr worktree workspace leads with its repository (`acme-api/auth-fix`), a T3 thread shows its T3
-project. Agents busy working (unless pinned) collect in a
+read never holds up a key, and a failed one says so in the preview. Closed threads have no screen
+to show. In a short terminal the preview goes first, so the list keeps at least eight rows. The
+Workspace column names each thread's project: a Herdr worktree workspace leads with its repository
+(`acme-api/auth-fix`). Agents busy working (unless pinned) collect in a
 `▾ working · N` section below the threads that need you; snoozed and settled threads collect in
 `▸ snoozed · N` and `▸ settled · N` sections at the bottom. The working section starts open and the
 other two start collapsed; `enter` on a section opens or closes it, and the picker remembers your
@@ -150,39 +149,6 @@ and refused. A time that has passed while the prompt was open is refused too:
 
 Closed threads are forgotten after 30 days untouched unless pinned; `D` forgets one now. Agents
 without a resumable session are forgotten once they exit.
-
-## T3 Code threads
-
-If [T3 Code](https://github.com/pingdotgg/t3code) runs on this machine, the picker also lists its
-threads, so one list shows everything that needs you. A T3 thread still lives only in T3: its row
-points at it, and `enter` (or its digit) opens it in the T3 desktop app through its
-`t3code://threads/…` link (`xdg-open` on Linux, `open` on macOS).
-
-- Rows show T3's own state in the picker's words: running is *working*, waiting on you is
-  *blocked*, a finished run you haven't opened since is *done*, otherwise *idle*. T3's settles,
-  snoozes and pins place the row as Herdr's do; working threads join the `working` section.
-- T3 rows mix with Herdr's by rank and most recent change, ahead of closed Herdr threads of the
-  same rank; snoozed rows of either kind wake in order. Settled T3 threads untouched for 30 days are left out. Subagent and side-chat
-  threads stay under their parent, as in T3.
-- `s`, `z`, `p` and `u` on a T3 row have T3 settle or unsettle, snooze (same presets) or wake,
-  pin or unpin, and mark unread the thread; the row moves once T3 has done it. T3 decides what it
-  allows and the footer shows its answer, for example that a thread with no finished run can't be
-  marked unread, or that settling a working thread waits for its turn to end. T3 marks a thread
-  read when you open it. Rename and forget T3 threads in T3; `U` undoes Herdr changes only.
-  `next` and the sidebar cover Herdr's agents only.
-- The first change signs herdr-triage in to T3, with no browser: the local `t3` command issues a
-  one-time pairing code (`t3 auth pairing create`), which approves herdr-triage at T3's `auto`
-  access level. T3 then issues a 30-day token, kept owner-only in the plugin state directory
-  (`t3-token.json`); when it expires or is revoked, the next change signs in again. `auto` lets
-  herdr-triage change threads that run in `approval-required` to `auto` mode; T3 refuses changes
-  to `full-access` threads. The token can also message threads, so treat the file like a T3
-  login. See and revoke it with `t3 auth session list` and `t3 auth session revoke <id>`.
-- The picker reads T3's database (`$T3CODE_HOME`, else `~/.t3`, at `userdata/statev2.sqlite`)
-  read-only, every 2 seconds, on a thread of its own, which also sends the picker's changes to
-  T3's server. Only this machine's T3 threads appear, not those of other T3 environments the app
-  is connected to. If T3 isn't installed, isn't running, or an update reshapes its database, the
-  picker shows no T3 rows (or keeps the last ones it read) and T3 changes fail with a message;
-  Herdr's rows are unaffected.
 
 ## MCP server
 
@@ -430,7 +396,6 @@ missing that you turned the server off.
   working. An agent stopped at a prompt Herdr does not recognize as one also reads as working, so
   the answer tells the caller to read the thread. The server answers one request at a time, so a
   wait delays a call made alongside it.
-- **Only Herdr's own agents** are listed or changed here, not the other threads the picker shows.
 - A retried launch with the same `request_id` returns the first launch instead of starting a
   second, for as long as the server process lives.
 
@@ -459,7 +424,7 @@ pin_icon = ""   # default: Nerd Font nf-oct-pin (U+F435); use any text without a
 
 ## How it works
 
-There is no resident daemon. Hooks never touch T3; only the open picker reads it or sends it changes. Herdr runs `herdr-triage sync` on agent status changes, focus changes,
+There is no resident daemon. Herdr runs `herdr-triage sync` on agent status changes, focus changes,
 agent detection and pane exits (a hook that finds a sync already running asks it to sync again and
 exits, since Herdr rejects plugin commands beyond 32 at once); each sync reconciles threads with `agent.list`, then, under a file lock,
 reports tokens wherever Herdr's copy differs and sets the Agents view. A startup hook does the same after

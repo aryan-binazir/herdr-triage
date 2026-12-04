@@ -10,23 +10,19 @@ use ratatui::Frame;
 use ratatui::crossterm::event::KeyEvent;
 
 use crate::herdr::{Herdr, Reach};
-use crate::picker::{self, Effect, Item, Picker, Target};
+use crate::picker::{self, Effect, Picker};
 use crate::session::{self, Outcome, Session, View};
-use crate::t3;
 use crate::triage::Action;
 use crate::ui;
 
 const REFRESH_EVERY: Duration = Duration::from_secs(1);
-const T3_FIRST_LOAD: Duration = Duration::from_millis(500);
 const PREVIEW_EVERY: Duration = Duration::from_secs(1);
 const PREVIEW_LINES: u64 = 80;
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct Screen {
     session: Session,
-    shown: Shown,
     picker: Picker,
-    t3: t3::Worker,
     preview: Preview,
     refreshed: Instant,
     pin_icon: String,
@@ -35,74 +31,39 @@ pub struct Screen {
 pub enum Leave {
     Close,
     Focus(String),
-    OpenT3(String),
     NewAgent(picker::NewAgent),
 }
 
 impl Screen {
-    pub fn open(
-        mut session: Session,
-        focus: Option<&str>,
-        start_t3: impl FnOnce() -> t3::Worker,
-    ) -> io::Result<Self> {
-        let pin_icon = session::pin_icon();
-        let t3 = start_t3();
-        let asked_t3 = Instant::now();
-        let herdr = session.view()?;
-        // T3's threads load beside Herdr's; waiting briefly for them keeps the first frame from
-        // reshuffling as they land. Without T3 the worker has no reader and this returns at once.
-        let wait = T3_FIRST_LOAD.saturating_sub(asked_t3.elapsed());
-        let t3_threads = match t3.updates.recv_timeout(wait) {
-            Ok(t3::Update::Threads(snapshot)) => snapshot,
-            _ => None,
-        };
-        let shown = Shown {
-            herdr,
-            t3: t3_threads,
-        };
-        let now = session.now();
-        let mut picker = Picker::new(shown.items(now), focus, &shown.herdr.open_sections);
-        picker.set_undo(shown.herdr.undo.clone());
+    pub fn open(mut session: Session, focus: Option<&str>) -> io::Result<Self> {
+        let view = session.view()?;
+        let mut picker = Picker::new(picker::ordered(view.items), focus, &view.open_sections);
+        picker.set_undo(view.undo);
         let preview = Preview::start(session.herdr_socket().to_owned());
         Ok(Self {
             session,
-            shown,
             picker,
-            t3,
             preview,
             refreshed: Instant::now(),
-            pin_icon,
+            pin_icon: session::pin_icon(),
         })
-    }
-
-    pub fn hear_from_t3(&mut self) {
-        for update in self.t3.updates.try_iter() {
-            match update {
-                t3::Update::Threads(snapshot) => {
-                    self.shown.t3 = snapshot;
-                    let items = self.shown.items(self.session.now());
-                    self.picker.refresh(items, &self.shown.herdr.open_sections);
-                }
-                t3::Update::Done { thread, op, result } => {
-                    self.picker.t3_done(&thread, op, result);
-                }
-            }
-        }
     }
 
     /// Points the preview at the selected thread and takes in the screens read since.
     pub fn hear_from_preview(&mut self) {
-        let pane = self.picker.selected().and_then(Item::pane_id);
+        let pane = self
+            .picker
+            .selected()
+            .and_then(|item| item.pane_id.as_deref());
         self.preview.follow(pane);
         self.preview.hear();
     }
 
     pub fn draw(&mut self, frame: &mut Frame, tick: usize) {
-        let preview = match self.picker.selected().map(|item| &item.target) {
+        let preview = match self.picker.selected().map(|item| &item.pane_id) {
             None => ui::Preview::Note(""),
-            Some(Target::Closed) => ui::Preview::Note("closed: no screen until it is reopened"),
-            Some(Target::T3 { .. }) => ui::Preview::Note("a T3 Code thread has no screen here"),
-            Some(Target::Pane(pane)) => match self.preview.screens.get(pane) {
+            Some(None) => ui::Preview::Note("closed: no screen until it is reopened"),
+            Some(Some(pane)) => match self.preview.screens.get(pane) {
                 None => ui::Preview::Note(""),
                 Some(Ok(text)) if text.is_empty() => ui::Preview::Note("its screen is blank"),
                 Some(Ok(text)) => ui::Preview::Screen(text),
@@ -125,15 +86,7 @@ impl Screen {
             Effect::None => {}
             Effect::Close => return Some(Leave::Close),
             Effect::Focus(pane) => return Some(Leave::Focus(pane)),
-            Effect::OpenT3(link) => return Some(Leave::OpenT3(link)),
             Effect::NewAgent(agent) => return Some(Leave::NewAgent(agent)),
-            Effect::T3 { thread, op } => {
-                if self.t3.request(&thread, op) {
-                    self.picker.asked_t3(&thread);
-                } else {
-                    self.picker.notify("T3 isn't installed here".into());
-                }
-            }
             Effect::Rename { key, title } => {
                 let view = self.session.rename(&key, title);
                 self.show(view);
@@ -153,8 +106,6 @@ impl Screen {
         match leave {
             Leave::Close => Ok(()),
             Leave::Focus(pane) => session.focus(&pane),
-            Leave::OpenT3(link) => t3::open(&link)
-                .or_else(|error| session.notify(&format!("Could not open T3: {error}"))),
             Leave::NewAgent(agent) => session.start_agent(&agent).or_else(|error| {
                 session.notify(&format!("Could not start {}: {error}", agent.command))
             }),
@@ -214,10 +165,9 @@ impl Screen {
     fn show(&mut self, view: io::Result<View>) {
         match view {
             Ok(view) => {
-                self.shown.herdr = view;
-                let items = self.shown.items(self.session.now());
-                self.picker.refresh(items, &self.shown.herdr.open_sections);
-                self.picker.set_undo(self.shown.herdr.undo.clone());
+                self.picker
+                    .refresh(picker::ordered(view.items), &view.open_sections);
+                self.picker.set_undo(view.undo);
             }
             Err(error) => self.picker.notify(format!("herdr: {error}")),
         }
@@ -288,22 +238,6 @@ fn read_screen(socket: &Path, pane: &str) -> Result<String, String> {
     }
 }
 
-struct Shown {
-    herdr: View,
-    t3: Option<t3::Snapshot>,
-}
-
-impl Shown {
-    fn items(&self, now: i64) -> Vec<Item> {
-        let t3 = self
-            .t3
-            .as_ref()
-            .map(|snapshot| t3::items(snapshot, now))
-            .unwrap_or_default();
-        picker::combine(self.herdr.items.clone(), t3)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -317,7 +251,6 @@ mod tests {
     use crate::fake_herdr::{self, FakeHerdr};
     use crate::herdr::Herdr;
     use crate::store::Store;
-    use crate::t3::FakeT3;
 
     const NOW: i64 = 1_800_000_000;
 
@@ -330,12 +263,8 @@ mod tests {
         )
     }
 
-    fn without_t3() -> t3::Worker {
-        t3::Worker::spawn(None, |_: &str, _| unreachable!(), Duration::MAX)
-    }
-
     fn screen_on(fake: &FakeHerdr) -> Screen {
-        Screen::open(session_on(fake), Some("w1:p1"), without_t3).unwrap()
+        Screen::open(session_on(fake), Some("w1:p1")).unwrap()
     }
 
     fn press(screen: &mut Screen, c: char) -> Option<Leave> {
@@ -351,10 +280,6 @@ mod tests {
         items
             .map(|item| (item.row.key.as_str(), item.row.settle_pending))
             .collect()
-    }
-
-    fn selected_label(screen: &Screen) -> Option<&str> {
-        screen.picker.selected().map(|item| item.row.label())
     }
 
     fn drawn(screen: &mut Screen) -> String {
@@ -387,7 +312,7 @@ mod tests {
         screen
             .picker
             .selected()
-            .and_then(Item::pane_id)
+            .and_then(|item| item.pane_id.as_deref())
             .map(str::to_owned)
     }
 
@@ -543,7 +468,7 @@ mod tests {
             .picker
             .items()
             .iter()
-            .find(|item| item.pane_id() == Some("w1:p1"));
+            .find(|item| item.pane_id.as_deref() == Some("w1:p1"));
         let row = &item.unwrap().row;
         assert_eq!((row.park, row.settle_pending), (None, false));
         assert_eq!(screen.picker.message(), None);
@@ -564,70 +489,18 @@ mod tests {
     }
 
     #[test]
-    fn the_first_frame_already_lists_t3_threads_and_opening_without_t3_does_not_wait() {
-        let fake = FakeHerdr::start(vec![fake_herdr::agent("w1:p1", "done", 3)]);
-        let t3 = FakeT3::new();
-        let updated = chrono::DateTime::from_timestamp(NOW - 60, 0).unwrap();
-        t3.thread("a", &updated.to_rfc3339(), &json!({}));
-        t3.run("a", 1, "completed", Some(&updated.to_rfc3339()));
-        let worker = t3::Worker::spawn(
-            Some(t3.reader()),
-            |_: &str, _| unreachable!(),
-            Duration::from_secs(3_600),
-        );
-        let screen = Screen::open(session_on(&fake), None, || worker).unwrap();
-        assert_eq!(screen.picker.total(), 2, "no hear_from_t3 yet");
-
-        let opened = Instant::now();
-        let screen = Screen::open(session_on(&fake), None, without_t3).unwrap();
-        assert!(opened.elapsed() < T3_FIRST_LOAD / 2);
-        assert_eq!(screen.picker.total(), 1);
-    }
-
-    #[test]
-    fn settling_a_t3_thread_asks_t3_then_moves_on_to_the_row_that_needs_you() {
-        let fake = FakeHerdr::start(vec![fake_herdr::agent("w1:p1", "done", 3)]);
-        let t3 = FakeT3::new();
-        let updated = chrono::DateTime::from_timestamp(NOW - 60, 0).unwrap();
-        t3.thread("a", &updated.to_rfc3339(), &json!({}));
-        t3.run("a", 1, "completed", Some(&updated.to_rfc3339()));
-        let settle = t3.settler();
-        let (asked, asks) = std::sync::mpsc::channel();
-        let worker = t3::Worker::spawn(
-            Some(t3.reader()),
-            move |thread: &str, op| {
-                asked.send((thread.to_owned(), op)).unwrap();
-                settle(thread);
-                Ok(t3::Done::Applied)
-            },
-            Duration::from_secs(3_600),
-        );
-        let mut screen = Screen::open(session_on(&fake), None, || worker).unwrap();
-        let until = |screen: &mut Screen, done: &dyn Fn(&Screen) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !done(screen) {
-                assert!(Instant::now() < deadline, "T3 never answered");
-                std::thread::sleep(Duration::from_millis(5));
-                screen.hear_from_t3();
-            }
-        };
-        until(&mut screen, &|screen| screen.picker.total() == 2);
-        for _ in 0..screen.picker.rows().len() {
-            if selected_label(&screen) == Some("title a") {
-                break;
-            }
-            press(&mut screen, 'j');
-        }
-        assert_eq!(selected_label(&screen), Some("title a"));
-
-        assert!(press(&mut screen, 's').is_none());
-        assert_eq!(screen.picker.message(), Some("asking T3…"));
-        until(&mut screen, &|screen| {
-            screen.picker.message() == Some("done in T3")
+    fn settling_a_thread_moves_on_to_the_row_that_needs_you() {
+        let mut resumable = fake_herdr::agent("w1:p1", "idle", 3);
+        resumable["agent_session"] = json!({
+            "source": "herdr:claude", "agent": "claude", "kind": "id", "value": "id-p1"
         });
+        let fake = FakeHerdr::start(vec![resumable, fake_herdr::agent("w1:p2", "done", 4)]);
+        let mut screen = screen_on(&fake);
+        assert_eq!(selected_pane(&screen).as_deref(), Some("w1:p1"));
 
-        assert_eq!(asks.try_recv(), Ok(("a".into(), t3::Op::Settle)));
-        let selected = screen.picker.selected().and_then(Item::pane_id);
-        assert_eq!(selected, Some("w1:p1"));
+        settle_selected(&mut screen);
+
+        assert_eq!(screen.picker.message(), None);
+        assert_eq!(selected_pane(&screen).as_deref(), Some("w1:p2"));
     }
 }

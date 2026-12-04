@@ -1,23 +1,15 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 
 use chrono::TimeZone;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::t3::{self, Op as T3Op};
 use crate::triage::{Action, Park, Refusal, Row, Section, SnoozePreset, snooze_presets};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Target {
-    Pane(String),
-    Closed,
-    T3 { thread: String, link: String },
-}
 
 #[derive(Debug, Clone)]
 pub struct Item {
     pub row: Row,
-    pub target: Target,
+    pub pane_id: Option<String>,
     pub location: String,
     pub kind: String,
     pub search: String,
@@ -30,8 +22,6 @@ pub enum Effect {
     None,
     Close,
     Focus(String),
-    OpenT3(String),
-    T3 { thread: String, op: T3Op },
     Apply { key: String, action: Action },
     Rename { key: String, title: Option<String> },
     Undo,
@@ -57,9 +47,6 @@ pub struct NewAgentPrompt {
     pub branch: Option<String>,
     pub typing_branch: Option<String>,
 }
-
-const T3_READ: &str = "T3 marks a thread read when you open it";
-const T3_ONLY: &str = "rename or forget T3 threads in T3";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -114,7 +101,6 @@ pub enum Prompt {
 #[derive(Debug, Clone)]
 pub struct SnoozePrompt {
     pub key: String,
-    t3_thread: Option<String>,
     pub label: String,
     pub presets: Vec<(SnoozePreset, bool)>,
     shown_at: i64,
@@ -168,15 +154,6 @@ pub struct Picker {
     message_is_error: bool,
     offset: usize,
     rows_on_screen: usize,
-    presses: u64,
-    asked_t3: VecDeque<Sent>,
-}
-
-#[derive(Debug)]
-struct Sent {
-    key: String,
-    from: usize,
-    presses: u64,
 }
 
 impl Picker {
@@ -199,11 +176,13 @@ impl Picker {
             message_is_error: false,
             offset: 0,
             rows_on_screen: 10,
-            presses: 0,
-            asked_t3: VecDeque::new(),
         };
         let start = focus_pane
-            .and_then(|pane| items.iter().position(|item| item.pane_id() == Some(pane)))
+            .and_then(|pane| {
+                items
+                    .iter()
+                    .position(|item| item.pane_id.as_deref() == Some(pane))
+            })
             .or_else(|| items.iter().position(|item| item.focused));
         picker.items = items;
         picker.refilter();
@@ -262,7 +241,6 @@ impl Picker {
         if ctrl && matches!(key.code, KeyCode::Char('c' | 'g')) {
             return Effect::Close;
         }
-        self.presses += 1;
         if let Some(prompt) = self.prompt.take() {
             return match prompt {
                 Prompt::NewAgent(prompt) => self.new_agent_key(prompt, key, ctrl),
@@ -356,29 +334,20 @@ impl Picker {
             };
         };
         let row = &item.row;
-        let t3 = match &item.target {
-            Target::T3 { thread, .. } => Some(thread),
-            Target::Pane(_) | Target::Closed => None,
-        };
-        let act = |op: T3Op, action: Action| match (t3, row.refusal(action)) {
-            (Some(thread), _) => Press::Do(Effect::T3 {
-                thread: thread.clone(),
-                op,
-            }),
-            (None, Some(Refusal(why))) => Press::Refuse(why),
-            (None, None) => Press::Do(Effect::Apply {
+        let act = |action: Action| match row.refusal(action) {
+            Some(Refusal(why)) => Press::Refuse(why),
+            None => Press::Do(Effect::Apply {
                 key: row.key.clone(),
                 action,
             }),
         };
         let settled = row.park == Some(Park::Settled);
         let snoozed = matches!(row.park, Some(Park::Snoozed { .. }));
-        let unseen = row.display.unseen();
         let (enter, opened) = Self::open(item);
         vec![
             bound("enter", enter, Press::Do(opened)),
             if settled {
-                bound("s", "unsettle", act(T3Op::Unsettle, Action::ToggleSettle))
+                bound("s", "unsettle", act(Action::ToggleSettle))
             } else {
                 bound(
                     "s",
@@ -387,40 +356,34 @@ impl Picker {
                     } else {
                         "settle"
                     },
-                    if t3.is_none() && row.can_close_for_good() {
+                    if row.can_close_for_good() {
                         Press::Ask(Ask::Close)
                     } else {
-                        act(T3Op::Settle, Action::ToggleSettle)
+                        act(Action::ToggleSettle)
                     },
                 )
             },
             if snoozed {
-                bound("z", "wake", act(T3Op::Unsnooze, Action::Wake))
+                bound("z", "wake", act(Action::Wake))
             } else {
                 bound("z", "snooze", Press::Ask(Ask::Snooze))
             },
-            if t3.is_some() && unseen {
-                refused("u", T3_READ)
+            bound(
+                "u",
+                if row.display.unseen() {
+                    "read"
+                } else {
+                    "unread"
+                },
+                act(Action::ToggleUnread),
+            ),
+            if row.pinned && row.park.is_none() {
+                bound("p", "unpin", act(Action::TogglePin))
             } else {
-                bound(
-                    "u",
-                    if unseen { "read" } else { "unread" },
-                    act(T3Op::MarkUnread, Action::ToggleUnread),
-                )
+                bound("p", "pin", act(Action::TogglePin))
             },
-            if row.pinned && (t3.is_some() || row.park.is_none()) {
-                bound("p", "unpin", act(T3Op::Unpin, Action::TogglePin))
-            } else {
-                bound("p", "pin", act(T3Op::Pin, Action::TogglePin))
-            },
-            if t3.is_some() {
-                refused("r", T3_ONLY)
-            } else {
-                bound("r", "rename", Press::Ask(Ask::Rename))
-            },
-            if t3.is_some() {
-                refused("D", T3_ONLY)
-            } else if let Some(Refusal(why)) = row.refusal(Action::Forget) {
+            bound("r", "rename", Press::Ask(Ask::Rename)),
+            if let Some(Refusal(why)) = row.refusal(Action::Forget) {
                 refused("D", &why)
             } else {
                 bound("D", "forget", Press::Ask(Ask::Forget))
@@ -461,10 +424,6 @@ impl Picker {
             }),
             Ask::Snooze => Prompt::Snooze(SnoozePrompt {
                 key,
-                t3_thread: match &item.target {
-                    Target::T3 { thread, .. } => Some(thread.clone()),
-                    Target::Pane(_) | Target::Closed => None,
-                },
                 label,
                 presets: snooze_presets(now, tz),
                 shown_at: now,
@@ -504,16 +463,15 @@ impl Picker {
     }
 
     fn open(item: &Item) -> (&'static str, Effect) {
-        match &item.target {
-            Target::Pane(pane) => ("focus", Effect::Focus(pane.clone())),
-            Target::Closed => (
+        match &item.pane_id {
+            Some(pane) => ("focus", Effect::Focus(pane.clone())),
+            None => (
                 "reopen",
                 Effect::Apply {
                     key: item.row.key.clone(),
                     action: Action::Reopen,
                 },
             ),
-            Target::T3 { link, .. } => ("open in T3", Effect::OpenT3(link.clone())),
         }
     }
 
@@ -615,36 +573,6 @@ impl Picker {
         self.offset
     }
 
-    pub fn asked_t3(&mut self, thread: &str) {
-        self.asked_t3.push_back(Sent {
-            key: t3::row_key(thread),
-            from: self.selected_row().unwrap_or(0),
-            presses: self.presses,
-        });
-        self.inform("asking T3…".into());
-    }
-
-    pub fn t3_done(&mut self, thread: &str, op: T3Op, result: Result<t3::Done, String>) {
-        let key = t3::row_key(thread);
-        let sent = self
-            .asked_t3
-            .iter()
-            .position(|sent| sent.key == key)
-            .and_then(|at| self.asked_t3.remove(at));
-        match result {
-            Ok(t3::Done::Applied) => {
-                self.inform("done in T3".into());
-                if let Some(sent) = sent.filter(|sent| {
-                    sent.presses == self.presses && matches!(op, T3Op::Settle | T3Op::Snooze { .. })
-                }) {
-                    self.move_on_from(&sent.key, sent.from);
-                }
-            }
-            Ok(t3::Done::AtTurnEnd) => self.inform("settles in T3 when its turn ends".into()),
-            Err(error) => self.notify(error),
-        }
-    }
-
     /// After `key` was parked, selects the first live row that needs you most, else stays at
     /// the row it left, `from`.
     pub fn move_on_from(&mut self, key: &str, from: usize) {
@@ -709,9 +637,7 @@ impl Picker {
     }
 
     fn prompt_for_new_agent(&self) -> NewAgentPrompt {
-        let item = self
-            .selected()
-            .filter(|item| !matches!(item.target, Target::T3 { .. }));
+        let item = self.selected();
         let thread = item.map(|item| &item.row.thread);
         let workspace_id = thread.and_then(|thread| thread.workspace_id.clone());
         let label = match (item, &workspace_id) {
@@ -823,15 +749,9 @@ impl Picker {
             self.notify(format!("{} {why}", preset.label()));
             return Effect::None;
         }
-        match prompt.t3_thread {
-            Some(thread) => Effect::T3 {
-                thread,
-                op: T3Op::Snooze { until },
-            },
-            None => Effect::Apply {
-                key: prompt.key,
-                action: Action::Snooze(until),
-            },
+        Effect::Apply {
+            key: prompt.key,
+            action: Action::Snooze(until),
         }
     }
 
@@ -858,15 +778,6 @@ impl Picker {
     }
 }
 
-impl Item {
-    pub fn pane_id(&self) -> Option<&str> {
-        match &self.target {
-            Target::Pane(pane) => Some(pane),
-            Target::Closed | Target::T3 { .. } => None,
-        }
-    }
-}
-
 #[cfg(test)]
 impl Item {
     pub(crate) fn projected(fixture: &crate::triage::Fixture, now: i64) -> Vec<Item> {
@@ -874,7 +785,7 @@ impl Item {
             .rows()
             .into_iter()
             .map(|(row, pane_id)| Item {
-                target: pane_id.map_or(Target::Closed, Target::Pane),
+                pane_id,
                 location: "acme-api".into(),
                 kind: "claude".into(),
                 search: row.label().to_owned(),
@@ -884,51 +795,9 @@ impl Item {
             })
             .collect()
     }
-
-    pub(crate) fn t3_shelf(now: i64) -> Vec<Item> {
-        let thread = |id: &str| crate::t3::T3Thread {
-            id: id.into(),
-            project_id: "p".into(),
-            title: id.into(),
-            status: "completed".into(),
-            provider: "codex".into(),
-            settled: false,
-            snoozed_until: None,
-            pinned: false,
-            unseen: false,
-            updated_at: now - 60,
-        };
-        let snapshot = crate::t3::Snapshot {
-            environment_id: "env".into(),
-            projects: std::collections::BTreeMap::new(),
-            threads: vec![
-                crate::t3::T3Thread {
-                    unseen: true,
-                    ..thread("t3-done")
-                },
-                thread("t3-seen"),
-                crate::t3::T3Thread {
-                    pinned: true,
-                    ..thread("t3-pinned")
-                },
-                crate::t3::T3Thread {
-                    snoozed_until: Some(now + 600),
-                    pinned: true,
-                    ..thread("t3-snoozed")
-                },
-                crate::t3::T3Thread {
-                    settled: true,
-                    ..thread("t3-settled")
-                },
-            ],
-        };
-        crate::t3::items(&snapshot, now)
-    }
 }
 
-pub fn combine(herdr: Vec<Item>, t3: Vec<Item>) -> Vec<Item> {
-    let mut items = herdr;
-    items.extend(t3);
+pub fn ordered(mut items: Vec<Item>) -> Vec<Item> {
     items.sort_by_key(|item| {
         let wake = match item.row.park {
             Some(Park::Snoozed { until }) => until,
@@ -937,7 +806,7 @@ pub fn combine(herdr: Vec<Item>, t3: Vec<Item>) -> Vec<Item> {
         (
             item.row.rank(),
             wake,
-            item.target == Target::Closed,
+            item.pane_id.is_none(),
             Reverse(item.row.changed_at),
         )
     });
@@ -1035,7 +904,7 @@ mod tests {
             .rows()
             .iter()
             .map(|row| match row {
-                ListRow::Agent(item) => item.pane_id().unwrap_or_default().to_owned(),
+                ListRow::Agent(item) => item.pane_id.as_deref().unwrap_or_default().to_owned(),
                 ListRow::Section {
                     section,
                     count,
@@ -1053,12 +922,16 @@ mod tests {
     fn opens_on_the_agent_it_was_invoked_from() {
         let picker = Picker::new(items(), Some("p3"), &closed_sections());
         assert_eq!(
-            picker.selected().map(|i| i.pane_id().unwrap_or_default()),
+            picker
+                .selected()
+                .map(|i| i.pane_id.as_deref().unwrap_or_default()),
             Some("p3")
         );
         let picker = Picker::new(items(), None, &closed_sections());
         assert_eq!(
-            picker.selected().map(|i| i.pane_id().unwrap_or_default()),
+            picker
+                .selected()
+                .map(|i| i.pane_id.as_deref().unwrap_or_default()),
             Some("p1")
         );
     }
@@ -1113,7 +986,9 @@ mod tests {
         without_target.remove(1);
         picker.refresh(without_target, &closed_sections());
         assert_ne!(
-            picker.selected().map(|i| i.pane_id().unwrap_or_default()),
+            picker
+                .selected()
+                .map(|i| i.pane_id.as_deref().unwrap_or_default()),
             Some("p2")
         );
 
@@ -1425,24 +1300,24 @@ mod tests {
     }
 
     #[test]
-    fn n_on_a_t3_thread_starts_the_agent_in_the_current_workspace() {
-        let mut picker = Picker::new(with_t3(), None, &closed_sections());
-        select(&mut picker, "t3-done");
+    fn n_on_a_thread_with_no_workspace_starts_the_agent_in_the_current_workspace() {
+        let mut items = items();
+        items[1].row.thread.workspace_id = None;
+        let mut picker = Picker::new(items, Some("p2"), &closed_sections());
         press(&mut picker, KeyCode::Char('n'));
         assert!(
             matches!(picker.prompt(), Some(Prompt::NewAgent(p)) if p.label == "this workspace"),
             "{:?}",
             picker.prompt()
         );
-        assert_eq!(
+        assert!(matches!(
             press(&mut picker, KeyCode::Char('4')),
             Effect::NewAgent(NewAgent {
                 workspace_id: None,
-                cwd: None,
-                branch: None,
                 command: "pi",
+                ..
             })
-        );
+        ));
     }
 
     #[test]
@@ -1490,7 +1365,7 @@ mod tests {
     fn selection_follows_the_agent_even_when_it_moves_to_another_pane() {
         let mut picker = Picker::new(items(), Some("p2"), &closed_sections());
         let mut moved = items();
-        moved[1].target = Target::Pane("p9".into());
+        moved[1].pane_id = Some("p9".into());
         moved.swap(0, 1);
         picker.refresh(moved, &closed_sections());
         assert_eq!(picker.selected().map(|i| i.row.key.as_str()), Some("k-p2"));
@@ -1503,7 +1378,9 @@ mod tests {
         reordered.rotate_left(1);
         picker.refresh(reordered, &closed_sections());
         assert_eq!(
-            picker.selected().map(|i| i.pane_id().unwrap_or_default()),
+            picker
+                .selected()
+                .map(|i| i.pane_id.as_deref().unwrap_or_default()),
             Some("p2")
         );
     }
@@ -1677,12 +1554,16 @@ mod tests {
         let mut picker = Picker::new(items(), None, &closed_sections());
         press(&mut picker, KeyCode::Char('k'));
         assert_eq!(
-            picker.selected().map(|i| i.pane_id().unwrap_or_default()),
+            picker
+                .selected()
+                .map(|i| i.pane_id.as_deref().unwrap_or_default()),
             Some("p3")
         );
         press(&mut picker, KeyCode::Down);
         assert_eq!(
-            picker.selected().map(|i| i.pane_id().unwrap_or_default()),
+            picker
+                .selected()
+                .map(|i| i.pane_id.as_deref().unwrap_or_default()),
             Some("p1")
         );
     }
@@ -1884,7 +1765,10 @@ mod tests {
         let mut picker = Picker::new(shared.clone(), Some("p3"), &closed_sections());
         picker.refresh(shared.clone(), &closed_sections());
         picker.refresh(shared, &closed_sections());
-        assert_eq!(picker.selected().and_then(Item::pane_id), Some("p3"));
+        assert_eq!(
+            picker.selected().and_then(|item| item.pane_id.as_deref()),
+            Some("p3")
+        );
     }
 
     #[test]
@@ -1965,303 +1849,9 @@ mod tests {
         assert!(picker.prompt().is_none());
     }
 
-    fn with_t3() -> Vec<Item> {
-        let mut snooze = t3_thread("t3-snoozed", "completed");
-        snooze.snoozed_until = Some(NOW + 600);
-        let snapshot = crate::t3::Snapshot {
-            environment_id: "env".into(),
-            projects: std::collections::BTreeMap::new(),
-            threads: vec![
-                t3_thread("t3-done", "completed"),
-                t3_thread("t3-busy", "running"),
-                snooze,
-            ],
-        };
-        let mut items = items();
-        items.extend(crate::t3::items(&snapshot, NOW));
-        items
-    }
-
-    fn t3_thread(id: &str, status: &str) -> crate::t3::T3Thread {
-        crate::t3::T3Thread {
-            id: id.into(),
-            project_id: "p".into(),
-            title: id.into(),
-            status: status.into(),
-            provider: "codex".into(),
-            settled: false,
-            snoozed_until: None,
-            pinned: false,
-            unseen: true,
-            updated_at: NOW - 60,
-        }
-    }
-
-    fn select(picker: &mut Picker, label: &str) {
-        for _ in 0..picker.rows().len() {
-            if picker
-                .selected()
-                .is_some_and(|item| item.row.label() == label)
-            {
-                return;
-            }
-            press(picker, KeyCode::Char('j'));
-        }
-        panic!("no row {label}");
-    }
-
     #[test]
-    fn t3_threads_join_the_sections_herdr_agents_use() {
-        let picker = Picker::new(with_t3(), None, &closed_sections());
-        let rows: Vec<String> = picker
-            .rows()
-            .iter()
-            .map(|row| match row {
-                ListRow::Agent(item) => item.row.label().to_owned(),
-                ListRow::Section { section, count, .. } => format!("{section:?}:{count}"),
-            })
-            .collect();
-        assert_eq!(
-            rows,
-            [
-                "api refactor",
-                "fix flaky test",
-                "terraform plan",
-                "t3-done",
-                "Working:1",
-                "Snoozed:1"
-            ]
-        );
-    }
-
-    #[test]
-    fn enter_or_its_digit_opens_a_t3_thread_in_t3() {
-        let mut picker = Picker::new(with_t3(), None, &closed_sections());
-        select(&mut picker, "t3-done");
-        let opened = Effect::OpenT3("t3code://threads/env/t3-done".into());
-        assert_eq!(press(&mut picker, KeyCode::Enter), opened);
-        assert_eq!(press(&mut picker, KeyCode::Char('4')), opened);
-    }
-
-    fn t3_op(thread: &str, op: crate::t3::Op) -> Effect {
-        Effect::T3 {
-            thread: thread.into(),
-            op,
-        }
-    }
-
-    #[test]
-    fn triage_keys_on_a_t3_thread_send_t3_its_own_commands() {
-        use crate::t3::Op;
-        let mut sections = closed_sections();
-        sections.extend([Section::Snoozed, Section::Settled]);
-        let mut picker = Picker::new(Item::t3_shelf(NOW), None, &sections);
-        select(&mut picker, "t3-done");
-        assert_eq!(
-            press(&mut picker, KeyCode::Char('s')),
-            t3_op("t3-done", Op::Settle)
-        );
-        assert_eq!(
-            press(&mut picker, KeyCode::Char('p')),
-            t3_op("t3-done", Op::Pin)
-        );
-        assert_eq!(press(&mut picker, KeyCode::Char('z')), Effect::None);
-        assert!(matches!(picker.prompt(), Some(Prompt::Snooze(_))));
-        assert_eq!(
-            press(&mut picker, KeyCode::Char('1')),
-            t3_op("t3-done", Op::Snooze { until: NOW + 3_600 })
-        );
-        assert_eq!(press(&mut picker, KeyCode::Char('u')), Effect::None);
-        assert!(picker.message_is_error());
-        assert_eq!(
-            picker.message(),
-            Some("T3 marks a thread read when you open it")
-        );
-
-        select(&mut picker, "t3-seen");
-        assert_eq!(
-            press(&mut picker, KeyCode::Char('u')),
-            t3_op("t3-seen", Op::MarkUnread)
-        );
-        select(&mut picker, "t3-pinned");
-        assert_eq!(
-            press(&mut picker, KeyCode::Char('p')),
-            t3_op("t3-pinned", Op::Unpin)
-        );
-        select(&mut picker, "t3-snoozed");
-        assert_eq!(
-            press(&mut picker, KeyCode::Char('z')),
-            t3_op("t3-snoozed", Op::Unsnooze)
-        );
-        select(&mut picker, "t3-settled");
-        assert_eq!(
-            press(&mut picker, KeyCode::Char('s')),
-            t3_op("t3-settled", Op::Unsettle)
-        );
-    }
-
-    #[test]
-    fn rename_and_forget_stay_with_t3_and_undo_stays_with_herdr() {
-        let mut picker = Picker::new(Item::t3_shelf(NOW), None, &closed_sections());
-        select(&mut picker, "t3-done");
-        for key in ['r', 'D'] {
-            assert_eq!(
-                press(&mut picker, KeyCode::Char(key)),
-                Effect::None,
-                "{key}"
-            );
-            assert!(picker.message_is_error(), "{key}");
-            assert_eq!(
-                picker.message(),
-                Some("rename or forget T3 threads in T3"),
-                "{key}"
-            );
-            assert!(picker.prompt().is_none());
-        }
-        assert_eq!(press(&mut picker, KeyCode::Char('U')), Effect::Undo);
-        press(&mut picker, KeyCode::Char('/'));
-        press(&mut picker, KeyCode::Char('s'));
-        assert_eq!(picker.filter(), "s");
-    }
-
-    #[test]
-    fn t3_threads_join_herdr_agents_of_the_same_rank_by_recency_and_snoozes_wake_in_order() {
-        let t3 = |id: &str, updated_ago: i64, snoozed_for: Option<i64>, settled: bool| {
-            crate::t3::T3Thread {
-                updated_at: NOW - updated_ago,
-                snoozed_until: snoozed_for.map(|secs| NOW + secs),
-                settled,
-                ..t3_thread(id, "completed")
-            }
-        };
-        let snapshot = crate::t3::Snapshot {
-            environment_id: "env".into(),
-            projects: std::collections::BTreeMap::new(),
-            threads: vec![
-                t3("t3 settled", 600, None, true),
-                t3("t3 settled just now", 1, None, true),
-                t3("t3 wakes late", 60, Some(600), false),
-                t3("t3 older", 7_200, None, false),
-                t3("t3 wakes soon", 60, Some(30), false),
-                t3("t3 newer", 60, None, false),
-            ],
-        };
-        let mut herdr = shelf();
-        for item in &mut herdr {
-            item.row.changed_at = Some(NOW - 120);
-        }
-        let combined = combine(herdr, crate::t3::items(&snapshot, NOW));
-        let labels: Vec<&str> = combined.iter().map(|item| item.row.label()).collect();
-        assert_eq!(
-            labels,
-            [
-                "api refactor",
-                "t3 newer",
-                "t3 older",
-                "t3 wakes soon",
-                "bench run",
-                "t3 wakes late",
-                "t3 settled just now",
-                "release notes",
-                "old spike",
-                "t3 settled",
-            ]
-        );
-    }
-
-    #[test]
-    fn t3_and_herdr_rows_share_one_recency_order_with_closed_herdr_threads_last() {
-        let herdr = Fixture::new(
-            NOW,
-            &[
-                ("p1", "changed long ago", Status::Idle),
-                ("p2", "just changed", Status::Idle),
-                ("p3", "closed recently", Status::Idle),
-            ],
-        )
-        .act("p3", Action::ToggleUnread)
-        .close("p3");
-        let mut items = listed(&herdr);
-        for (item, ago) in items.iter_mut().zip([100, 10, 5]) {
-            item.row.changed_at = Some(NOW - ago);
-        }
-        let snapshot = crate::t3::Snapshot {
-            environment_id: "env".into(),
-            projects: std::collections::BTreeMap::new(),
-            threads: vec![crate::t3::T3Thread {
-                updated_at: NOW - 50,
-                unseen: false,
-                ..t3_thread("t3 thread", "completed")
-            }],
-        };
-        let combined = combine(items, crate::t3::items(&snapshot, NOW));
-        let labels: Vec<&str> = combined.iter().map(|item| item.row.label()).collect();
-        assert_eq!(
-            labels,
-            [
-                "just changed",
-                "t3 thread",
-                "changed long ago",
-                "closed recently"
-            ]
-        );
-    }
-
-    #[test]
-    fn a_t3_thread_that_just_blocked_comes_before_herdr_agents_idle_for_longer() {
-        let herdr = Fixture::new(
-            NOW,
-            &[
-                ("p1", "idle for a day", Status::Idle),
-                ("p2", "also idle", Status::Idle),
-            ],
-        );
-        let mut items = listed(&herdr);
-        for item in &mut items {
-            item.row.changed_at = Some(NOW - 86_400);
-        }
-        let snapshot = crate::t3::Snapshot {
-            environment_id: "env".into(),
-            projects: std::collections::BTreeMap::new(),
-            threads: vec![crate::t3::T3Thread {
-                updated_at: NOW - 30,
-                ..t3_thread("t3 blocked", "waiting")
-            }],
-        };
-        let combined = combine(items, crate::t3::items(&snapshot, NOW));
-        let labels: Vec<&str> = combined.iter().map(|item| item.row.label()).collect();
-        assert_eq!(labels, ["t3 blocked", "idle for a day", "also idle"]);
-    }
-
-    #[test]
-    fn parking_moves_on_to_a_t3_thread_that_needs_you_more() {
-        let herdr = Fixture::new(
-            NOW,
-            &[
-                ("p1", "api refactor", Status::Idle),
-                ("p2", "fix flaky test", Status::Done),
-            ],
-        )
-        .act("p1", Action::ToggleSettle);
-        let mut items = listed(&herdr);
-        let snapshot = crate::t3::Snapshot {
-            environment_id: "env".into(),
-            projects: std::collections::BTreeMap::new(),
-            threads: vec![t3_thread("t3-waiting", "waiting")],
-        };
-        items.extend(crate::t3::items(&snapshot, NOW));
-        let mut picker = Picker::new(items, None, &closed_sections());
-        picker.move_on_from("k-p1", 0);
-        assert_eq!(
-            picker.selected().map(|item| item.row.label()),
-            Some("t3-waiting")
-        );
-    }
-
-    #[test]
-    fn control_keys_on_a_t3_thread_act_as_on_herdr_rows_and_ctrl_p_still_moves() {
-        let mut picker = Picker::new(with_t3(), None, &closed_sections());
-        select(&mut picker, "t3-done");
+    fn ctrl_with_a_triage_key_acts_as_the_key_and_ctrl_p_still_moves() {
+        let mut picker = Picker::new(items(), Some("p2"), &closed_sections());
         let ctrl = |picker: &mut Picker, c| {
             picker.key(
                 KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
@@ -2271,56 +1861,67 @@ mod tests {
         };
         assert_eq!(
             ctrl(&mut picker, 's'),
-            t3_op("t3-done", crate::t3::Op::Settle)
+            Effect::Apply {
+                key: "k-p2".into(),
+                action: Action::ToggleSettle
+            }
         );
-        assert_eq!(ctrl(&mut picker, 'r'), Effect::None);
-        assert!(picker.prompt().is_none());
         ctrl(&mut picker, 'p');
         assert_eq!(
             picker.selected().map(|item| item.row.label()),
-            Some("terraform plan")
+            Some("api refactor")
         );
     }
 
     #[test]
-    fn a_t3_change_moves_the_cursor_on_only_if_you_have_not_moved_since() {
-        let fixture = Fixture::new(NOW, &[("p1", "needs you", Status::Done)]);
-        let snapshot = |settled| crate::t3::Snapshot {
-            environment_id: "env".into(),
-            projects: std::collections::BTreeMap::new(),
-            threads: vec![crate::t3::T3Thread {
-                settled,
-                ..t3_thread("t3-a", "idle")
-            }],
-        };
-        let shown = |settled| {
-            let mut items = listed(&fixture);
-            items.extend(crate::t3::items(&snapshot(settled), NOW));
-            items
-        };
-        let mut picker = Picker::new(shown(false), None, &closed_sections());
-        select(&mut picker, "t3-a");
-        press(&mut picker, KeyCode::Char('s'));
-        picker.asked_t3("t3-a");
-        picker.refresh(shown(true), &closed_sections());
-        picker.t3_done("t3-a", crate::t3::Op::Settle, Ok(crate::t3::Done::Applied));
+    fn rows_go_by_rank_then_newest_change_with_snoozes_in_wake_order_and_closed_threads_last() {
+        let fixture = Fixture::new(
+            NOW,
+            &[
+                ("p1", "settled long ago", Status::Idle),
+                ("p2", "wakes late", Status::Idle),
+                ("p3", "older", Status::Idle),
+                ("p4", "closed recently", Status::Idle),
+                ("p5", "pinned", Status::Idle),
+                ("p6", "settled just now", Status::Idle),
+                ("p7", "wakes soon", Status::Idle),
+                ("p8", "newer", Status::Blocked),
+            ],
+        )
+        .act("p1", Action::ToggleSettle)
+        .act("p2", Action::Snooze(NOW + 600))
+        .act("p4", Action::ToggleUnread)
+        .close("p4")
+        .act("p5", Action::TogglePin)
+        .act("p6", Action::ToggleSettle)
+        .act("p7", Action::Snooze(NOW + 30));
+        let mut items = listed(&fixture);
+        for item in &mut items {
+            let ago = match item.row.label() {
+                "settled long ago" => 600,
+                "older" | "wakes soon" => 7_200,
+                "closed recently" | "settled just now" => 1,
+                _ => 60,
+            };
+            item.row.changed_at = Some(NOW - ago);
+        }
+        items.sort_by(|a, b| b.row.label().cmp(a.row.label()));
+        let labels: Vec<String> = ordered(items)
+            .iter()
+            .map(|item| item.row.label().to_owned())
+            .collect();
         assert_eq!(
-            picker.selected().map(|item| item.row.label()),
-            Some("needs you")
-        );
-
-        let mut picker = Picker::new(shown(false), None, &closed_sections());
-        select(&mut picker, "t3-a");
-        press(&mut picker, KeyCode::Char('s'));
-        picker.asked_t3("t3-a");
-        press(&mut picker, KeyCode::Char('k'));
-        press(&mut picker, KeyCode::Char('j'));
-        picker.refresh(shown(true), &closed_sections());
-        picker.t3_done("t3-a", crate::t3::Op::Settle, Ok(crate::t3::Done::Applied));
-        assert_eq!(
-            picker.selected().map(|item| item.row.label()),
-            None,
-            "stays where you put it: the settled section"
+            labels,
+            [
+                "pinned",
+                "newer",
+                "older",
+                "closed recently",
+                "wakes soon",
+                "wakes late",
+                "settled just now",
+                "settled long ago",
+            ]
         );
     }
 }
