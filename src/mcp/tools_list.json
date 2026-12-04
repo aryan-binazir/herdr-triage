@@ -164,7 +164,7 @@
     {
       "name": "herdr_wait",
       "title": "Wait for an agent",
-      "description": "Wait until an open thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn.",
+      "description": "Wait until an open thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn. Pass `threads` in place of `thread` to wait on several: it returns when the first stops, with every one at rest by then under `stopped`, each as a wait on it alone answers, and the ids still going under `working`.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -172,15 +172,22 @@
             "type": "string",
             "description": "A thread id from herdr_threads or herdr_launch, or its pane id."
           },
+          "threads": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "maxItems": 20,
+            "description": "Thread ids to wait on together, in place of `thread`: pass one or the other."
+          },
           "timeout_ms": {
             "type": "integer",
             "minimum": 0,
             "description": "Default 30000; kept between 1 and 50000."
           }
         },
-        "required": [
-          "thread"
-        ],
+        "required": [],
         "additionalProperties": false
       },
       "annotations": {

@@ -537,6 +537,7 @@ mod tests {
             ("string", json!("x")),
             ("integer", json!(1)),
             ("boolean", json!(true)),
+            ("array", json!(["x"])),
         ];
         let sample = |property: &Value| {
             let of_its_type = |(kind, _): &&(&str, Value)| property["type"] == *kind;
@@ -559,9 +560,9 @@ mod tests {
             let (with_every, with_required_only) = match name {
                 "herdr_projects" | "herdr_capabilities" => (None, None),
                 "herdr_launch" => (Some("project_not_found"), Some("project_required")),
-                "herdr_send" | "herdr_read" | "herdr_wait" => {
-                    (Some("thread_not_found"), Some("thread_not_found"))
-                }
+                "herdr_send" | "herdr_read" => (Some("thread_not_found"), Some("thread_not_found")),
+                // It takes `thread` or `threads`, never both and never neither.
+                "herdr_wait" => (Some("invalid_arguments"), Some("invalid_arguments")),
                 "herdr_threads" => (Some("project_not_found"), None),
                 "herdr_organize" => (Some("thread_not_found"), Some("invalid_arguments")),
                 other => panic!("say what {other} answers when its arguments are taken"),
@@ -608,7 +609,7 @@ mod tests {
                 let of_another_type = samples
                     .iter()
                     .filter(|(kind, _)| described["type"] != *kind);
-                for (_, wrong) in of_another_type.chain([&("array", json!([]))]) {
+                for (_, wrong) in of_another_type {
                     let mut mistyped = every.clone();
                     mistyped[property] = wrong.clone();
                     refused(mistyped, "invalid type");
@@ -1339,6 +1340,165 @@ mod tests {
         let waited = rig.ok("herdr_wait", json!({"thread": "w1:p1"}));
         assert_eq!(waited["timed_out"], false);
         assert!(waited["next"].as_str().unwrap().contains("ask the user"));
+    }
+
+    fn three_working() -> Rig {
+        let agents = ["w1:p1", "w1:p2", "w1:p3"].map(|pane| resumable(pane, "working", 3));
+        rig(agents.to_vec(), None)
+    }
+
+    fn listings(rig: &Rig) -> usize {
+        rig.fake.take("agent.list").len()
+    }
+
+    fn listings_of_one_view(rig: &mut Rig) -> usize {
+        rig.fake.requests.lock().unwrap().clear();
+        rig.threads();
+        listings(rig)
+    }
+
+    fn ids(threads: &Value) -> Vec<&str> {
+        let threads = threads.as_array().unwrap().iter();
+        threads
+            .map(|thread| {
+                thread["thread"]
+                    .as_str()
+                    .unwrap_or_else(|| thread.as_str().unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_wait_on_several_threads_returns_the_first_to_stop_asking_herdr_once_per_poll() {
+        let mut rig = three_working();
+        let one_view = listings_of_one_view(&mut rig);
+        let mut listed = 0;
+        rig.fake.on("agent.list", move |agents| {
+            listed += 1;
+            if listed == one_view + 2 {
+                agents[1]["agent_status"] = json!("done");
+            }
+        });
+        let threads = json!(["w1:p1", "w1:p2", "w1:p3"]);
+        let waited = rig.ok("herdr_wait", json!({"threads": threads}));
+        assert_eq!(waited["timed_out"], false);
+        assert_eq!(ids(&waited["stopped"]), [key("w1:p2")]);
+        let stopped = &waited["stopped"][0];
+        assert_eq!(
+            (&stopped["state"], &stopped["timed_out"], &stopped["next"]),
+            (
+                &json!("done"),
+                &json!(false),
+                &json!("herdr_read shows what it did.")
+            )
+        );
+        assert_eq!(stopped["pane_id"], "w1:p2");
+        assert_eq!(ids(&waited["working"]), [key("w1:p1"), key("w1:p3")]);
+
+        let counts = rig.fake.counts();
+        assert_eq!(
+            counts["agent.list"],
+            one_view + 3 + one_view,
+            "a view, three polls and a view, whatever the number of threads"
+        );
+        for per_thread in ["agent.wait", "agent.get"] {
+            assert!(!counts.contains_key(per_thread), "{per_thread}: {counts:?}");
+        }
+    }
+
+    #[test]
+    fn a_wait_on_several_threads_answers_at_once_with_every_one_already_at_rest() {
+        let mut rig = three_working();
+        {
+            let mut agents = rig.fake.agents.lock().unwrap();
+            agents[1]["agent_status"] = json!("blocked");
+            agents[2]["agent_status"] = json!("idle");
+        }
+        let one_view = listings_of_one_view(&mut rig);
+        let named_twice = json!(["w1:p1", "w1:p2", key("w1:p2"), "w1:p3"]);
+        let waited = rig.ok("herdr_wait", json!({"threads": named_twice}));
+        assert_eq!(listings(&rig), one_view, "nothing was polled");
+        assert_eq!(waited["timed_out"], false);
+        assert_eq!(ids(&waited["stopped"]), [key("w1:p2"), key("w1:p3")]);
+        assert_eq!(ids(&waited["working"]), [key("w1:p1")]);
+        let next = |at: usize| waited["stopped"][at]["next"].as_str().unwrap();
+        assert!(next(0).contains("ask the user"), "{}", next(0));
+        assert_eq!(next(1), "herdr_read shows what it did.");
+    }
+
+    #[test]
+    fn a_wait_on_several_threads_that_runs_out_names_them_all_as_still_working() {
+        let mut rig = three_working();
+        let waited = rig.ok(
+            "herdr_wait",
+            json!({"threads": ["w1:p1", "w1:p3"], "timeout_ms": 5}),
+        );
+        assert_eq!(
+            (&waited["timed_out"], &waited["stopped"]),
+            (&json!(true), &json!([]))
+        );
+        assert_eq!(ids(&waited["working"]), [key("w1:p1"), key("w1:p3")]);
+        assert!(
+            waited["next"]
+                .as_str()
+                .unwrap()
+                .contains("herdr_wait again")
+        );
+    }
+
+    #[test]
+    fn a_thread_whose_pane_is_closed_or_closes_while_several_are_waited_on_is_at_rest() {
+        let mut rig = three_working();
+        rig.threads();
+        rig.fake.on("agent.list", |agents| {
+            agents.retain(|agent| agent["pane_id"] != "w1:p1");
+        });
+        let waited = rig.ok("herdr_wait", json!({"threads": ["w1:p1", "w1:p2"]}));
+        assert_eq!(ids(&waited["stopped"]), [key("w1:p1")]);
+        let gone = &waited["stopped"][0];
+        assert_eq!(
+            (&gone["open"], &gone["timed_out"]),
+            (&json!(false), &json!(false))
+        );
+        assert!(gone["next"].as_str().unwrap().contains("no longer listed"));
+        assert_eq!(ids(&waited["working"]), [key("w1:p2")]);
+
+        rig.fake.agents.lock().unwrap()[1]["agent_status"] = json!("idle");
+        let settled = key("w1:p3");
+        rig.ok(
+            "herdr_organize",
+            json!({"action": "settle", "thread": settled}),
+        );
+        rig.fake.agents.lock().unwrap()[0]["agent_status"] = json!("working");
+        let waited = rig.ok("herdr_wait", json!({"threads": [settled, "w1:p2"]}));
+        assert_eq!(ids(&waited["stopped"]), [settled.as_str()]);
+        let closed = &waited["stopped"][0];
+        assert_eq!(
+            (&closed["open"], &closed["parked"]),
+            (&json!(false), &json!("settled"))
+        );
+        assert!(closed["next"].as_str().unwrap().contains("reopen"));
+    }
+
+    #[test]
+    fn a_wait_takes_one_thread_or_a_list_of_known_ones_and_refuses_the_rest_unwaited() {
+        let mut rig = three_working();
+        let unknown = rig.failure("herdr_wait", json!({"threads": ["w1:p1", "w9:p9"]}));
+        assert_eq!(unknown["code"], "thread_not_found");
+        assert!(unknown["message"].as_str().unwrap().contains("`w9:p9`"));
+        assert!(!rig.fake.counts().contains_key("agent.wait"));
+
+        let too_many: Vec<String> = (0..21).map(|n| format!("w1:p{n}")).collect();
+        for arguments in [
+            json!({"thread": "w1:p1", "threads": ["w1:p2"]}),
+            json!({}),
+            json!({"threads": []}),
+            json!({"threads": too_many}),
+        ] {
+            let refused = rig.failure("herdr_wait", arguments.clone());
+            assert_eq!(refused["code"], "invalid_arguments", "{arguments}");
+        }
+        assert_eq!(listings(&rig), 1, "only the unknown id was looked up");
     }
 
     #[test]

@@ -168,7 +168,7 @@ time. It speaks MCP over stdin and stdout; there is no daemon, port or login. In
 | `herdr_launch` | Start an agent in a new Git worktree (its own workspace) of a project open in Herdr or a local Git checkout, optionally with its first message |
 | `herdr_send` | Message an open thread's agent between turns |
 | `herdr_read` | The recent text on a thread's terminal |
-| `herdr_wait` | Wait until a thread's agent stops working |
+| `herdr_wait` | Wait until a thread's agent stops working, or until the first of several does |
 | `herdr_threads` | Threads with their triage state, the caller's own first |
 | `herdr_organize` | Everything the picker does to a thread: settle, unsettle, snooze, wake, reopen, pin, unpin, mark read or unread, rename, undo, forget |
 
@@ -407,6 +407,13 @@ missing that you turned the server off.
   working. An agent stopped at a prompt Herdr does not recognize as one also reads as working, so
   the answer tells the caller to read the thread. The server answers one request at a time, so a
   wait delays a call made alongside it.
+- **Waiting on several threads** takes `threads` (up to 20 ids) in place of `thread` and returns
+  when the first of them stops, or at the timeout. The answer lists every one at rest by then
+  under `stopped`, each as a wait on it alone would answer and with its own `next` (a blocked one
+  is yours to answer), and the ids still going under `working`; an id no thread answers to is
+  refused before any waiting. A thread whose pane is closed, or closes meanwhile, counts as
+  stopped. Herdr waits on one agent at a time, so the server asks it for its list of agents five
+  times a second, once however many threads are named.
 - A retried launch with the same `request_id` returns the first launch instead of starting a
   second, for as long as the server process lives.
 
@@ -584,6 +591,9 @@ and writes the state above, so the list and the server agree. What changes:
   can run a moment behind: an agent core says is mid-turn or at a dialog is neither settled,
   marked unread nor sent to, and one whose turn core says is over can be. Only the app knows
   a finished turn from one you have seen, so idle and done are its own.
+- `herdr_wait` with `threads` lists the app's spaces four times a second, once however many
+  threads are named, and reads only the ones that stopped. A terminal that went away meanwhile
+  counts as stopped.
 - `herdr_send` answers once core has seen the agent's turn start, so a `herdr_wait` that
   follows waits for that turn. It is `agent_prompt_stalled` if core saw none within its five
   seconds, or if the agent had started a turn of its own as the message was typed. Core

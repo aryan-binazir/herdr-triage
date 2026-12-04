@@ -11,10 +11,10 @@ use serde_json::{Value, json};
 use super::Env;
 use super::config::{Config, HARNESSES};
 use super::ops::{
-    Done, Failure, LIST_DEFAULT, LaunchArgs, READ_DEFAULT_CHARS, READ_DEFAULT_LINES,
-    READ_MAX_CHARS, READ_MAX_LINES, Run, SENT, Tool, WAIT_DEFAULT_MS, WAIT_MAX_MS, after_launch,
-    after_wait, capabilities, decode, one_line, rfc3339, selection_json, slug, snooze_until,
-    suffix, typeable,
+    Awaited, Done, Failure, GONE, LIST_DEFAULT, LaunchArgs, READ_DEFAULT_CHARS, READ_DEFAULT_LINES,
+    READ_MAX_CHARS, READ_MAX_LINES, Run, SENT, Tool, WAIT_DEFAULT_MS, WAIT_MAX_MS, WaitArgs,
+    after_launch, after_wait, capabilities, decode, one_line, rfc3339, selection_json, slug,
+    snooze_until, stopped_thread, suffix, typeable, wait_threads, waited_for_several,
 };
 use crate::herdr::compact_screen;
 
@@ -781,12 +781,13 @@ fn thread_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_wait",
             title: "Wait for an agent",
-            description: "Wait until a thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn.",
+            description: "Wait until a thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn. Pass `threads` in place of `thread` to wait on several: it returns when the first stops, with every one at rest by then under `stopped`, each as a wait on it alone answers, and the ids still going under `working`.",
             properties: json!({
                 "thread": thread,
+                "threads": wait_threads(),
                 "timeout_ms": {"type": "integer", "minimum": 0, "description": format!("Default {WAIT_DEFAULT_MS}; kept between 1 and {WAIT_MAX_MS}.")},
             }),
-            required: &["thread"],
+            required: &[],
             read_only: true,
             destructive: false,
             run: Run::App(wait_tool),
@@ -1302,28 +1303,23 @@ fn read_tool(call: &Call, arguments: Value) -> Done {
 }
 
 fn wait_tool(call: &Call, arguments: Value) -> Done {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Args {
-        thread: String,
-        timeout_ms: Option<u64>,
-    }
-    let args: Args = decode(arguments)?;
-    call.listing()?.agent(&args.thread)?;
-    let timeout = args
-        .timeout_ms
-        .unwrap_or(WAIT_DEFAULT_MS)
-        .clamp(1, WAIT_MAX_MS);
+    let args = WaitArgs::decode(arguments)?;
+    let timeout = args.timeout_ms;
+    let id = match args.awaited {
+        Awaited::One(thread) => thread,
+        Awaited::Many(threads) => return wait_for_first(call, threads, timeout),
+    };
+    call.listing()?.agent(&id)?;
     let until = Instant::now() + Duration::from_millis(timeout);
     let (timed_out, listing) = loop {
         let left = until.saturating_duration_since(Instant::now());
         let seconds = left.as_nanos().div_ceil(1_000_000_000).max(1).to_string();
         let waited = call.hc_within(
-            &["wait", &args.thread, "--json", "--timeout", &seconds],
+            &["wait", &id, "--json", "--timeout", &seconds],
             left + call.app.patience,
         )?;
         let listing = call.listing()?;
-        let mid_turn = listing.agent(&args.thread)?.terminal.status.as_deref() == Some("working");
+        let mid_turn = listing.agent(&id)?.terminal.status.as_deref() == Some("working");
         // Core ends a wait at once on news it had not shown yet, though the agent is mid-turn.
         let timed_out = waited["reason"] == "timeout" || (mid_turn && Instant::now() >= until);
         if timed_out || !mid_turn {
@@ -1331,7 +1327,7 @@ fn wait_tool(call: &Call, arguments: Value) -> Done {
         }
         thread::sleep(Duration::from_millis(100));
     };
-    let thread = call.find(&listing, &args.thread)?;
+    let thread = call.find(&listing, &id)?;
     let mut result = thread.describe();
     result["timed_out"] = timed_out.into();
     let (mid_turn, blocked) = match thread.status() {
@@ -1340,6 +1336,50 @@ fn wait_tool(call: &Call, arguments: Value) -> Done {
     };
     result["next"] = after_wait(mid_turn, blocked).into();
     Ok(result)
+}
+
+const WAIT_POLL: Duration = Duration::from_millis(250);
+
+/// `hc wait` watches one terminal, so several are watched in the app's one listing of them all.
+fn wait_for_first(call: &Call, named: Vec<String>, timeout_ms: u64) -> Done {
+    let until = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut listing = call.listing()?;
+    let mut ids: Vec<String> = Vec::new();
+    for id in named {
+        listing.agent(&id)?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    loop {
+        let going = |id: &String| {
+            let agent = listing.agent(id);
+            agent.is_ok_and(|place| place.terminal.status.as_deref() == Some("working"))
+        };
+        let (working, stopped): (Vec<String>, Vec<String>) = ids.iter().cloned().partition(going);
+        let left = until.saturating_duration_since(Instant::now());
+        if stopped.is_empty() && !left.is_zero() {
+            thread::sleep(WAIT_POLL.min(left));
+            listing = call.listing()?;
+            continue;
+        }
+        let mut entries = Vec::new();
+        for id in stopped {
+            let gone = || stopped_thread(json!({"thread": id, "open": false}), GONE);
+            let read = listing.agent(&id).and_then(|place| call.thread(place));
+            entries.push(match read {
+                Ok(thread) => {
+                    let next = after_wait(false, thread.status() == "blocked");
+                    stopped_thread(thread.describe(), next)
+                }
+                Err(missing) if matches!(&*missing.code, "thread_not_found" | "not_found") => {
+                    gone()
+                }
+                Err(failure) => return Err(failure),
+            });
+        }
+        return Ok(waited_for_several(&entries, &working));
+    }
 }
 
 pub(super) fn threads_tool(call: &Call, arguments: Value) -> Done {
@@ -2702,6 +2742,145 @@ exit 0
             (&ended["timed_out"], &ended["next"]),
             (&json!(false), &json!("herdr_read shows what it did."))
         );
+    }
+
+    fn working(rig: &Rig, terminals: &[&str]) -> Value {
+        let tabs: Vec<Value> = terminals
+            .iter()
+            .map(|t| tab(&format!("tb-{t}"), "1", false, json!([agent(t, "working")])))
+            .collect();
+        let spaces = json!([space("sp1", "alpha", "/src/alpha", json!(tabs))]);
+        rig.shows(&spaces);
+        json!({"spaces": spaces, "recent": []})
+    }
+
+    fn ids(threads: &Value) -> Vec<&str> {
+        let threads = threads.as_array().unwrap().iter();
+        threads
+            .map(|thread| {
+                thread["thread"]
+                    .as_str()
+                    .unwrap_or_else(|| thread.as_str().unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_wait_on_several_threads_returns_the_first_to_stop_listing_the_app_once_per_poll() {
+        let rig = rig();
+        let all_working = working(&rig, &["t1", "t2", "t3"]);
+        let tabs = json!([
+            tab("tb1", "1", false, json!([agent("t1", "working")])),
+            tab("tb2", "2", false, json!([agent("t2", "done")])),
+            tab("tb3", "3", false, json!([agent("t3", "working")])),
+        ]);
+        rig.shows(&json!([space("sp1", "alpha", "/src/alpha", tabs)]));
+        rig.has("t2", &json!({}));
+        rig.says_at_first("herdr-app ls", 2, &all_working);
+
+        let waited = rig.ok("herdr_wait", json!({"threads": ["t1", "t2", "t3"]}));
+        assert_eq!(
+            rig.ran(),
+            [
+                "herdr-app ls",
+                "herdr-app ls",
+                "herdr-app ls",
+                "hc get t2 --json"
+            ],
+            "one listing a poll, and only the stopped thread is read"
+        );
+        assert_eq!(waited["timed_out"], false);
+        assert_eq!(ids(&waited["stopped"]), ["t2"]);
+        let stopped = &waited["stopped"][0];
+        assert_eq!(
+            (&stopped["state"], &stopped["timed_out"], &stopped["next"]),
+            (
+                &json!("done"),
+                &json!(false),
+                &json!("herdr_read shows what it did.")
+            )
+        );
+        assert_eq!(stopped["turn"], 2);
+        assert_eq!(ids(&waited["working"]), ["t1", "t3"]);
+    }
+
+    #[test]
+    fn a_wait_on_several_threads_answers_at_once_with_every_one_already_at_rest() {
+        let rig = rig();
+        three_agents(&rig);
+        let waited = rig.ok("herdr_wait", json!({"threads": ["t1", "t2", "t2", "t3"]}));
+        assert_eq!(
+            rig.ran(),
+            ["herdr-app ls", "hc get t2 --json", "hc get t3 --json"]
+        );
+        assert_eq!(waited["timed_out"], false);
+        assert_eq!(ids(&waited["stopped"]), ["t2", "t3"]);
+        assert_eq!(ids(&waited["working"]), ["t1"]);
+        let next = |at: usize| waited["stopped"][at]["next"].as_str().unwrap();
+        assert!(next(0).contains("ask the user"), "{}", next(0));
+        assert_eq!(next(1), "herdr_read shows what it did.");
+    }
+
+    #[test]
+    fn a_wait_on_several_threads_that_runs_out_names_them_all_as_still_working() {
+        let rig = rig();
+        working(&rig, &["t1", "t2"]);
+        let waited = rig.ok(
+            "herdr_wait",
+            json!({"threads": ["t1", "t2"], "timeout_ms": 300}),
+        );
+        assert_eq!(
+            (&waited["timed_out"], &waited["stopped"]),
+            (&json!(true), &json!([]))
+        );
+        assert_eq!(ids(&waited["working"]), ["t1", "t2"]);
+        assert!(
+            waited["next"]
+                .as_str()
+                .unwrap()
+                .contains("herdr_wait again")
+        );
+        let ran = rig.ran();
+        assert!(ran.len() > 1, "it listed again: {ran:?}");
+        assert!(ran.iter().all(|ran| ran == "herdr-app ls"), "{ran:?}");
+    }
+
+    #[test]
+    fn a_thread_that_goes_away_while_several_are_waited_on_is_at_rest() {
+        let rig = rig();
+        let both = working(&rig, &["t1", "t2"]);
+        working(&rig, &["t1"]);
+        rig.says_at_first("herdr-app ls", 1, &both);
+        let waited = rig.ok("herdr_wait", json!({"threads": ["t1", "t2"]}));
+        assert_eq!(rig.ran(), ["herdr-app ls", "herdr-app ls"]);
+        assert_eq!(
+            waited["stopped"],
+            json!([{"thread": "t2", "open": false, "timed_out": false,
+                "next": "It is no longer listed: herdr_threads shows the threads there are."}])
+        );
+        assert_eq!(ids(&waited["working"]), ["t1"]);
+    }
+
+    #[test]
+    fn a_wait_takes_one_thread_or_a_list_of_known_ones_and_refuses_the_rest_unwaited() {
+        let rig = rig();
+        three_agents(&rig);
+        let unknown = rig.failure("herdr_wait", json!({"threads": ["t1", "t9"]}));
+        assert_eq!(unknown["code"], "thread_not_found");
+        assert!(unknown["message"].as_str().unwrap().contains("`t9`"));
+        assert_eq!(rig.ran(), ["herdr-app ls"]);
+
+        let too_many: Vec<String> = (0..21).map(|n| format!("t{n}")).collect();
+        for arguments in [
+            json!({"thread": "t1", "threads": ["t2"]}),
+            json!({}),
+            json!({"threads": []}),
+            json!({"threads": too_many}),
+        ] {
+            let refused = rig.failure("herdr_wait", arguments.clone());
+            assert_eq!(refused["code"], "invalid_arguments", "{arguments}");
+        }
+        assert!(rig.ran().is_empty(), "the app was asked nothing");
     }
 
     fn triaged(rig: &Rig) {
