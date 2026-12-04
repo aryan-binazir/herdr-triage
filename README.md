@@ -110,8 +110,9 @@ and refused. A time that has passed while the prompt was open is refused too:
   once its turn ends (`snoozed · 45m · closes when done`), but never while you are on it: then it
   closes once you are on another agent. Codex only reports its session to Herdr when it runs
   without its shared app-server: start it with `codex --no-daemon` (or alias `codex` to that).
-  Antigravity (`agy`) reports its conversation when it gets its first prompt, so one closed
-  before that has no session to resume.
+  Antigravity (`agy`) needs `herdr integration install antigravity-cli`, whose hook runs on
+  `python3`; it reports its conversation when it gets its first prompt, so one closed before
+  that has no session to resume.
 - **After a Herdr restart,** Herdr relaunches restored agents; state changes in the first 20 seconds
   are not treated as new activity, so parked threads stay parked.
 - **Reopening:** unsettling, waking or opening a closed thread starts a new tab in its workspace (or
@@ -342,8 +343,8 @@ harnesses:
     # unless your `codex` command already passes it: Codex refuses the flag twice.
     args: []
   agy:
-    # model: gemini-4-neon      # an identifier `agy models` lists, not a display name
-    # effort: medium            # low, medium, high, xhigh, max, as the model allows
+    # model: gemini-4-neon-medium   # a slug `agy models` lists, not a display name
+    # effort: medium                # low, medium, high, xhigh, max, as the model allows
     args: []
 
 # Per project (the repository's name, or the workspace's label): override any of the above.
@@ -363,7 +364,8 @@ worktree:
 The caller can name a `harness`, `model` or `effort` for one launch; otherwise the project's
 settings apply, then the harness's, then the built-in defaults above, so a file that only sets
 `worktree` still launches pi on Opus 5.5 at medium. They become `pi --model M --thinking E`,
-`claude --model M --effort E` or `codex --model M --config model_reasoning_effort=E`, followed by
+`claude --model M --effort E`, `codex --model M --config model_reasoning_effort=E` or
+`agy --model M --effort E`, followed by
 `args`. Put flags you always want there, such as a permission mode. A file that does not parse
 stops every tool with the parse error, rather than launching something you did not ask for or
 missing that you turned the server off.

@@ -622,8 +622,7 @@ pub struct Launch<'a> {
     pub workspace: Option<&'a str>,
     pub cwd: Option<&'a str>,
     pub argv: &'a [String],
-    /// Agent, source and session id.
-    pub session_to_report: Option<(&'a str, &'a str, &'a str)>,
+    pub session_to_report: Option<(&'a str, &'a SessionRef)>,
 }
 
 impl ReopenPlan {
@@ -642,9 +641,7 @@ impl ReopenPlan {
             .as_deref()
             .filter(|id| workspaces.contains(id));
         let session_to_report = match (self.thread.agent.as_deref(), &self.thread.session) {
-            (Some(agent @ ("codex" | "opencode" | "agy")), Some(session)) => {
-                Some((agent, session.source.as_str(), session.value.as_str()))
-            }
+            (Some(agent @ ("codex" | "opencode" | "agy")), Some(session)) => Some((agent, session)),
             _ => None,
         };
         Launch {
@@ -3766,7 +3763,7 @@ mod tests {
         let launch = plan.launch(GEN, &["w1"]);
         assert_eq!(
             launch.session_to_report,
-            Some(("codex", "herdr:codex", "0199-abc"))
+            Some(("codex", codex.thread.session.as_ref().unwrap()))
         );
         assert_eq!(launch.argv, ["codex", "resume", "0199-abc"]);
     }
@@ -3791,7 +3788,7 @@ mod tests {
         let launch = plan.launch(GEN, &["w1"]);
         assert_eq!(
             launch.session_to_report,
-            Some(("agy", "herdr:antigravity_cli", "conv-1"))
+            Some(("agy", agy.thread.session.as_ref().unwrap()))
         );
         assert_eq!(launch.argv, ["agy", "--conversation", "conv-1"]);
     }

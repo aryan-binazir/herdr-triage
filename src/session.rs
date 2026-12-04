@@ -499,8 +499,8 @@ impl Session {
             }
             let pane = herdr.create_tab(launch.workspace, cwd, focus)?;
             let launched = match launch.session_to_report {
-                Some((agent, source, session)) => {
-                    herdr.report_session(&pane, agent, source, session)
+                Some((agent, session)) => {
+                    herdr.report_session(&pane, agent, &session.source, &session.value)
                 }
                 None => Ok(()),
             }

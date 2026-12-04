@@ -35,8 +35,8 @@ harnesses:
     # unless your `codex` command already passes it: Codex refuses the flag twice.
     args: []
   agy:
-    # model: gemini-4-neon      # an identifier `agy models` lists, not a display name
-    # effort: medium            # low, medium, high, xhigh, max, as the model allows
+    # model: gemini-4-neon-medium   # a slug `agy models` lists, not a display name
+    # effort: medium                # low, medium, high, xhigh, max, as the model allows
     args: []
 
 # Per project (the repository's name, or the workspace's label): override any of the above.
