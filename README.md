@@ -594,7 +594,8 @@ and writes the state above, so the list and the server agree. What changes:
   marked unread nor sent to, and one whose turn core says is over can be. Only the app knows
   a finished turn from one you have seen, so idle and done are its own.
 - `herdr_wait` with `threads` lists the app's spaces four times a second, once however many
-  threads are named, and reads only the ones that stopped. A terminal that went away meanwhile
+  threads are named, and reads only the ones the list shows stopped: one core says is mid-turn
+  is still working. A terminal that went away meanwhile
   counts as stopped and comes back as just its id with `open: false`.
 - `herdr_send` answers once core has seen the agent's turn start, so a `herdr_wait` that
   follows waits for that turn. It is `agent_prompt_stalled` if core saw none within its five

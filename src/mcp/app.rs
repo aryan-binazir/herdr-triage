@@ -1351,35 +1351,37 @@ fn wait_for_first(call: &Call, named: Vec<String>, timeout_ms: u64) -> Done {
         }
     }
     loop {
-        let going = |id: &String| {
-            let agent = listing.agent(id);
-            agent.is_ok_and(|place| place.terminal.status.as_deref() == Some("working"))
-        };
-        let (working, stopped): (Vec<String>, Vec<String>) = ids.iter().cloned().partition(going);
-        let left = until.saturating_duration_since(Instant::now());
-        if stopped.is_empty() && !left.is_zero() {
-            thread::sleep(WAIT_POLL.min(left));
-            if Instant::now() < until {
-                listing = call.listing()?;
-            }
-            continue;
-        }
-        let mut entries = Vec::new();
-        for id in stopped {
+        let expired = Instant::now() >= until;
+        let (mut stopped, mut working) = (Vec::new(), Vec::new());
+        for id in &ids {
             let gone = || stopped_thread(json!({"thread": id, "open": false}), GONE);
-            let read = listing.agent(&id).and_then(|place| call.thread(place));
-            entries.push(match read {
+            let Ok(place) = listing.agent(id) else {
+                stopped.push(gone());
+                continue;
+            };
+            if place.terminal.status.as_deref() == Some("working") {
+                working.push(id.clone());
+                continue;
+            }
+            match call.thread(place) {
+                // The app's list can run behind core, which knows the agent is mid-turn.
+                Ok(thread) if thread.status() == "working" => working.push(id.clone()),
                 Ok(thread) => {
                     let next = after_wait(false, thread.status() == "blocked");
-                    stopped_thread(thread.describe(), next)
+                    stopped.push(stopped_thread(thread.describe(), next));
                 }
-                Err(missing) if matches!(&*missing.code, "thread_not_found" | "not_found") => {
-                    gone()
-                }
+                Err(missing) if missing.code == "not_found" => stopped.push(gone()),
                 Err(failure) => return Err(failure),
-            });
+            }
         }
-        return Ok(waited_for_several(&entries, &working));
+        if expired || !stopped.is_empty() {
+            return Ok(waited_for_several(&stopped, &working));
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        thread::sleep(WAIT_POLL.min(left));
+        if Instant::now() < until {
+            listing = call.listing()?;
+        }
     }
 }
 
@@ -2844,6 +2846,22 @@ exit 0
         let ran = rig.ran();
         assert!(ran.len() > 1, "it listed again: {ran:?}");
         assert!(ran.iter().all(|ran| ran == "herdr-app ls"), "{ran:?}");
+    }
+
+    #[test]
+    fn a_thread_core_says_is_mid_turn_is_still_working_whatever_the_apps_list_shows() {
+        let rig = rig();
+        three_agents(&rig);
+        rig.core_has("t3", &json!({}), "working");
+        let waited = rig.ok(
+            "herdr_wait",
+            json!({"threads": ["t1", "t3"], "timeout_ms": 300}),
+        );
+        assert_eq!(
+            (&waited["timed_out"], &waited["stopped"]),
+            (&json!(true), &json!([]))
+        );
+        assert_eq!(ids(&waited["working"]), ["t1", "t3"]);
     }
 
     #[test]
