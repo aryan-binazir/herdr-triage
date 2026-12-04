@@ -80,7 +80,7 @@ the agent runs on. It makes no other network requests.
   a change still landing. In the sidebar's narrow rail there are no rows: `focus` widens
   it first.
 - Browsing: once the cursor has rested 150 ms on a thread, `pane.focus` shows its pane while the
-  list keeps the keyboard (the same 600 ms hold), so the screen follows the cursor. A settled,
+  list keeps the keyboard (the 600 ms hold, ended once the list has it back), so the screen follows the cursor. A settled,
   snoozed or closed thread, or a section row, leaves the screen as it is: showing a settled tab
   brings it back. The
   app counts a shown agent as looked at, so a done one turns idle, as when it is opened. Opening

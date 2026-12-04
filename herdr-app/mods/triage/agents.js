@@ -143,8 +143,6 @@ export class AgentList {
     this.fromAgent = null;
     this.glanced = null;
     this.moves = 0;
-    this.menued = false;
-    // A glance's hold ends once the list has the keyboard back.
     this.glancing = false;
     this.reclaimed = false;
     this.sessions = new Map();
@@ -440,7 +438,6 @@ export class AgentList {
   menu(thread) {
     this.cursor = `thread-${thread.address}`;
     this.pointed = Date.now() + 1500;
-    this.menued = true;
     this.holding = 0;
     const { address, closed, status, pinned, settled, until, queued, unread } = thread;
     openOverlay({ mod: "triage", kind: "popup", width: 216, height: 430,
@@ -462,12 +459,8 @@ export class AgentList {
     this.glanced = null;
   }
 
-  // The list takes the keyboard from `at` (focused()). Back from its right-click menu, esc still
-  // goes where the list was first opened from.
+  // The list takes the keyboard from `at` (focused()): a new visit.
   take(at) {
-    const back = this.menued;
-    this.menued = false;
-    if (back && this.glanced && at?.pane === this.glanced) return;
     this.moves++;
     this.from = at?.pane ?? null;
     this.fromAgent = at?.agent ?? null;
@@ -484,7 +477,7 @@ export class AgentList {
 
   // The keyboard went elsewhere by a click: the person is where they clicked, not browsing.
   lost() {
-    if (!this.menued) this.glanced = null;
+    this.glanced = null;
   }
 
   // The keys moved the cursor: what `browse` checks it is still on when the wait ends.
