@@ -438,24 +438,44 @@ impl Session {
             }
         }
         let closing_alone = self.store.close_lock()?;
+        let mut seen = None;
         let closing = self.locked(|held, state| {
             let generation = held.herdr.server_generation();
             state.confirm_close(close, &generation, held.now(), || {
                 let workspaces = held.herdr.workspaces()?;
                 let agents = held.herdr.agents()?;
-                Ok(agents
+                let observed = agents
                     .iter()
                     .map(|agent| observe(agent, &workspaces))
-                    .collect())
+                    .collect();
+                seen = Some((agents, workspaces));
+                Ok(observed)
             })
         })??;
         let (pane, for_good) = match closing {
             Closing::Close(pane) => (pane, false),
             Closing::CloseForGood(pane) => (pane, true),
-            Closing::KeepOpen(notice) => return Ok(Some(notice)),
             Closing::Skip => return Ok(None),
         };
-        let closed = self.herdr.close_pane(&pane);
+        // Herdr closes a workspace with its last pane, and a reopen would then land elsewhere.
+        let last_in = seen.iter().find_map(|(agents, workspaces)| {
+            let agent = agents.iter().find(|agent| agent.pane_id == pane)?;
+            let panes = workspaces
+                .iter()
+                .find(|w| w.workspace_id == agent.workspace_id)
+                .map_or(0, |w| w.pane_count);
+            (panes <= 1).then_some(agent)
+        });
+        let kept = match last_in {
+            Some(agent) => {
+                let cwd = agent.cwd.as_deref().filter(|dir| Path::new(dir).is_dir());
+                self.herdr
+                    .create_tab(Some(&agent.workspace_id), cwd, false)
+                    .map(drop)
+            }
+            None => Ok(()),
+        };
+        let closed = kept.and_then(|()| self.herdr.close_pane(&pane));
         drop(closing_alone);
         let announced =
             closed.is_ok() && for_good && matches!(self.herdr.notify(CLOSED_FOR_GOOD), Ok(true));
@@ -624,7 +644,6 @@ fn observe(agent: &Agent, workspaces: &[Workspace]) -> Observed {
         pre_session_key: session.map(|_| agent.terminal_key()),
         pane_id: agent.pane_id.clone(),
         terminal_id: agent.terminal_id.clone(),
-        workspace_panes: workspace.map_or(0, |w| w.pane_count),
         status: agent.agent_status,
         seq: agent.state_change_seq,
         focused: agent.focused,
@@ -1021,6 +1040,41 @@ mod tests {
             "the settled thread is listed as closed right away"
         );
         assert_eq!(shown[0].park, Some(Park::Settled));
+    }
+
+    #[test]
+    fn closing_the_last_pane_of_a_workspace_first_opens_a_tab_there() {
+        let fake = two_resumable_agents();
+        fake.workspaces.lock().unwrap()[0]["pane_count"] = json!(1);
+        let (mut session, _) = connect(&fake);
+        fake.requests.lock().unwrap().clear();
+        assert_eq!(session.act(KEY, Action::ToggleSettle).unwrap(), done(KEY));
+        let calls: Vec<Value> = fake
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] == "tab.create" || r["method"] == "pane.close")
+            .map(|r| json!({"method": r["method"], "params": r["params"]}))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                json!({"method": "tab.create",
+                       "params": {"workspace_id": "w1", "cwd": "/tmp", "focus": false}}),
+                json!({"method": "pane.close", "params": {"pane_id": "w1:p1"}}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_last_pane_stays_open_when_herdr_refuses_the_tab() {
+        let fake = two_resumable_agents();
+        fake.workspaces.lock().unwrap()[0]["pane_count"] = json!(1);
+        let (mut session, _) = connect(&fake);
+        fake.fail("tab.create");
+        assert!(session.act(KEY, Action::ToggleSettle).is_err());
+        assert!(fake.take("pane.close").is_empty());
     }
 
     #[test]
@@ -1544,7 +1598,7 @@ mod tests {
     }
 
     #[test]
-    fn opencode_keeps_the_existing_busy_last_pane_and_shared_session_guards() {
+    fn opencode_keeps_the_existing_busy_and_shared_session_guards() {
         let key = "session:opencode:id:ses_original";
         for status in ["working", "blocked"] {
             let fake = opencode_and_claude();
@@ -1569,21 +1623,14 @@ mod tests {
                 "a busy agent snoozes with its pane open"
             );
         }
-        for shared in [false, true] {
-            let fake = opencode_and_claude();
-            if shared {
-                let mut agents = fake.agents.lock().unwrap();
-                let mut duplicate = agents[0].clone();
-                duplicate["pane_id"] = json!("w1:p3");
-                duplicate["terminal_id"] = json!("t-w1:p3");
-                agents.push(duplicate);
-            } else {
-                fake.workspaces.lock().unwrap()[0]["pane_count"] = json!(1);
-            }
-            let (mut session, _) = connect(&fake);
-            session.act(key, Action::ToggleSettle).unwrap();
-            assert!(fake.take("pane.close").is_empty());
-        }
+        let fake = opencode_and_claude();
+        let mut duplicate = fake.agents.lock().unwrap()[0].clone();
+        duplicate["pane_id"] = json!("w1:p3");
+        duplicate["terminal_id"] = json!("t-w1:p3");
+        fake.agents.lock().unwrap().push(duplicate);
+        let (mut session, _) = connect(&fake);
+        session.act(key, Action::ToggleSettle).unwrap();
+        assert!(fake.take("pane.close").is_empty());
     }
 
     #[test]
@@ -1923,7 +1970,7 @@ mod tests {
     }
 
     #[test]
-    fn settles_landing_together_never_close_the_last_pane_of_a_workspace() {
+    fn settles_landing_together_open_one_tab_for_the_workspace_they_empty() {
         let fake = FakeHerdr::start(vec![
             resumable_agent("w1:p1", "working", 3),
             resumable_agent("w1:p2", "working", 4),
@@ -1938,11 +1985,8 @@ mod tests {
             agent["state_change_seq"] = json!(9);
         }
         session.sync().unwrap();
-        assert_eq!(
-            fake.take("pane.close").len(),
-            1,
-            "the workspace keeps a pane"
-        );
+        assert_eq!(fake.take("tab.create").len(), 1, "before the second close");
+        assert_eq!(fake.take("pane.close").len(), 2);
     }
 
     #[test]
@@ -1968,18 +2012,13 @@ mod tests {
             .unwrap();
         fake.take("pane.close");
         drop(held);
-        let outcome = settling.join().unwrap();
-        assert!(fake.take("pane.close").is_empty(), "{outcome:?}");
-        assert!(
-            matches!(
-                outcome,
-                Outcome::Done {
-                    notice: Some(_),
-                    ..
-                }
-            ),
-            "kept open as the workspace's last pane: {outcome:?}"
+        assert_eq!(settling.join().unwrap(), done(KEY));
+        assert_eq!(
+            fake.take("tab.create").len(),
+            1,
+            "it saw the workspace down to its last pane"
         );
+        assert_eq!(fake.take("pane.close"), [json!({"pane_id": "w1:p1"})]);
     }
 
     #[test]
@@ -2202,7 +2241,6 @@ mod tests {
             status: triage::Status::Idle,
             settle_pending: false,
             close_pending: false,
-            workspace_panes: 0,
             title: None,
             launched_by: None,
             thread: Thread::default(),

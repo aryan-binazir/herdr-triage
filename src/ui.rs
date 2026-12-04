@@ -1340,7 +1340,7 @@ mod tests {
     #[test]
     fn notices_that_are_not_errors_have_no_error_mark() {
         let mut picker = picker();
-        picker.inform("kept open: it is the last pane in its workspace".into());
+        picker.inform("kept open: it is the pane you are running in".into());
         let (lines, _) = render(&mut picker, 110, 14);
         assert!(
             lines[13].contains("• kept open") && !lines[13].contains('✗'),

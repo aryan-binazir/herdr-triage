@@ -77,8 +77,6 @@ pub struct Observed {
     pub pre_session_key: Option<String>,
     pub pane_id: String,
     pub terminal_id: String,
-    /// Panes in the agent's workspace; 0 when Herdr did not list the workspace.
-    pub workspace_panes: usize,
     pub status: Status,
     pub seq: u64,
     pub focused: bool,
@@ -559,7 +557,6 @@ pub struct Close {
     pane_id: String,
     terminal_id: String,
     seq: u64,
-    workspace_panes: usize,
     when_done: bool,
 }
 
@@ -575,7 +572,6 @@ impl Close {
             pane_id: agent.pane_id.clone(),
             terminal_id: agent.terminal_id.clone(),
             seq: agent.seq,
-            workspace_panes: agent.workspace_panes,
             when_done: false,
         }
     }
@@ -586,7 +582,6 @@ pub enum Closing {
     /// Close this pane, then report how it went with `State::report_close`.
     Close(String),
     CloseForGood(String),
-    KeepOpen(String),
     Skip,
 }
 
@@ -668,7 +663,6 @@ pub struct Row {
     pub status: Status,
     pub settle_pending: bool,
     pub close_pending: bool,
-    pub workspace_panes: usize,
     pub thread: Thread,
     pub title: Option<String>,
     pub launched_by: Option<String>,
@@ -719,7 +713,6 @@ impl Row {
             && self.park != Some(Park::Settled)
             && self.display != Display::Working
             && !self.settle_pending
-            && self.workspace_panes > 1
             && self.status != Status::Unknown
             && self.thread.resume_argv().is_none()
             && self.refusal(Action::ToggleSettle).is_none()
@@ -735,9 +728,7 @@ impl Row {
         let text = self.state_text(now, self.live());
         match (self.live(), self.park) {
             (false, _) => format!("{text} · closed"),
-            (true, Some(_)) if self.close_pending && self.workspace_panes > 1 => {
-                format!("{text} · closes when done")
-            }
+            (true, Some(_)) if self.close_pending => format!("{text} · closes when done"),
             (true, Some(_)) => format!("{text} · stays open"),
             (true, None) if self.settle_pending => format!("{text} · settles when done"),
             (true, None) => text,
@@ -1151,11 +1142,6 @@ impl State {
         now: i64,
         look: impl FnOnce() -> std::io::Result<Vec<Observed>>,
     ) -> std::io::Result<Closing> {
-        if close.workspace_panes <= 1 {
-            return Ok(Closing::KeepOpen(
-                "kept open: it is the last pane in its workspace".into(),
-            ));
-        }
         let due = matches!(close.park, Park::Snoozed { until } if until <= now);
         let Some(record) = self.records.get(&close.key).filter(|record| {
             record.live
@@ -1185,11 +1171,6 @@ impl State {
             && (pane.seq == close.seq || (restoring && resumable));
         if !quiet_since_action {
             return Ok(Closing::Skip);
-        }
-        if pane.workspace_panes <= 1 {
-            return Ok(Closing::KeepOpen(
-                "kept open: it is the last pane in its workspace".into(),
-            ));
         }
         // Closing the viewed pane can end the picker before it reports the close.
         if self.undo.as_ref().is_some_and(|undo| {
@@ -1503,7 +1484,6 @@ impl State {
                 status: agent.status,
                 settle_pending: record.is_some_and(|r| r.settle_requested.is_some()),
                 close_pending: record.is_some_and(|r| r.close_requested.is_some()),
-                workspace_panes: agent.workspace_panes,
                 thread: agent.thread.clone(),
                 title: record.and_then(|r| r.title.clone()),
                 launched_by: record.and_then(|r| r.launched_by.clone()),
@@ -1526,7 +1506,6 @@ impl State {
                 status: Status::Unknown,
                 settle_pending: false,
                 close_pending: false,
-                workspace_panes: 0,
                 thread: record.thread.clone(),
                 title: record.title.clone(),
                 launched_by: record.launched_by.clone(),
@@ -1626,7 +1605,6 @@ impl Fixture {
                 pre_session_key: None,
                 pane_id: pane.into(),
                 terminal_id: format!("t-{pane}"),
-                workspace_panes: 2,
                 status,
                 seq,
                 focused: false,
@@ -1708,7 +1686,6 @@ mod tests {
         Observed {
             pane_id: format!("pane-{key}"),
             terminal_id: format!("term-{key}"),
-            workspace_panes: 2,
             thread: Thread::default(),
             key: key.into(),
             pre_session_key: None,
@@ -2110,7 +2087,6 @@ mod tests {
                 pane_id: "pane-a".into(),
                 terminal_id: "term-a".into(),
                 seq: 5,
-                workspace_panes: 2,
                 when_done: true,
             }]
         );
@@ -2261,19 +2237,6 @@ mod tests {
         assert!(unknown.closes.is_empty(), "no agent seen focused yet");
         let elsewhere = state.reconcile(GEN, &[done, on(&other)], NOW + 2);
         assert_eq!(elsewhere.closes.len(), 1);
-    }
-
-    #[test]
-    fn the_last_pane_of_a_workspace_does_not_promise_to_close() {
-        let working = Observed {
-            workspace_panes: 1,
-            ..resumable("a", Status::Working, 4)
-        };
-        let mut state = State::default();
-        state.reconcile(GEN, std::slice::from_ref(&working), NOW);
-        act(&mut state, &working, Action::Snooze(NOW + 3600)).unwrap();
-        let row = state.ordered(std::slice::from_ref(&working)).remove(0);
-        assert_eq!(row.status_text(NOW), "snoozed · 1h · stays open");
     }
 
     #[test]
@@ -3412,17 +3375,6 @@ mod tests {
     }
 
     #[test]
-    fn the_last_pane_of_a_workspace_is_not_offered_a_close_for_good() {
-        let last = Observed {
-            workspace_panes: 1,
-            ..agent("a", Status::Idle, 2)
-        };
-        let mut state = State::default();
-        state.reconcile(GEN, std::slice::from_ref(&last), NOW);
-        assert!(!state.ordered(std::slice::from_ref(&last))[0].can_close_for_good());
-    }
-
-    #[test]
     fn undo_of_marking_a_parked_thread_unread_says_unread() {
         let idle = agent("a", Status::Idle, 4);
         let mut state = State::default();
@@ -3477,25 +3429,6 @@ mod tests {
     fn close_as_herdr_would(state: &mut State, agent: &Observed, action: Action) {
         let close = confirmed_close(state, agent, action);
         state.report_close(&close, true);
-    }
-
-    #[test]
-    fn the_last_pane_of_a_workspace_stays_open_with_a_notice() {
-        for panes in [1, 0] {
-            let last = Observed {
-                workspace_panes: panes,
-                ..resumable("a", Status::Idle, 1)
-            };
-            let mut state = State::default();
-            state.reconcile(GEN, std::slice::from_ref(&last), NOW);
-            let close = intended_close(&mut state, &last, Action::ToggleSettle);
-            assert_eq!(
-                confirm(&mut state, &close, std::slice::from_ref(&last), GEN, NOW),
-                Closing::KeepOpen("kept open: it is the last pane in its workspace".into()),
-                "{panes} panes"
-            );
-            assert_eq!(state.undo(NOW + 1), Ok(("a".into(), After::Nothing)));
-        }
     }
 
     #[test]
@@ -3627,18 +3560,8 @@ mod tests {
 
     #[test]
     fn herdr_is_not_asked_about_a_pane_that_would_stay_open_anyway() {
-        let last = Observed {
-            workspace_panes: 1,
-            ..resumable("a", Status::Idle, 3)
-        };
         let mut state = State::default();
-        state.reconcile(GEN, std::slice::from_ref(&last), NOW);
-        let close = intended_close(&mut state, &last, Action::ToggleSettle);
         let unasked = || -> std::io::Result<Vec<Observed>> { panic!("asked Herdr") };
-        assert!(matches!(
-            state.confirm_close(&close, GEN, NOW, unasked),
-            Ok(Closing::KeepOpen(_))
-        ));
         let idle = resumable("b", Status::Idle, 3);
         state.reconcile(GEN, std::slice::from_ref(&idle), NOW);
         let close = intended_close(&mut state, &idle, Action::ToggleSettle);
