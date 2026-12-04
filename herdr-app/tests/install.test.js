@@ -58,6 +58,20 @@ test("a mod the app cannot load is not installed over the one that works, open a
   }
 });
 
+test("if the new mod cannot be put in place, the one that was there is back", () => {
+  const { root, home, run } = rig();
+  mkdirSync(join(home, "mods/triage"), { recursive: true });
+  writeFileSync(join(home, "mods/triage/main.js"), "// the one that works");
+  writeFileSync(join(root, "bin/mv"), `#!/bin/sh
+case "$1 $2" in */triage" "*/mods/triage) echo "mv: no space left" >&2; exit 1 ;; esac
+exec /usr/bin/mv "$@"
+`);
+  chmodSync(join(root, "bin/mv"), 0o755);
+  const done = run();
+  assert.equal(done.status, 1);
+  assert.equal(readFileSync(join(home, "mods/triage/main.js"), "utf8"), "// the one that works");
+});
+
 test("with the app closed it installs the checked mod and says how to finish", () => {
   const { home, run } = rig({ open: false });
   const done = run();

@@ -496,11 +496,16 @@ the app:
   went to it: one that just finished is put away again, within five seconds.
 - **It is by tab.** Two agents split in one tab are put away and brought back together. Going
   to either wakes a snooze, and the tab is not put away again while the other needs you.
+  While the other is blocked the tab is not put away at all: settle is refused (`can't
+  settle: another agent in this tab is blocked`) and a snooze waits for it.
+- **A blocked agent is not left put away**, in whatever way its tab got there, unless you
+  snoozed it as it stood; that one comes back when it asks again. Over MCP, `settle` is
+  refused and `snooze` leaves the tab out in the same way.
 - **The list keeps it true.** Waking a snooze on time, putting a finished snoozed agent away
   again, landing a queued settle and reading an unread you came back to are the mod's doing,
   every five seconds while a layout with the list is open. Whenever the MCP server lists
-  threads it does the snooze part too: it brings back a tab whose snooze has run out, ends
-  a snooze whose agent blocked, and puts a finished snoozed agent's tab away again unless
+  threads it does the snooze part too: it brings back a tab whose snooze has run out or
+  whose agent is blocked, ends a snooze whose agent blocked since, and puts a finished snoozed agent's tab away again unless
   that tab is on screen (only the list can tell a visit from a tab that was left open).
 - **Putting away the tab on screen shows the next one**, and the app gives that terminal the
   keyboard. The list takes it back within 20 ms, so `s` `s` `s` down a list works; `esc` or
@@ -514,7 +519,7 @@ programs can read and change it (`hc get t7 --json`, `hc label t7 triage.unread=
 | State | Where it is kept |
 |---|---|
 | Settled | The tab is settled (`settled` in `herdr-app ls`; `tab.settle` / `tab.unsettle`), with no `triage.until` |
-| Snoozed | The label `triage.until`, a time still ahead, in ms since the epoch. The mod keeps its tab settled |
+| Snoozed | The label `triage.until`, a time still ahead, in ms since the epoch. The mod keeps its tab settled. `triage.at` is when it was snoozed: an agent that blocked after that wakes early |
 | Woke | A `triage.until` that has passed |
 | Unread | The label `triage.unread`: `1` marked, `2` marked and you have been elsewhere since (coming back reads it) |
 | Settles when done | The label `triage.settle=1` |

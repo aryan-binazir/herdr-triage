@@ -2,10 +2,11 @@
 // order within it, and what each key does to the app. They follow the terminal plugin's
 // (README, "Triage rules"). No imports, so `node --test` runs it.
 //
-// A thread: { address, tab, pane, status, turn, pinned, settled, until, unread, queued, seen, changed }.
+// A thread: { address, tab, pane, status, turn, pinned, settled, until, at, unread, queued, seen, changed }.
 //   settled: its tab is put away (the app's tab.settle). The app brings the tab back by
 //            itself when an agent in it finishes or blocks, or when it is shown.
 //   until:   label triage.until, the time in ms a snooze ends, or null.
+//   at:      label triage.at, the time in ms that snooze was made. It outlives the snooze.
 //   unread:  label triage.unread: 1 marked unread, 2 marked and you have gone elsewhere since.
 //   queued:  label triage.settle: settle it when its turn ends.
 //   seen:    the app's own label herdr.seen, the turn you have seen: it shows an agent
@@ -15,6 +16,9 @@
 export const snoozed = (thread, now) => thread.until != null && thread.until > now;
 // A snooze that ran out: it is back, marked until you look at it.
 export const woke = (thread, now) => thread.until != null && thread.until <= now;
+// A blocked agent wants an answer, unless you snoozed it as it stood and it has not moved since.
+export const asking = (thread, now) => thread.status === "blocked"
+  && !(snoozed(thread, now) && thread.at != null && thread.changed <= thread.at);
 const settled = thread => thread.settled && thread.until == null;
 const parked = (thread, now) => snoozed(thread, now) || settled(thread);
 
@@ -90,8 +94,9 @@ function tools(thread) {
 }
 
 // What a key does to a thread: the app commands to run and the labels to write, in order.
-// `until` is the chosen end of a snooze, `on` the agent whose terminal you are in.
-export function plan(verb, thread, now, { until, on } = {}) {
+// `until` is the chosen end of a snooze, `on` the agent whose terminal you are in. `held`:
+// another agent in its tab is asking, so the tab is not put away.
+export function plan(verb, thread, now, { until, on, held = false } = {}) {
   const { tab, label, pin, seen, settleNow } = tools(thread);
   const labels = (...pairs) => pairs.length ? [label(...pairs)] : [];
   const unsettle = thread.settled ? [tab("tab.unsettle")] : [];
@@ -105,11 +110,13 @@ export function plan(verb, thread, now, { until, on } = {}) {
         if (settled(thread)) return back;
         if (thread.queued) return [label("triage.settle=")];
         if (thread.status === "blocked") return refuse("settle");
+        if (held) return { steps: [], refused: "can't settle: another agent in this tab is blocked" };
         if (thread.status === "working") return [label("triage.settle=1")];
         return settleNow;
       case "snooze":
         if (until == null) return snoozed(thread, now) ? back : [];
-        return [...(thread.settled ? [] : [tab("tab.settle")]), label(`triage.until=${until}`, "triage.unread=", "triage.settle=", ...seen)];
+        return [...(thread.settled || held ? [] : [tab("tab.settle")]),
+          label(`triage.until=${until}`, `triage.at=${now}`, "triage.unread=", "triage.settle=", ...seen)];
       case "unread": {
         if (busy) return refuse("mark unread");
         const up = woke(thread, now);
@@ -135,12 +142,14 @@ export function plan(verb, thread, now, { until, on } = {}) {
 // What keeping a thread's state true takes right now, with no key pressed; null for nothing.
 // `on` is the agent whose terminal holds the keyboard and `tab` its tab (none while the list
 // holds it), `wasTab` the tab that held it the time before. `awake`: another agent in the
-// thread's tab is blocked or woke, so the tab stays out.
+// thread's tab holds it out (`holdsTab`).
 export function upkeep(thread, now, { on = null, tab = null, wasTab = null, awake = false } = {}) {
   const { tab: turn, label, settleNow } = tools(thread);
   if (thread.queued && thread.status !== "working") {
     return { steps: thread.status === "blocked" ? [label("triage.settle=")] : settleNow };
   }
+  const wants = asking(thread, now);
+  if (wants && thread.settled) return { steps: [...(thread.until != null ? [label("triage.until=")] : []), turn("tab.unsettle")] };
   if (thread.until != null) {
     // A snooze is its tab's: any pane of the tab counts as the thread.
     const here = tab === thread.tab;
@@ -149,10 +158,10 @@ export function upkeep(thread, now, { on = null, tab = null, wasTab = null, awak
       return here ? { steps: [label("triage.until=")] } : null;
     }
     if (thread.settled) return null;
-    // The app brought its tab back. It wakes early if it blocked or you went to it; an
-    // agent that only finished stays snoozed.
+    // Its tab is out. It wakes early if it asks or you went to it; an agent that only
+    // finished stays snoozed.
     const arrived = here && wasTab !== thread.tab;
-    if (thread.status === "blocked" || arrived) return { steps: [label("triage.until=")] };
+    if (wants || arrived) return { steps: [label("triage.until=")] };
     return awake ? null : { steps: [turn("tab.settle")] };
   }
   if (thread.unread) {
@@ -165,9 +174,9 @@ export function upkeep(thread, now, { on = null, tab = null, wasTab = null, awak
 }
 
 // Whether an agent keeps its tab out though another agent in the tab is snoozed: it is
-// blocked, or at rest with something unseen and no snooze of its own running.
+// asking, or at rest with something unseen and no snooze of its own running.
 export function holdsTab(thread, now) {
-  if (thread.status === "blocked") return true;
+  if (asking(thread, now)) return true;
   return !snoozed(thread, now) && (thread.status === "done" || Boolean(thread.unread) || woke(thread, now));
 }
 

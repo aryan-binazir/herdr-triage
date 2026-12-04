@@ -1,12 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { arrange, attention, display, follow, holdsTab, needsYou, outcome, plan, restore, reversal, snapshot, snoozeChoices, upkeep, words } from "../mods/triage/triage.js";
+import { arrange, asking, attention, display, follow, holdsTab, needsYou, outcome, plan, restore, reversal, snapshot, snoozeChoices, upkeep, words } from "../mods/triage/triage.js";
 
 const NOW = new Date(2026, 0, 5, 12, 0).getTime(); // a Monday, noon
 const HOUR = 3600000;
 const thread = (address, more = {}) => ({
   address, tab: `tab-${address}`, pane: `pane-${address}`, status: "idle", pinned: false, settled: false, until: null,
-  unread: 0, queued: false, seen: null, changed: 0, turn: 3, ...more,
+  unread: 0, queued: false, seen: null, at: null, changed: 0, turn: 3, ...more,
 });
 const addresses = list => list.map(t => t.address);
 
@@ -14,7 +14,7 @@ const settle = ["run", "tab.settle", { id: "tab-t1" }];
 const unsettle = ["run", "tab.unsettle", { id: "tab-t1" }];
 const label = (...pairs) => ["label", "t1", ...pairs];
 const unpin = ["run", "terminal.pin", { terminal: "t1", pinned: false }];
-const steps = (verb, more, until, on) => plan(verb, thread("t1", more), NOW, { until, on }).steps;
+const steps = (verb, more, until, on, held) => plan(verb, thread("t1", more), NOW, { until, on, held }).steps;
 const refused = (verb, more) => plan(verb, thread("t1", more), NOW).refused;
 
 test("threads that need you sit on top, the rest under Working, Snoozed and Settled", () => {
@@ -112,13 +112,13 @@ test("s takes a settle back, and turns a snooze into a settle", () => {
 
 test("snooze puts the tab away until a time, in any state, and z on a snoozed thread wakes it", () => {
   assert.deepEqual(steps("snooze", { status: "blocked" }, NOW + HOUR),
-    [settle, label(`triage.until=${NOW + HOUR}`, "triage.unread=", "triage.settle=")]);
+    [settle, label(`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=", "triage.settle=")]);
   assert.deepEqual(steps("snooze", { settled: true }, NOW + HOUR),
-    [label(`triage.until=${NOW + HOUR}`, "triage.unread=", "triage.settle=")]);
+    [label(`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=", "triage.settle=")]);
   assert.deepEqual(steps("snooze", { settled: true, until: NOW + HOUR }), [unsettle, label("triage.until=")]);
   assert.deepEqual(steps("snooze", {}), []);
   assert.deepEqual(steps("snooze", { status: "done" }, NOW + HOUR),
-    [settle, label(`triage.until=${NOW + HOUR}`, "triage.unread=", "triage.settle=", "herdr.seen=3")], "a snooze reads it");
+    [settle, label(`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=", "triage.settle=", "herdr.seen=3")], "a snooze reads it");
 });
 
 test("a snoozed thread wakes early only when it blocks or you go to it", () => {
@@ -133,7 +133,29 @@ test("a snoozed thread wakes early only when it blocks or you go to it", () => {
   assert.equal(tended({ status: "done" }, { awake: true }), undefined, "another agent in its tab is up: the tab stays");
   assert.deepEqual(tended({}, { tab: "tab-t1", wasTab: "tab-t2", awake: true }), [label("triage.until=")],
     "going to that other agent is going to its tab");
-  assert.equal(tended({ settled: true, status: "blocked" }), undefined, "snoozed while it was blocked");
+  assert.equal(tended({ settled: true, status: "blocked", at: NOW - 5, changed: NOW - 9 }), undefined, "snoozed while it was blocked");
+  assert.equal(tended({ status: "blocked", at: NOW - 5, changed: NOW - 9 }, { awake: true }), undefined,
+    "and its tab is out for another agent: the snooze stands");
+  assert.deepEqual(tended({ settled: true, status: "blocked", at: NOW - 5, changed: NOW - 1 }), [label("triage.until="), unsettle],
+    "it asks again, in a tab the app left put away");
+  assert.deepEqual(tended({ settled: true, status: "blocked" }), [label("triage.until="), unsettle], "a snooze with no time on it");
+});
+
+test("an agent that is asking is not left in a tab that was put away", () => {
+  const snoozedBlocked = { status: "blocked", until: NOW + HOUR, at: NOW - 5, changed: NOW - 9 };
+  assert.equal(asking(thread("t1", { status: "blocked" }), NOW), true);
+  assert.equal(asking(thread("t1", snoozedBlocked), NOW), false, "snoozed as it stood: you know");
+  assert.equal(asking(thread("t1", { ...snoozedBlocked, changed: NOW - 1 }), NOW), true, "it asked again since");
+  assert.equal(asking(thread("t1", { ...snoozedBlocked, until: NOW - 1 }), NOW), true, "the snooze ran out");
+  assert.equal(asking(thread("t1", { status: "done" }), NOW), false);
+  assert.equal(holdsTab(thread("t1", snoozedBlocked), NOW), false);
+  assert.deepEqual(upkeep(thread("t1", { status: "blocked", settled: true }), NOW, {}), { steps: [unsettle] },
+    "put away with a sibling, or by hand");
+  assert.equal(plan("settle", thread("t1", { status: "done" }), NOW, { held: true }).refused, "can't settle: another agent in this tab is blocked");
+  assert.equal(plan("settle", thread("t1", { status: "working" }), NOW, { held: true }).refused, "can't settle: another agent in this tab is blocked");
+  assert.deepEqual(steps("settle", { settled: true }, undefined, undefined, true), [unsettle], "bringing one back is not held");
+  assert.deepEqual(steps("snooze", {}, NOW + HOUR, undefined, true),
+    [label(`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=", "triage.settle=")], "snoozed, its tab stays for the other");
 });
 
 test("a snooze that comes due brings the tab back marked woke, until you look at it", () => {

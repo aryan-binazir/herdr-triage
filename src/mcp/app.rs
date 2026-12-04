@@ -278,11 +278,39 @@ impl Call<'_> {
             .filter(|until| *until > (self.app.now_ms)());
         Ok(Thread {
             place,
+            tab_settled: place.tab.settled,
             snoozed_until,
             woke: until.is_some() && snoozed_until.is_none(),
             mine: got["labels"]["triage.by"] == self.caller.as_str(),
             got,
         })
+    }
+
+    /// Another agent in the thread's tab that is asking: the tab stays out for it.
+    fn holder<'l>(&self, thread: &Thread<'l>) -> Result<Option<&'l str>, Failure> {
+        let Place {
+            space,
+            tab,
+            terminal,
+        } = thread.place;
+        for other in &tab.terminals {
+            if other.address == terminal.address || other.status.as_deref() != Some("blocked") {
+                continue;
+            }
+            let place = Place {
+                space,
+                tab,
+                terminal: other,
+            };
+            match self.thread(place) {
+                Ok(other) if other.asking() => return Ok(Some(&place.terminal.address)),
+                Ok(_) => {}
+                // It went away since the app listed it.
+                Err(gone) if gone.code == "not_found" => {}
+                Err(failure) => return Err(failure),
+            }
+        }
+        Ok(None)
     }
 
     fn find<'l>(&self, listing: &'l Listing, id: &str) -> Result<Thread<'l>, Failure> {
@@ -384,11 +412,13 @@ struct Thread<'l> {
     /// It was snoozed, and the time ran out.
     woke: bool,
     mine: bool,
+    /// Whether its tab is put away, as the app listed it or as this call has left it since.
+    tab_settled: bool,
 }
 
 impl Thread<'_> {
     fn settled(&self) -> bool {
-        self.place.tab.settled && self.snoozed_until.is_none() && !self.woke
+        self.tab_settled && self.snoozed_until.is_none() && !self.woke
     }
 
     fn has(&self, label: &str) -> bool {
@@ -410,16 +440,35 @@ impl Thread<'_> {
     }
 
     /// Why triage will not do this to an agent mid-turn or waiting on the user, as the plugin
-    /// says it.
-    fn refusal(&self, action: Verb) -> Option<Failure> {
+    /// says it, or to one whose tab is `held` out by another agent asking in it.
+    fn refusal(&self, action: Verb, held: Option<&str>) -> Option<Failure> {
         let verb = match action {
             Verb::Settle => "settle",
             Verb::MarkUnread => "mark unread",
             _ => return None,
         };
-        let busy = matches!(self.status(), "working" | "blocked");
-        let why = format!("can't {verb} a {} agent", self.status());
-        busy.then(|| Failure::new("refused", why))
+        let refused = |why: String| Some(Failure::new("refused", why));
+        if matches!(self.status(), "working" | "blocked") {
+            return refused(format!("can't {verb} a {} agent", self.status()));
+        }
+        // Only a settle or a snooze is given what holds its tab, and a snooze is never refused.
+        let held = held?;
+        let id = &self.place.terminal.address;
+        refused(format!(
+            "can't settle {id}: {held}, another agent in its tab, is blocked"
+        ))
+    }
+
+    /// At a dialog the user has not put off: blocked, unless it was snoozed as it is and its
+    /// state has not changed since. An asking agent is never left in a tab put away.
+    fn asking(&self) -> bool {
+        let taken = self.got["labels"]["triage.at"].as_str();
+        let taken = taken.and_then(|at| at.parse::<i64>().ok());
+        let put_off = match (self.snoozed_until, taken, self.got["status_ms"].as_i64()) {
+            (Some(_), Some(taken), Some(changed)) => changed <= taken,
+            _ => false,
+        };
+        self.status() == "blocked" && !put_off
     }
 
     /// An action names the state it wants: whether the thread is not in it yet.
@@ -1357,62 +1406,69 @@ pub(super) fn threads_tool(call: &Call, arguments: Value) -> Done {
     }))
 }
 
-/// Every call looks, as the plugin's do: a list puts each tab where its agents' snoozes say it
-/// belongs, as the sidebar would. Agents come tab by tab; nothing here fails the list.
+/// Every call looks, as the plugin's do: a list puts each tab where its agents say it belongs,
+/// as the sidebar would, and lists them where it left the tab. Agents come tab by tab; nothing
+/// here fails the list.
 fn keep_up(call: &Call, threads: &mut [Thread]) {
     for tab in threads.chunk_by_mut(|one, next| one.place.tab.id == next.place.tab.id) {
         let Place { space, tab: at, .. } = tab[0].place;
-        let id = json!({"id": at.id});
-        if at.settled {
-            // A snooze that ran out shows again, still marked woke by its label.
-            if tab.iter().any(|thread| thread.woke) {
-                let _ = call.act("tab.unsettle", &id);
-            }
-            continue;
-        }
-        // The app brought the tab back. A snooze wakes early on a block, and on nothing else.
+        // A snooze wakes early when its agent comes to ask, and on nothing else.
         for thread in tab.iter_mut() {
-            let blocked = thread.snoozed_until.is_some() && thread.status() == "blocked";
+            let asks = thread.snoozed_until.is_some() && thread.asking();
             let woken = ["label", &thread.place.terminal.address, "triage.until="];
-            if blocked && call.hc(&woken).is_ok() {
+            if asks && call.hc(&woken).is_ok() {
                 thread.snoozed_until = None;
             }
         }
-        // Someone looking at it is the sidebar's to notice; an agent that needs the user shows.
-        let on_screen = space.active && at.active;
-        let needs_the_user = |thread: &Thread| {
-            let unsnoozed = thread.snoozed_until.is_none();
-            thread.status() == "blocked" || thread.woke || (unsnoozed && thread.unseen())
+        let away = if at.settled {
+            // An asking agent is never left in a tab put away, whoever it was put away for; a
+            // snooze that ran out shows again, still marked woke by its label.
+            !tab.iter().any(|thread| thread.asking() || thread.woke)
+        } else {
+            // The app brought the tab back. Someone looking at it is the sidebar's to notice;
+            // an agent that needs the user shows.
+            let on_screen = space.active && at.active;
+            let needs_the_user = |thread: &Thread| {
+                let unsnoozed = thread.snoozed_until.is_none();
+                thread.asking() || thread.woke || (unsnoozed && thread.unseen())
+            };
+            let snoozed = tab.iter().any(|thread| thread.snoozed_until.is_some());
+            snoozed && !on_screen && !tab.iter().any(needs_the_user)
         };
-        let snoozed = tab.iter().any(|thread| thread.snoozed_until.is_some());
-        if snoozed && !on_screen && !tab.iter().any(needs_the_user) {
-            let _ = call.act("tab.settle", &id);
+        let moved = if away { "tab.settle" } else { "tab.unsettle" };
+        if away != at.settled && call.act(moved, &json!({"id": at.id})).is_ok() {
+            for thread in tab.iter_mut() {
+                thread.tab_settled = away;
+            }
         }
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Organize {
+    action: Verb,
+    thread: Option<String>,
+    until: Option<String>,
+    minutes: Option<i64>,
+    title: Option<String>,
+}
+
 fn organize_tool(call: &Call, arguments: Value) -> Done {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Args {
-        action: Verb,
-        thread: Option<String>,
-        until: Option<String>,
-        minutes: Option<i64>,
-        title: Option<String>,
-    }
-    let args: Args = decode(arguments)?;
+    let args: Organize = decode(arguments)?;
     let id = args
         .thread
         .as_deref()
         .ok_or_else(|| Failure::new("invalid_arguments", "`thread` is required"))?;
-    let snooze_ends = match args.action {
+    // A snooze says when it was taken: an agent snoozed at a dialog asks again when it changes.
+    let snooze = match args.action {
         Verb::Snooze => {
-            let now = (call.app.now_ms)() / 1000;
-            let until = snooze_until(args.until.as_deref(), args.minutes, now)?;
-            format!("triage.until={}", until.saturating_mul(1000))
+            let now = (call.app.now_ms)();
+            let until = snooze_until(args.until.as_deref(), args.minutes, now / 1000)?;
+            let until = format!("triage.until={}", until.saturating_mul(1000));
+            vec![until, format!("triage.at={now}")]
         }
-        _ => String::new(),
+        _ => Vec::new(),
     };
     let listing = call.listing()?;
     let thread = call.find(&listing, id)?;
@@ -1420,7 +1476,7 @@ fn organize_tool(call: &Call, arguments: Value) -> Done {
     let pin = |pinned: bool| call.act("terminal.pin", &json!({"terminal": id, "pinned": pinned}));
     let label = |labels: &[&str]| call.hc(&[&["label", id], labels].concat());
     let back = || {
-        if thread.place.tab.settled {
+        if thread.tab_settled {
             call.act("tab.unsettle", &tab)
         } else {
             Ok(Value::Null)
@@ -1436,7 +1492,11 @@ fn organize_tool(call: &Call, arguments: Value) -> Done {
         }
         label(&cleared)
     };
-    if let Some(refusal) = thread.refusal(args.action) {
+    let held = match args.action {
+        Verb::Settle | Verb::Snooze => call.holder(&thread)?,
+        _ => None,
+    };
+    if let Some(refusal) = thread.refusal(args.action, held) {
         return Err(refusal);
     }
     let seen = thread.seen();
@@ -1464,11 +1524,18 @@ fn organize_tool(call: &Call, arguments: Value) -> Done {
             }
         }
         Verb::Wake => back().and_then(|_| label(&["triage.until=", "triage.settle="])),
+        // Marked before its tab goes: a tab put away unmarked reads as settled, and an agent at
+        // a dialog in it as asking.
         Verb::Snooze => {
-            call.act("tab.settle", &tab)?;
-            let mut read = vec![snooze_ends.as_str(), "triage.unread=", "triage.settle="];
+            let mut read: Vec<&str> = snooze.iter().map(String::as_str).collect();
+            read.extend(["triage.unread=", "triage.settle="]);
             read.extend(seen.as_deref());
-            label(&read)
+            label(&read)?;
+            match held {
+                // Its tab stays out for the agent asking in it; a later listing puts it away.
+                Some(_) => Ok(Value::Null),
+                None => call.act("tab.settle", &tab),
+            }
         }
         // A pin calls off a settle queued for the end of the turn.
         Verb::Pin => pin(true).and_then(|_| brought_back(queued.then_some("triage.settle="))),
@@ -2227,6 +2294,162 @@ exit 0
         );
     }
 
+    /// The labels of a snooze with time left, taken when the agent's state last changed (`0`) or
+    /// that long before or after.
+    fn snoozed(taken_after_ms: i64) -> Value {
+        json!({"triage.until": (NOW_MS + 60_000).to_string(),
+            "triage.at": (STATUS_MS + taken_after_ms).to_string()})
+    }
+
+    #[test]
+    fn listing_never_leaves_an_asking_agent_in_a_tab_put_away_and_says_where_each_tab_went() {
+        let rig = rig();
+        let tabs = json!([
+            // Put away for its sibling, with an agent at a dialog in it.
+            tab(
+                "tb1",
+                "1",
+                true,
+                json!([agent("t1", "idle"), agent("t2", "blocked")])
+            ),
+            // A helper that came to a dialog while snoozed: the app's alert brings back another's.
+            tab("tb2", "2", true, json!([agent("t3", "blocked")])),
+            tab("tb3", "3", true, json!([agent("t4", "idle")])),
+            tab(
+                "tb4",
+                "4",
+                false,
+                json!([agent("t5", "idle"), agent("t6", "working")])
+            ),
+            // Snoozed at its dialog, and at the same dialog still.
+            tab("tb5", "5", true, json!([agent("t7", "blocked")])),
+            // A snooze from before `triage.at` was written.
+            tab("tb6", "6", true, json!([agent("t8", "blocked")])),
+            tab(
+                "tb7",
+                "7",
+                false,
+                json!([agent("t9", "blocked"), agent("t10", "idle")])
+            ),
+        ]);
+        rig.shows(&json!([space("sp1", "alpha", "/src/alpha", tabs)]));
+        // The time of a snooze that is over says nothing.
+        rig.has("t2", &json!({"triage.at": (STATUS_MS + 5).to_string()}));
+        rig.has("t3", &snoozed(-1));
+        rig.has("t5", &snoozed(5));
+        rig.has("t7", &snoozed(0));
+        rig.has(
+            "t8",
+            &json!({"triage.until": (NOW_MS + 60_000).to_string()}),
+        );
+        rig.has("t9", &snoozed(5));
+        rig.has("t10", &snoozed(5));
+
+        let parked = |threads: &[Value]| -> Vec<String> {
+            let numbered = |row: &&Value| row["thread"].as_str().unwrap()[1..].parse::<u8>();
+            let mut rows: Vec<&Value> = threads.iter().collect();
+            rows.sort_by_key(|row| numbered(row).unwrap());
+            let parked = |row: &&Value| row["parked"].as_str().unwrap_or("out").to_owned();
+            rows.iter().map(parked).collect()
+        };
+        let (threads, changed) = kept_up(&rig);
+        assert_eq!(
+            changed,
+            [
+                r#"herdr-app do tab.unsettle {"id":"tb1"}"#,
+                "hc label t3 triage.until=",
+                r#"herdr-app do tab.unsettle {"id":"tb2"}"#,
+                r#"herdr-app do tab.settle {"id":"tb4"}"#,
+                "hc label t8 triage.until=",
+                r#"herdr-app do tab.unsettle {"id":"tb6"}"#,
+                r#"herdr-app do tab.settle {"id":"tb7"}"#,
+            ],
+            "asking ends a snooze and brings the tab back; a dialog that was snoozed stays put"
+        );
+        assert_eq!(
+            parked(&threads),
+            [
+                "out", "out", "out", "settled", "snoozed", "settled", "snoozed", "out", "snoozed",
+                "snoozed"
+            ],
+            "every agent of a tab is listed where the listing left the tab"
+        );
+
+        for upkeep in ["tab.unsettle", "tab.settle"] {
+            rig.fails(&format!("herdr-app do {upkeep}"), 1, "");
+            let refused = json!({"error": "no such tab"});
+            rig.says(&format!("herdr-app do {upkeep}"), &refused);
+        }
+        let stayed = parked(&rig.threads());
+        assert_eq!(
+            (stayed[0].as_str(), stayed[5].as_str()),
+            ("settled", "out"),
+            "a tab the app did not move is listed where it is"
+        );
+    }
+
+    #[test]
+    fn an_asking_agent_holds_its_tab_out_of_a_settle_or_a_snooze() {
+        let rig = rig();
+        let tabs = json!([
+            tab(
+                "tb1",
+                "1",
+                false,
+                json!([agent("t1", "idle"), agent("t2", "blocked")])
+            ),
+            tab(
+                "tb2",
+                "2",
+                false,
+                json!([agent("t3", "idle"), agent("t4", "blocked")])
+            ),
+        ]);
+        rig.shows(&json!([space("sp1", "alpha", "/src/alpha", tabs)]));
+        rig.has("t4", &snoozed(0));
+
+        let settle = json!({"action": "settle", "thread": "t1"});
+        let error = rig.failure("herdr_organize", settle);
+        assert_eq!(error["code"], "refused");
+        assert_eq!(
+            error["message"],
+            "can't settle t1: t2, another agent in its tab, is blocked"
+        );
+        assert_eq!(
+            rig.ran(),
+            ["herdr-app ls", "hc get t1 --json", "hc get t2 --json"],
+            "nothing changed"
+        );
+        let snooze = "triage.until=1800001800000 triage.at=1800000000000 triage.unread= \
+                      triage.settle=";
+        assert_eq!(
+            rig.organize("snooze", "t1", &json!({"minutes": 30})),
+            [format!("hc label t1 {snooze}")],
+            "the snooze is written; its tab goes away once nothing holds it out"
+        );
+
+        // A dialog that was snoozed, and has not changed since, holds nothing.
+        assert_eq!(
+            rig.organize("settle", "t3", &json!({}))[1],
+            r#"herdr-app do tab.settle {"id":"tb2"}"#
+        );
+        assert_eq!(
+            rig.organize("snooze", "t3", &json!({"minutes": 30})),
+            [
+                format!("hc label t3 {snooze}"),
+                r#"herdr-app do tab.settle {"id":"tb2"}"#.to_owned()
+            ]
+        );
+        assert_eq!(
+            rig.organize("snooze", "t4", &json!({"minutes": 30})),
+            [
+                format!("hc label t4 {snooze}"),
+                r#"herdr-app do tab.settle {"id":"tb2"}"#.to_owned()
+            ],
+            "an agent at a dialog is snoozed like any other, marked before its tab goes"
+        );
+    }
+
     #[test]
     fn with_no_app_window_every_tool_says_the_app_is_not_running() {
         let rig = rig();
@@ -2712,23 +2935,28 @@ exit 0
         assert_eq!(
             rig.organize("snooze", "t1", &json!({"minutes": 30})),
             [
+                "hc label t1 triage.until=1800001800000 triage.at=1800000000000 triage.unread= \
+                 triage.settle=",
                 r#"herdr-app do tab.settle {"id":"tb1"}"#,
-                "hc label t1 triage.until=1800001800000 triage.unread= triage.settle=",
-            ]
+            ],
+            "marked first, with when: a tab put away unmarked reads as settled"
         );
         let until = json!({"until": "2030-06-01T09:00:00-04:00"});
         assert_eq!(
-            rig.organize("snooze", "t4", &until)[1],
-            "hc label t4 triage.until=1906549200000 triage.unread= triage.settle="
+            rig.organize("snooze", "t4", &until)[0],
+            "hc label t4 triage.until=1906549200000 triage.at=1800000000000 triage.unread= \
+             triage.settle="
         );
         assert_eq!(
-            rig.organize("snooze", "t10", &until)[1],
-            "hc label t10 triage.until=1906549200000 triage.unread= triage.settle= herdr.seen=2",
+            rig.organize("snooze", "t10", &until)[0],
+            "hc label t10 triage.until=1906549200000 triage.at=1800000000000 triage.unread= \
+             triage.settle= herdr.seen=2",
             "snoozing a finished agent reads it"
         );
         assert_eq!(
-            rig.organize("snooze", "t11", &json!({"minutes": 30}))[1],
-            "hc label t11 triage.until=1800001800000 triage.unread= triage.settle=",
+            rig.organize("snooze", "t11", &json!({"minutes": 30}))[0],
+            "hc label t11 triage.until=1800001800000 triage.at=1800000000000 triage.unread= \
+             triage.settle=",
             "a snoozed thread takes a new time"
         );
 

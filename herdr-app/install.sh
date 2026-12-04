@@ -39,8 +39,13 @@ if [ -L "$mod" ]; then
   echo "install.sh: $mod is a link, left as it is"
 else
   mkdir -p "$home/mods"
-  rm -rf "$mod"
-  mv "$fresh/triage" "$mod"
+  [ ! -e "$mod" ] || mv "$mod" "$fresh/before"
+  if ! mv "$fresh/triage" "$mod"; then
+    rm -rf "$mod"
+    [ ! -e "$fresh/before" ] || mv "$fresh/before" "$mod"
+    echo "install.sh: could not put the mod at $mod; what was there is back" >&2
+    exit 1
+  fi
   echo "install.sh: mod installed at $mod"
 fi
 

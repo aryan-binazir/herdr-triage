@@ -3,7 +3,7 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, hc, run, notify, openOverlay, setAgentOrder, layoutOptions } from "herdr";
-import { arrange, display, follow, holdsTab, needsYou, outcome, plan, restore, reversal, snapshot, snoozeChoices, snoozed, upkeep, woke, words } from "./triage.js";
+import { arrange, asking, display, follow, holdsTab, needsYou, outcome, plan, restore, reversal, snapshot, snoozeChoices, snoozed, upkeep, woke, words } from "./triage.js";
 
 // Triage, after the terminal plugin: threads that need you sit on top with no heading,
 // then Working, Snoozed and Settled. The rules are in triage.js; this file draws them
@@ -128,6 +128,7 @@ export class AgentList {
       const own = terminal?.labels ?? {};
       return { address: a.address, tab: a.tab, pane: a.pane, status: a.status, turn: terminal?.turn, pinned: a.pinned,
         settled: Boolean(tabs.get(a.tab)?.settled), until: Number(own["triage.until"]) || null,
+        at: Number(own["triage.at"]) || null,
         unread: own["triage.unread"] ? Number(own["triage.unread"]) || 1 : 0, queued: Boolean(own["triage.settle"]),
         seen: own["herdr.seen"] == null ? null : Number(own["herdr.seen"]), changed: a.since ?? 0, cwd: terminal?.cwd, agent: a,
         ...(this.busy.get(a.address) > now ? this.expected.get(a.address) : null) };
@@ -218,18 +219,20 @@ export class AgentList {
   // Runs what a key asks for (triage.js plans it), remembering what it changed for undo.
   act(verb, thread, until) {
     const now = Date.now();
-    const { steps, refused } = plan(verb, thread, now, { until, on: focused()?.agent });
+    const held = this.threads().some(other => other.address !== thread.address && other.tab === thread.tab && asking(other, now));
+    const { steps, refused } = plan(verb, thread, now, { until, on: focused()?.agent, held });
     if (refused) return notify({ title: refused, level: "warning", timeout: 4000 });
     if (!steps.length) return;
     const a = thread.agent;
     const undo = verb === "open" ? null : { address: thread.address, before: snapshot(thread), after: outcome(thread, steps),
       at: thread.changed, verb, name: a.tab_name || a.space_name };
+    const prior = this.undo;
     if (undo) this.undo = undo;
     else this.leave();
     // After a park the cursor moves on to the thread that needs you most.
     if (verb === "settle" || (verb === "snooze" && until != null)) this.parked = { address: thread.address, until: now + 3000 };
     this.carry(thread, steps, verb !== "open").then(failed => {
-      if (failed && undo && this.undo === undo) this.undo = null;
+      if (failed && undo && this.undo === undo) this.undo = prior;
     });
   }
 

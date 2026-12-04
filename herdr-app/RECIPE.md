@@ -30,7 +30,8 @@ folder.
   without a pane is a sub-row under its parent. `since` is when it last changed. Its state is the app's own where the app has one:
   its tab's `settled` (`tab.settle`), its pin (`terminal.pin`), and `herdr.seen`, the turn
   the person has seen (`turn` in `terminals()`). Labels on the terminal hold the rest:
-  `triage.until` (ms since the epoch, when a snooze ends), `triage.unread` (`1` marked,
+  `triage.until` (ms since the epoch, when a snooze ends), `triage.at` (when that snooze
+  was made; never cleared), `triage.unread` (`1` marked,
   `2` marked and the person has been elsewhere since) and `triage.settle` (`1`: settle
   when its turn ends).
 - Sections: snoozed is a `triage.until` still ahead, whatever its tab; settled is a
@@ -47,19 +48,24 @@ folder.
   `argv`. A prompt stays open on any other key. `U` undoes the last change once: it puts
   back each thing the key changed that still stands as the key left it, and does not park
   again, or mark read, a thread whose agent has changed state since.
+- An agent is asking when it is blocked, unless it was snoozed as it stood: a snooze still
+  running whose `triage.at` is not before `since`. Settle is refused while another agent
+  in the tab is asking, and a snooze then writes its labels and leaves the tab.
 - Settle is refused while the agent is blocked, unread while it is working or blocked.
   Settling a working agent sets `triage.settle` and settles it when its turn ends, unless
   that turn ends blocked; so does settling a snoozed agent mid-turn. Settling reads the
   thread (`herdr.seen=<turn>` for a done one) and unpins it; a snooze reads it too.
   Pinning brings a put-away thread back pinned and calls a queued settle off; marking
   unread brings one back. `u` on a thread unseen in any way clears every mark at once.
-  Opening a thread clears woke and unread, unless it is the agent the person is on. After a settle or snooze the cursor moves to the thread
-  that needs the person most: blocked, then done, unread or woke.
+  Opening a thread clears woke and unread, unless it is the agent the person is on. After
+  a settle or snooze the cursor moves to the thread that needs the person most: blocked,
+  then done, unread or woke.
 - Upkeep, every 5 seconds on a timer and not only when drawing (a window off screen does
   not draw): bring back the tab of a snooze that ran out and post a `Woke: <name>`
-  notification (once per snooze seen running); settle again the tab of a snoozed agent
-  the app brought back because it finished, but end the snooze if it blocked or the person
-  went to its tab, and leave the tab out while another agent in it needs the person; carry out a queued
+  notification (once per snooze seen running); bring back the settled tab of an agent
+  that is asking, ending its snooze; settle again the tab of a snoozed agent the app
+  brought back because it finished, but end the snooze if the person went to its tab,
+  and leave the tab out while another agent in it needs the person; carry out a queued
   settle; move `triage.unread` from `1` to `2` once the person is on another agent, and
   clear it when they return or the agent starts a turn.
 - One thread's changes run in the order asked, each `hc` checked: a refusal is shown,
