@@ -17,6 +17,7 @@ use crate::triage::Action;
 use crate::ui;
 
 const REFRESH_EVERY: Duration = Duration::from_secs(1);
+const T3_FIRST_LOAD: Duration = Duration::from_millis(500);
 const PREVIEW_EVERY: Duration = Duration::from_secs(1);
 const PREVIEW_LINES: u64 = 80;
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(2);
@@ -45,14 +46,23 @@ impl Screen {
         start_t3: impl FnOnce() -> t3::Worker,
     ) -> io::Result<Self> {
         let pin_icon = session::pin_icon();
+        let t3 = start_t3();
+        let asked_t3 = Instant::now();
+        let herdr = session.view()?;
+        // T3's threads load beside Herdr's; waiting briefly for them keeps the first frame from
+        // reshuffling as they land. Without T3 the worker has no reader and this returns at once.
+        let wait = T3_FIRST_LOAD.saturating_sub(asked_t3.elapsed());
+        let t3_threads = match t3.updates.recv_timeout(wait) {
+            Ok(t3::Update::Threads(snapshot)) => snapshot,
+            _ => None,
+        };
         let shown = Shown {
-            herdr: session.view()?,
-            t3: None,
+            herdr,
+            t3: t3_threads,
         };
         let now = session.now();
         let mut picker = Picker::new(shown.items(now), focus, &shown.herdr.open_sections);
         picker.set_undo(shown.herdr.undo.clone());
-        let t3 = start_t3();
         let preview = Preview::start(session.herdr_socket().to_owned());
         Ok(Self {
             session,
@@ -551,6 +561,27 @@ mod tests {
         let message = screen.picker.message();
         assert!(message.is_some_and(|m| m.starts_with("herdr: ")));
         assert!(screen.picker.message_is_error());
+    }
+
+    #[test]
+    fn the_first_frame_already_lists_t3_threads_and_opening_without_t3_does_not_wait() {
+        let fake = FakeHerdr::start(vec![fake_herdr::agent("w1:p1", "done", 3)]);
+        let t3 = FakeT3::new();
+        let updated = chrono::DateTime::from_timestamp(NOW - 60, 0).unwrap();
+        t3.thread("a", &updated.to_rfc3339(), &json!({}));
+        t3.run("a", 1, "completed", Some(&updated.to_rfc3339()));
+        let worker = t3::Worker::spawn(
+            Some(t3.reader()),
+            |_: &str, _| unreachable!(),
+            Duration::from_secs(3_600),
+        );
+        let screen = Screen::open(session_on(&fake), None, || worker).unwrap();
+        assert_eq!(screen.picker.total(), 2, "no hear_from_t3 yet");
+
+        let opened = Instant::now();
+        let screen = Screen::open(session_on(&fake), None, without_t3).unwrap();
+        assert!(opened.elapsed() < T3_FIRST_LOAD / 2);
+        assert_eq!(screen.picker.total(), 1);
     }
 
     #[test]
