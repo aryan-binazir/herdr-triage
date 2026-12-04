@@ -135,7 +135,6 @@ fn output(command: Command, patience: Duration) -> io::Result<Output> {
     output_unless(command, patience, &NEVER_STOPPED)
 }
 
-/// As `output`, or `Interrupted` once `stop` is set and the program has been killed.
 fn output_unless(
     mut command: Command,
     patience: Duration,

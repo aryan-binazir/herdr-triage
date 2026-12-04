@@ -190,7 +190,6 @@ struct Server {
     launches_by_request_id: Launches,
 }
 
-/// What a request comes to once read: an answer (none for a notification), or a tool to run.
 enum Routed {
     Reply(Option<Value>),
     Call {
@@ -224,8 +223,7 @@ impl Server {
         }
     }
 
-    /// Runs a tool for `who`. Only a wait gives up when the call is stopped: every other tool
-    /// finishes what it started.
+    /// Only a wait gives up when the call is stopped: every other tool finishes what it started.
     fn call(
         &self,
         who: &str,
@@ -257,8 +255,7 @@ impl Server {
         }
     }
 
-    /// Everything about a request but running its tool. `client` is the name the client gave
-    /// itself, kept by whoever reads the requests in order.
+    /// `client` is the name the client gave itself, kept by whoever reads the requests in order.
     fn route(&self, client: &mut String, request: &Value) -> Routed {
         let invalid = |id: &Value, message: &str| {
             let error = json!({"code": -32600, "message": message});
@@ -330,7 +327,6 @@ impl Server {
         Routed::Reply(Some(reply(&id, result)))
     }
 
-    /// One request answered before the next is read.
     #[cfg(test)]
     fn answer(&mut self, request: &Value) -> Option<Value> {
         let mut client = mem::take(&mut self.client);
@@ -429,7 +425,6 @@ impl Flight {
 struct Flights(Mutex<BTreeMap<String, Arc<Flight>>>, AtomicBool);
 
 impl Flights {
-    /// None when a call with this id is still running.
     fn begin(&self, id: &Value) -> Option<Arc<Flight>> {
         let mut flights = held(&self.0);
         if flights.contains_key(&id.to_string()) {
@@ -477,7 +472,6 @@ impl Flights {
 
 type Ran = thread::Result<Result<Value, Failure>>;
 
-/// What the one thread that writes is told.
 enum Out {
     Say(Value),
     /// The call with this id ran in its turn, on the thread every such call runs on.
@@ -534,7 +528,6 @@ fn write(mut output: impl Write, said: mpsc::Receiver<Out>, flights: &Flights) -
 
 type Work = Box<dyn FnOnce() -> Ran + Send>;
 
-/// Runs `work` on a thread of its own and tells the writer of it.
 fn beside(out: &mpsc::Sender<Out>, id: Value, work: Work) {
     let (ended, of) = (out.clone(), id.clone());
     let spawned = thread::Builder::new().spawn(move || {
@@ -558,7 +551,6 @@ fn take_turns(
 ) {
     for (id, run, work) in turns {
         match run {
-            // The client stopped listening: what has not started is not begun.
             _ if flights.hung_up() => drop(flights.end(&id)),
             Run::Launch(_) | Run::AppLaunch(_) => beside(out, id, work),
             _ => drop(out.send(Out::Done(id, work()))),
@@ -783,7 +775,6 @@ mod tests {
 
     const PROMPTLY: Duration = Duration::from_secs(10);
 
-    /// A client on the server's pipes: it says a message a line and hears each reply as it comes.
     pub(crate) struct Wire {
         say: io::PipeWriter,
         heard: mpsc::Receiver<String>,
@@ -836,7 +827,6 @@ mod tests {
             serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"))
         }
 
-        /// Closes the server's input and returns what it still said before it ended.
         pub(crate) fn hang_up(self) -> Vec<Value> {
             drop(self.say);
             let ended = self.served.recv_timeout(PROMPTLY);

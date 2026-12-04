@@ -90,10 +90,8 @@ impl From<Refused> for Failure {
 
 pub(super) type Done = Result<Value, Failure>;
 
-/// What stops a wait in a call nobody can cancel.
 pub(super) static NEVER_STOPPED: AtomicBool = AtomicBool::new(false);
 
-/// A wait ends with this once its caller cancels it or hangs up.
 pub(super) fn cancelled() -> Failure {
     Failure::new(
         "cancelled",

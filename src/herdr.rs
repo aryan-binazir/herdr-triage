@@ -203,7 +203,6 @@ impl Herdr {
         Self::reached(path, None)
     }
 
-    /// As `at`, but reaching Herdr and everything asked of it are given up on once `stop` is set.
     pub fn at_unless(path: &Path, stop: &Arc<AtomicBool>) -> io::Result<Self> {
         Self::reached(path, Some(Arc::clone(stop)))
     }
@@ -272,7 +271,6 @@ impl Herdr {
         // Herdr answers one request per connection, then closes it.
         let mut stream = connect(&self.path, timeout, stop.as_deref())?;
         let until = Instant::now() + timeout;
-        // A request that can be stopped looks up from its read this often.
         let patience = match &stop {
             Some(_) => timeout.min(STOP_CHECK),
             None => timeout,
