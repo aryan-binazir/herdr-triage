@@ -329,23 +329,7 @@ fn load(tx: &Transaction) -> rusqlite::Result<State> {
         state.records.insert(key, record);
     }
     load_seq_changes(tx, &mut state)?;
-    let sections: Option<String> = tx
-        .query_row(
-            "SELECT value FROM settings WHERE name = 'open_sections'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    state.open_sections = sections
-        .unwrap_or_default()
-        .split(',')
-        .filter_map(|name| match name {
-            "working" => Some(Section::Working),
-            "snoozed" => Some(Section::Snoozed),
-            "settled" => Some(Section::Settled),
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
+    state.open_sections = load_open_sections(tx)?;
     let undo: Option<String> = tx
         .query_row(
             "SELECT value FROM settings WHERE name = 'undo'",
@@ -463,6 +447,29 @@ fn save(tx: &Transaction, state: &State, before: &State) -> rusqlite::Result<()>
         save_last_focused(tx, state.last_focused.as_deref())?;
     }
     Ok(())
+}
+
+/// Only Working is open until a section is first toggled.
+fn load_open_sections(tx: &Transaction) -> rusqlite::Result<BTreeSet<Section>> {
+    let sections: Option<String> = tx
+        .query_row(
+            "SELECT value FROM settings WHERE name = 'open_sections'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match sections {
+        None => BTreeSet::from([Section::Working]),
+        Some(sections) => sections
+            .split(',')
+            .filter_map(|name| match name {
+                "working" => Some(Section::Working),
+                "snoozed" => Some(Section::Snoozed),
+                "settled" => Some(Section::Settled),
+                _ => None,
+            })
+            .collect(),
+    })
 }
 
 fn load_seq_changes(tx: &Transaction, state: &mut State) -> rusqlite::Result<()> {
@@ -849,6 +856,24 @@ mod tests {
             state.open_sections,
             BTreeSet::from([Section::Working, Section::Settled])
         );
+    }
+
+    #[test]
+    fn working_starts_open_until_sections_are_toggled_and_a_closed_working_stays_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().to_owned());
+        let sections = || store.transact(|state| state.open_sections.clone()).unwrap();
+        assert_eq!(sections(), BTreeSet::from([Section::Working]));
+
+        store
+            .transact(|state| state.toggle_section(Section::Working))
+            .unwrap();
+        assert_eq!(sections(), BTreeSet::new());
+
+        store
+            .transact(|state| state.toggle_section(Section::Settled))
+            .unwrap();
+        assert_eq!(sections(), BTreeSet::from([Section::Settled]));
     }
 
     #[test]

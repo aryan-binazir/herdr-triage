@@ -23,22 +23,54 @@ const MIN_THREAD: u16 = 24;
 const WIDE_THREAD: u16 = 40;
 const FOCUSED: &str = " (focused)";
 
-pub fn draw(frame: &mut Frame, picker: &mut Picker, tick: usize, pin_icon: &str) {
+/// List rows kept on screen before the screen preview gives up its own.
+const MIN_LIST: u16 = 8;
+/// The smallest preview worth drawing: its heading, three screen rows and its closing rule.
+const MIN_PREVIEW: u16 = 5;
+/// Rows of everything but the list and the preview.
+const CHROME: u16 = 8;
+
+/// What the preview below the list shows of the selected thread.
+pub enum Preview<'a> {
+    Screen(&'a str),
+    Note(&'static str),
+    Failed(&'a str),
+}
+
+pub fn draw(
+    frame: &mut Frame,
+    picker: &mut Picker,
+    tick: usize,
+    pin_icon: &str,
+    preview: &Preview,
+) {
     let area = frame.area().inner(Margin::new(1, 0));
-    let [search, _, heading, top_rule, list, bottom_rule, footer] = Layout::vertical([
+    let rows = picker.rows();
+    let preview_rows = preview_height(area.height.saturating_sub(CHROME), rows.len());
+    let [
+        search,
+        _,
+        heading,
+        top_rule,
+        list,
+        bottom_rule,
+        preview_area,
+        footer,
+    ] = Layout::vertical([
         Constraint::Length(3),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(1),
+        Constraint::Length(preview_rows),
         Constraint::Length(1),
     ])
     .areas(area);
 
     draw_search(frame, picker, search);
+    draw_preview(frame, picker.selected(), preview, preview_area);
 
-    let rows = picker.rows();
     let shown: Vec<&Item> = rows
         .iter()
         .filter_map(|row| match row {
@@ -110,6 +142,54 @@ pub fn draw(frame: &mut Frame, picker: &mut Picker, tick: usize, pin_icon: &str)
             .min(footer.right().saturating_sub(1));
         frame.set_cursor_position((x, footer.y));
     }
+}
+
+/// The preview's share of `room`, the rows the list and preview split: the list keeps its rows
+/// up to half the room and never fewer than [`MIN_LIST`], and the preview goes first when short.
+fn preview_height(room: u16, rows: usize) -> u16 {
+    if room < MIN_LIST + MIN_PREVIEW {
+        return 0;
+    }
+    let wanted = u16::try_from(rows).unwrap_or(u16::MAX);
+    room - wanted.clamp(MIN_LIST, (room / 2).max(MIN_LIST))
+}
+
+fn draw_preview(frame: &mut Frame, selected: Option<&Item>, preview: &Preview, area: Rect) {
+    if area.height == 0 {
+        return;
+    }
+    let [heading, body, closing] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let width = usize::from(area.width);
+    let title = match selected {
+        Some(item) => format!("screen · {}", item.row.label()),
+        None => "screen".to_owned(),
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(ellipsize(&title, width).into_owned()).dim()),
+        heading,
+    );
+    let shown = match preview {
+        Preview::Screen(text) => {
+            let lines: Vec<&str> = text.lines().collect();
+            let from = lines.len().saturating_sub(usize::from(body.height));
+            let lines = lines[from..]
+                .iter()
+                .map(|line| Line::from(line.replace('\t', "    ")));
+            Paragraph::new(lines.collect::<Vec<_>>())
+        }
+        Preview::Note(note) => Paragraph::new(Line::from(*note).dim()),
+        Preview::Failed(error) => Paragraph::new(
+            Line::from(ellipsize(&format!("can't read its screen: {error}"), width).into_owned())
+                .red(),
+        ),
+    };
+    frame.render_widget(shown, body);
+    frame.render_widget(Paragraph::new(rule(closing.width, '↓', 0)), closing);
 }
 
 fn draw_heading(frame: &mut Frame, picker: &Picker, columns: &Columns, area: Rect) {
@@ -830,8 +910,19 @@ mod tests {
         width: u16,
         height: u16,
     ) -> (Vec<String>, ratatui::buffer::Buffer) {
+        render_previewing(picker, width, height, &Preview::Note(""))
+    }
+
+    fn render_previewing(
+        picker: &mut Picker,
+        width: u16,
+        height: u16,
+        preview: &Preview,
+    ) -> (Vec<String>, ratatui::buffer::Buffer) {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| draw(frame, picker, 0, "P")).unwrap();
+        terminal
+            .draw(|frame| draw(frame, picker, 0, "P", preview))
+            .unwrap();
         let buffer = terminal.backend().buffer().clone();
         let lines = (0..height)
             .map(|y| {
@@ -845,6 +936,63 @@ mod tests {
 
     fn press(picker: &mut Picker, code: KeyCode) {
         picker.key(KeyEvent::new(code, KeyModifiers::NONE), NOW, &chrono::Utc);
+    }
+
+    #[test]
+    fn a_tall_picker_shows_the_end_of_the_selected_threads_screen_below_the_list() {
+        let screen = (1..=40)
+            .map(|i| format!("screen row {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (lines, _) = render_previewing(&mut picker(), 100, 30, &Preview::Screen(&screen));
+        let at = |text: &str| lines.iter().position(|line| line.contains(text));
+        let heading = at("screen · fix flaky test").expect("a preview heading");
+        assert!(at("release notes").unwrap() < heading);
+        assert_eq!(at("screen row 40"), Some(28 - 1));
+        assert_eq!(lines[28].trim(), "─".repeat(98));
+        assert!(lines[29].contains("esc/q close"));
+        assert_eq!(at("screen row 29"), Some(heading + 1), "{lines:#?}");
+    }
+
+    #[test]
+    fn the_preview_says_why_a_thread_has_no_screen_and_when_a_read_failed() {
+        let note = "closed: no screen until it is reopened";
+        let (lines, _) = render_previewing(&mut picker(), 100, 30, &Preview::Note(note));
+        assert!(lines.iter().any(|line| line.contains(note)));
+
+        let failed = Preview::Failed("herdr closed the socket");
+        let (lines, buffer) = render_previewing(&mut picker(), 100, 30, &failed);
+        let y = lines
+            .iter()
+            .position(|line| line.contains("can't read its screen: herdr closed the socket"))
+            .unwrap();
+        let x = u16::try_from(lines[y].find('c').unwrap()).unwrap();
+        assert_eq!(buffer[(x, u16::try_from(y).unwrap())].fg, Color::Red);
+    }
+
+    #[test]
+    fn a_short_picker_drops_the_preview_before_the_list_shrinks_below_eight_rows() {
+        let screen = Preview::Screen("prompt");
+        let shows_preview = |height| {
+            let (lines, _) = render_previewing(
+                &mut Picker::new(idle(30), None, &BTreeSet::new()),
+                100,
+                height,
+                &screen,
+            );
+            lines.iter().any(|line| line.contains("prompt"))
+        };
+        assert!(!shows_preview(20));
+        assert!(shows_preview(21));
+
+        let mut many = Picker::new(idle(30), None, &BTreeSet::new());
+        let (lines, _) = render_previewing(&mut many, 100, 21, &screen);
+        let listed = lines.iter().filter(|line| line.contains("idle")).count();
+        assert_eq!(listed, 8);
+
+        let (lines, _) = render_previewing(&mut many, 100, 40, &screen);
+        let listed = lines.iter().filter(|line| line.contains("idle")).count();
+        assert_eq!(listed, 16, "a long list takes half the room");
     }
 
     #[test]
@@ -1033,7 +1181,7 @@ mod tests {
         }
         let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
         terminal
-            .draw(|frame| draw(frame, &mut picker, 0, "P"))
+            .draw(|frame| draw(frame, &mut picker, 0, "P", &Preview::Note("")))
             .unwrap();
         let cursor = terminal.get_cursor_position().unwrap();
         assert!(cursor.x < 78, "cursor at {cursor:?}");
@@ -1044,7 +1192,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
         let mut picker = picker();
         terminal
-            .draw(|frame| draw(frame, &mut picker, 0, "PIN"))
+            .draw(|frame| draw(frame, &mut picker, 0, "PIN", &Preview::Note("")))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         let row: String = (0..100)
@@ -1677,7 +1825,7 @@ mod tests {
         press(&mut picker, KeyCode::Char('r'));
         let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
         terminal
-            .draw(|frame| draw(frame, &mut picker, 0, "P"))
+            .draw(|frame| draw(frame, &mut picker, 0, "P", &Preview::Note("")))
             .unwrap();
         let cursor = terminal.get_cursor_position().unwrap();
         assert_eq!((cursor.x, cursor.y), (1 + 9 + 14, 13));

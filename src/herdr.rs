@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 use crate::triage::Status;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
+const RULE_STROKES: usize = 8;
 const WORKTREE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const PICKER_FOCUS: &str = "HERDR_TRIAGE_FOCUS";
 
@@ -126,6 +127,35 @@ pub struct Tab {
     pub label: String,
     #[serde(default)]
     pub number: usize,
+}
+
+/// What [`Herdr::read_agent`] read.
+pub struct AgentText {
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// Screen text without trailing blanks, with blank runs cut to one row and drawn rules to a few
+/// strokes.
+pub fn compact_screen(screen: &str) -> String {
+    let mut text = String::new();
+    for row in screen.lines().map(str::trim_end) {
+        if row.is_empty() && (text.is_empty() || text.ends_with("\n\n")) {
+            continue;
+        }
+        let mut drawn = row.chars();
+        let rule = drawn.next().filter(|first| {
+            !first.is_alphanumeric()
+                && row.chars().count() > RULE_STROKES
+                && drawn.all(|c| c == *first)
+        });
+        match rule {
+            Some(stroke) => text.extend(std::iter::repeat_n(stroke, RULE_STROKES)),
+            None => text.push_str(row),
+        }
+        text.push('\n');
+    }
+    text.trim_end().to_owned()
 }
 
 pub struct Herdr {
@@ -244,6 +274,37 @@ impl Herdr {
 
     pub fn tabs(&mut self) -> io::Result<Vec<Tab>> {
         self.list("tab.list", "tabs")
+    }
+
+    /// The most recent text on an agent's terminal, newest last. Herdr scrolls back past the
+    /// screen of an agent showing a full-screen view only while it is idle, so a blocked one is
+    /// read as it shows now.
+    pub fn read_agent(
+        &mut self,
+        pane_id: &str,
+        lines: u64,
+        timeout: Duration,
+    ) -> io::Result<Result<AgentText, Refused>> {
+        let mut params = json!({
+            "target": pane_id,
+            "source": "recent",
+            "lines": lines,
+            "format": "text",
+            "strip_ansi": true,
+        });
+        let read = if let Ok(read) = self.request("agent.read", &params, timeout)? {
+            read
+        } else {
+            params["source"] = json!("visible");
+            match self.request("agent.read", &params, timeout)? {
+                Ok(read) => read,
+                Err(refused) => return Ok(Err(refused)),
+            }
+        };
+        Ok(Ok(AgentText {
+            text: compact_screen(read["read"]["text"].as_str().unwrap_or_default()),
+            truncated: read["read"]["truncated"] == true,
+        }))
     }
 
     pub fn focus(&mut self, pane_id: &str) -> io::Result<()> {

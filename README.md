@@ -9,7 +9,7 @@ thread stays in the picker and reopens with its conversation
 when you unsettle, wake or open it. Herdr's native Agents sidebar
 follows the same order and hides parked threads.
 
-![The triage picker: a pinned agent first, then the blocked, done, idle and unread threads that need you, with working, snoozed and settled agents in collapsed sections below](docs/picker.png)
+![The triage picker: the blocked and idle threads that need you, then an open working section, with the selected working agent's latest terminal lines in a preview below the list](docs/picker.png)
 
 ## Install
 
@@ -76,12 +76,18 @@ rows = [
 | `q` | close (cancels an open prompt) | typed |
 | `^u` / `^w` | — | clear / delete word |
 
-The picker opens on the agent you invoked it from. The Workspace column names each thread's project:
+The picker opens as a popup 95% wide and 90% tall, on the agent you invoked it from. Below the list
+it previews the selected agent's terminal: its most recent lines, read the way `herdr_read` reads
+them and refreshed every second, so you can see what an agent is doing without focusing it. The
+read never holds up a key, and a failed one says so in the preview. Closed threads and T3 threads
+have no screen to show. In a short terminal the preview goes first, so the list keeps at least
+eight rows. The Workspace column names each thread's project:
 a Herdr worktree workspace leads with its repository (`acme-api/auth-fix`), a T3 thread shows its T3
 project. Agents busy working (unless pinned) collect in a
-`▸ working · N` section below the threads that need you; snoozed and settled threads collect in
-`▸ snoozed · N` and `▸ settled · N` sections at the bottom. Sections stay collapsed until you open
-them, and the picker remembers which are open. A search looks inside them too. After you settle or
+`▾ working · N` section below the threads that need you; snoozed and settled threads collect in
+`▸ snoozed · N` and `▸ settled · N` sections at the bottom. The working section starts open and the
+other two start collapsed; `enter` on a section opens or closes it, and the picker remembers your
+choice from then on. A search looks inside them too. After you settle or
 snooze a thread, the cursor moves on to the next one that needs you: blocked first, then done or
 unread. `z` swaps the footer for a snooze prompt; pick a time with the digit beside it, or `esc`/`q`
 to cancel. Each time keeps its digit: from 30 minutes before 18:00, `today 18:00` is crossed out

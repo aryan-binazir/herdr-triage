@@ -98,6 +98,7 @@ fn run_picker() -> io::Result<()> {
             break Ok(Leave::Close);
         }
         screen.hear_from_t3();
+        screen.hear_from_preview();
         let tick = usize::try_from(started.elapsed().as_millis() / 125).unwrap_or(0);
         if let Err(error) = terminal.draw(|frame| screen.draw(frame, tick)) {
             break Err(error);

@@ -1,23 +1,32 @@
+use std::collections::HashMap;
 use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::Local;
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyEvent;
 
-use crate::picker::{self, Effect, Item, Picker};
+use crate::herdr::Herdr;
+use crate::picker::{self, Effect, Item, Picker, Target};
 use crate::session::{self, Outcome, Session, View};
 use crate::t3;
 use crate::triage::Action;
 use crate::ui;
 
 const REFRESH_EVERY: Duration = Duration::from_secs(1);
+const PREVIEW_EVERY: Duration = Duration::from_secs(1);
+const PREVIEW_LINES: u64 = 80;
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct Screen {
     session: Session,
     shown: Shown,
     picker: Picker,
     t3: t3::Worker,
+    preview: Preview,
     refreshed: Instant,
     pin_icon: String,
 }
@@ -44,11 +53,13 @@ impl Screen {
         let mut picker = Picker::new(shown.items(now), focus, &shown.herdr.open_sections);
         picker.set_undo(shown.herdr.undo.clone());
         let t3 = start_t3();
+        let preview = Preview::start(session.herdr_socket().to_owned());
         Ok(Self {
             session,
             shown,
             picker,
             t3,
+            preview,
             refreshed: Instant::now(),
             pin_icon,
         })
@@ -69,8 +80,26 @@ impl Screen {
         }
     }
 
+    /// Points the preview at the selected thread and takes in the screens read since.
+    pub fn hear_from_preview(&mut self) {
+        let pane = self.picker.selected().and_then(Item::pane_id);
+        self.preview.follow(pane);
+        self.preview.hear();
+    }
+
     pub fn draw(&mut self, frame: &mut Frame, tick: usize) {
-        ui::draw(frame, &mut self.picker, tick, &self.pin_icon);
+        let preview = match self.picker.selected().map(|item| &item.target) {
+            None => ui::Preview::Note(""),
+            Some(Target::Closed) => ui::Preview::Note("closed: no screen until it is reopened"),
+            Some(Target::T3 { .. }) => ui::Preview::Note("a T3 Code thread has no screen here"),
+            Some(Target::Pane(pane)) => match self.preview.screens.get(pane) {
+                None => ui::Preview::Note("reading its screen…"),
+                Some(Ok(text)) if text.is_empty() => ui::Preview::Note("its screen is blank"),
+                Some(Ok(text)) => ui::Preview::Screen(text),
+                Some(Err(error)) => ui::Preview::Failed(error),
+            },
+        };
+        ui::draw(frame, &mut self.picker, tick, &self.pin_icon, &preview);
     }
 
     pub fn reread_herdr_if_stale(&mut self) {
@@ -185,6 +214,70 @@ impl Screen {
     }
 }
 
+/// Reads the selected agent's screen on its own thread, so a slow or failed read never holds up
+/// a key, and reads it again every [`PREVIEW_EVERY`] while it stays selected.
+struct Preview {
+    pane: Option<String>,
+    follow: mpsc::Sender<Option<String>>,
+    read: mpsc::Receiver<(String, Result<String, String>)>,
+    screens: HashMap<String, Result<String, String>>,
+}
+
+impl Preview {
+    fn start(socket: PathBuf) -> Self {
+        let (follow, followed) = mpsc::channel::<Option<String>>();
+        let (send, read) = mpsc::channel();
+        thread::spawn(move || {
+            let mut pane = None;
+            loop {
+                match followed.recv_timeout(PREVIEW_EVERY) {
+                    Ok(next) => pane = followed.try_iter().last().unwrap_or(next),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+                if let Some(pane) = &pane
+                    && send
+                        .send((pane.clone(), read_screen(&socket, pane)))
+                        .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        Self {
+            pane: None,
+            follow,
+            read,
+            screens: HashMap::new(),
+        }
+    }
+
+    fn follow(&mut self, pane: Option<&str>) {
+        if self.pane.as_deref() != pane {
+            self.pane = pane.map(str::to_owned);
+            let _ = self.follow.send(self.pane.clone());
+        }
+    }
+
+    /// A failed read keeps the last screen read of that pane.
+    fn hear(&mut self) {
+        for (pane, screen) in self.read.try_iter() {
+            if screen.is_ok() || !matches!(self.screens.get(&pane), Some(Ok(_))) {
+                self.screens.insert(pane, screen);
+            }
+        }
+    }
+}
+
+fn read_screen(socket: &Path, pane: &str) -> Result<String, String> {
+    let mut herdr = Herdr::at(socket).map_err(|error| error.to_string())?;
+    match herdr.read_agent(pane, PREVIEW_LINES, PREVIEW_TIMEOUT) {
+        Ok(Ok(read)) => Ok(read.text),
+        Ok(Err(refused)) => Err(refused.message),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 struct Shown {
     herdr: View,
     t3: Option<t3::Snapshot>,
@@ -205,6 +298,8 @@ impl Shown {
 mod tests {
     use std::time::{Duration, Instant};
 
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use serde_json::json;
 
@@ -217,16 +312,12 @@ mod tests {
     const NOW: i64 = 1_800_000_000;
 
     fn session_on(fake: &FakeHerdr) -> Session {
-        let mut session = Session::new(
+        Session::new(
             Herdr::at(&fake.socket).unwrap(),
             Store::at(fake.state_dir()),
             || NOW,
             |_| Ok(()),
-        );
-        session
-            .toggle_section(crate::triage::Section::Working)
-            .unwrap();
-        session
+        )
     }
 
     fn without_t3() -> t3::Worker {
@@ -254,6 +345,149 @@ mod tests {
 
     fn selected_label(screen: &Screen) -> Option<&str> {
         screen.picker.selected().map(|item| item.row.label())
+    }
+
+    fn drawn(screen: &mut Screen) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| screen.draw(frame, 0)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    fn until_drawn(screen: &mut Screen, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            screen.hear_from_preview();
+            if drawn(screen).contains(text) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "never drew {text:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn selected_pane(screen: &Screen) -> Option<String> {
+        screen
+            .picker
+            .selected()
+            .and_then(Item::pane_id)
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn the_preview_follows_the_selection_and_rereads_the_screen_while_open() {
+        let fake = FakeHerdr::start(vec![
+            fake_herdr::agent("w1:p1", "idle", 3),
+            fake_herdr::agent("w1:p2", "idle", 4),
+        ]);
+        *fake.screen.lock().unwrap() = "› first look".into();
+        let mut screen = screen_on(&fake);
+        until_drawn(&mut screen, "› first look");
+        let first = selected_pane(&screen).unwrap();
+        assert!(
+            fake.take("agent.read")
+                .iter()
+                .all(|read| read["target"] == first)
+        );
+
+        *fake.screen.lock().unwrap() = "› a later turn".into();
+        until_drawn(&mut screen, "› a later turn");
+
+        press(&mut screen, 'j');
+        let second = selected_pane(&screen).unwrap();
+        assert_ne!(first, second);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fake
+            .take("agent.read")
+            .iter()
+            .any(|read| read["target"] == second)
+        {
+            assert!(Instant::now() < deadline, "the preview never read {second}");
+            screen.hear_from_preview();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_closed_thread_shows_why_it_has_no_screen_and_is_never_read() {
+        let mut closing = fake_herdr::agent("w1:p1", "idle", 3);
+        closing["agent_session"] = json!({
+            "source": "herdr:claude", "agent": "claude", "kind": "id", "value": "id-p1"
+        });
+        let fake = FakeHerdr::start(vec![closing, fake_herdr::agent("w1:p2", "idle", 4)]);
+        let mut screen = screen_on(&fake);
+        fake.agents
+            .lock()
+            .unwrap()
+            .retain(|a| a["pane_id"] != "w1:p1");
+        Store::at(fake.state_dir())
+            .transact(|state| {
+                let record = state.records.get_mut("session:claude:id:id-p1").unwrap();
+                record.live = false;
+            })
+            .unwrap();
+        let view = screen.session.view();
+        screen.show(view);
+        for _ in 0..screen.picker.rows().len() {
+            if screen
+                .picker
+                .selected()
+                .is_some_and(|item| item.row.key == "session:claude:id:id-p1")
+            {
+                break;
+            }
+            press(&mut screen, 'j');
+        }
+        assert_eq!(
+            selected_pane(&screen),
+            None,
+            "the closed thread is selected"
+        );
+        fake.take("agent.read");
+        until_drawn(&mut screen, "closed: no screen until it is reopened");
+        std::thread::sleep(PREVIEW_EVERY + Duration::from_millis(200));
+        screen.hear_from_preview();
+        assert!(fake.take("agent.read").is_empty());
+    }
+
+    #[test]
+    fn a_failed_read_says_so_and_a_stuck_one_leaves_the_keys_working() {
+        let fake = FakeHerdr::start(vec![
+            fake_herdr::agent("w1:p1", "idle", 3),
+            fake_herdr::agent("w1:p2", "idle", 4),
+        ]);
+        fake.fail("agent.read");
+        let mut screen = screen_on(&fake);
+        until_drawn(&mut screen, "can't read its screen: injected");
+
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (stuck, stuck_now) = std::sync::mpsc::channel();
+        let released = std::sync::Mutex::new(released);
+        fake.on("agent.read", move |_| {
+            let _ = stuck.send(());
+            let _ = released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        });
+        fake.stop_failing();
+        stuck_now.recv_timeout(Duration::from_secs(5)).unwrap();
+        let before = selected_pane(&screen);
+        let pressed = Instant::now();
+        for _ in 0..3 {
+            press(&mut screen, 'j');
+            screen.hear_from_preview();
+        }
+        assert!(pressed.elapsed() < Duration::from_millis(500));
+        assert_ne!(selected_pane(&screen), before);
+        drop(release);
     }
 
     #[test]

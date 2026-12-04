@@ -96,6 +96,10 @@ impl Session {
         }
     }
 
+    pub fn herdr_socket(&self) -> &std::path::Path {
+        self.herdr.socket_path()
+    }
+
     pub fn in_background(mut self) -> Self {
         self.focus_reopened = false;
         self
