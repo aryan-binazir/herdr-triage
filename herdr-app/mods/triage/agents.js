@@ -10,6 +10,7 @@ const HARNESSES = ["claude", "codex", "opencode", "pi"];
 // How long the cursor rests on a thread before the screen shows it: holding j does not flash
 // through every tab on the way.
 export const GLANCE_AFTER = 150;
+const tabOf = id => spaces().flatMap(s => s.tabs).find(tab => tab.id === id);
 const rank = { blocked: 4, done: 3, idle: 2, working: 1 };
 const urgency = status => rank[status] ?? 0;
 
@@ -136,11 +137,13 @@ export class AgentList {
     // Until then a "focus" leaves the cursor where a right-click put it.
     this.pointed = 0;
     this.prompt = null;
-    // The pane the list took the keyboard from, and its agent; the pane a moving cursor showed.
+    // Browsing: the pane the list took the keyboard from and its agent, the pane the cursor last
+    // showed, and how many times the keys have moved the cursor.
     this.from = null;
     this.fromAgent = null;
     this.glanced = null;
-    this.movedAt = 0;
+    this.moves = 0;
+    this.menued = false;
     this.sessions = new Map();
     this.looking = new Set();
     // Tabs a close just took, until the app's listing shows them gone.
@@ -262,8 +265,9 @@ export class AgentList {
     return [...sections.top, ...sections.working, ...sections.snoozed, ...sections.settled];
   }
 
+  // The agent the person is on: none while the list has the keyboard, or is taking it back.
   elsewhere() {
-    return this.keyboard() ? null : focused();
+    return this.keyboard() || Date.now() < this.holding ? null : focused();
   }
 
   tend(at, threads = this.threads()) {
@@ -367,6 +371,7 @@ export class AgentList {
     const now = Date.now();
     // While the cursor shows another thread, the person is still on the one they came from.
     const on = this.glanced ? this.fromAgent : focused()?.agent;
+    const glanced = this.glanced;
     const { steps, refused, ask } = plan(verb, thread, now, { until, on, held: this.held(thread, now) });
     if (refused) return notify({ title: refused, level: "warning", timeout: 4000 });
     if (ask) { this.prompt = { kind: ask, address: thread.address, name, changed: thread.changed, app: thread.agent.app }; return; }
@@ -381,8 +386,10 @@ export class AgentList {
     if (verb === "settle" || verb === "settle-open" || verb === "close" || (verb === "snooze" && until != null)) {
       this.parked = { address: thread.address, until: now + 3000 };
     }
+    const left = this.left;
     this.carry(thread, steps, verb !== "open").then(failed => {
       if (failed && undo && this.undo === undo) this.undo = prior;
+      if (failed && verb === "open" && left === this.left) this.glanced = glanced;
       if (!failed && verb === "close") notify({ title: `Closed ${name} for good`, body: "It had no session to resume.", timeout: 6000 });
     });
   }
@@ -430,6 +437,8 @@ export class AgentList {
   menu(thread) {
     this.cursor = `thread-${thread.address}`;
     this.pointed = Date.now() + 1500;
+    this.menued = true;
+    this.holding = 0;
     const { address, closed, status, pinned, settled, until, queued, unread } = thread;
     openOverlay({ mod: "triage", kind: "popup", width: 216, height: 430,
       props: { menu: "thread", owner: this.id, thread: { address, closed: Boolean(closed), status, pinned, settled, until, queued, unread } } });
@@ -450,10 +459,12 @@ export class AgentList {
     this.glanced = null;
   }
 
-  // The list takes the keyboard from `at` (focused()). Back from its right-click menu, that is
-  // the pane the cursor showed: esc still goes where the list was first opened from.
+  // The list takes the keyboard from `at` (focused()). Back from its right-click menu, esc still
+  // goes where the list was first opened from.
   take(at) {
-    if (this.glanced && at?.pane === this.glanced) return;
+    const back = this.menued;
+    this.menued = false;
+    if (back && this.glanced) return;
     this.from = at?.pane ?? null;
     this.fromAgent = at?.agent ?? null;
     this.glanced = null;
@@ -463,18 +474,28 @@ export class AgentList {
   // another, or that pane is gone or put away since.
   back() {
     const from = this.glanced && panes().find(pane => pane.pane === this.from);
-    const tab = from && spaces().flatMap(s => s.tabs).find(tab => tab.id === from.tab);
+    const tab = from && tabOf(from.tab);
     return from && tab && !tab.settled ? from.pane : focused()?.pane;
   }
 
-  // Once the cursor has rested GLANCE_AFTER, the screen shows the thread under it, as opening it
-  // would, while the list keeps the keyboard.
-  browse() {
-    if (!this.keyboard() || this.prompt || Date.now() - this.movedAt < GLANCE_AFTER) return;
+  // The keyboard went elsewhere by a click: the person is where they clicked, not browsing.
+  lost() {
+    if (!this.menued) this.glanced = null;
+  }
+
+  // The keys moved the cursor: what `browse` checks it is still on when the wait ends.
+  rest() {
+    return { at: this.cursor, moves: ++this.moves, left: this.left };
+  }
+
+  // The screen shows the thread the cursor rested on while the list keeps the keyboard. Checked
+  // against the app's own settled flag too: the list's may still show a change in flight.
+  browse({ at, moves, left }) {
+    if (moves !== this.moves || at !== this.cursor || left !== this.left || !this.keyboard() || this.prompt) return;
     const item = this.items.find(item => item.key === this.cursor);
     const thread = item?.thread && this.threads().find(thread => thread.address === item.thread.address);
     const pane = glance(thread, Date.now());
-    if (!pane || pane === (this.glanced ?? this.from)) return;
+    if (!pane || tabOf(thread.tab)?.settled || pane === focused()?.pane) return;
     this.glanced = pane;
     this.holding = Date.now() + 600;
     run("pane.focus", { pane });
@@ -531,13 +552,13 @@ export class AgentList {
     const name = HARNESSES[digit];
     if (!name) return;
     this.prompt = null;
+    this.holding = 0;
     if (prompt.worktree) openOverlay({ mod: "worktree", kind: "dialog", width: 440, height: 260, props: { space: prompt.space, ...(prompt.folder ? { folder: prompt.folder } : {}), action: "new", argv: [name] } });
     else run("tab.new", { space: prompt.space, ...(prompt.folder ? { folder: prompt.folder } : {}), argv: [name] });
   }
 
   key(e) {
     if (this.prompt) return this.answer(e);
-    this.movedAt = Date.now();
     const item = this.items.find(item => item.key === this.cursor);
     const thread = item?.thread && this.threads().find(thread => thread.address === item.thread.address);
     switch (e.keystroke) {

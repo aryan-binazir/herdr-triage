@@ -49,8 +49,12 @@ export default class Triage extends View {
     this.pressed++;
     const leaving = e.keystroke === "escape" || e.keystroke === "q" || this.narrow;
     if (!leaving) {
+      const was = this.agents.cursor;
       this.agents.key(e);
-      cx.timer.after(GLANCE_AFTER + 10, (cx) => { this.agents.browse(); cx.notify(); });
+      if (this.agents.cursor !== was) {
+        const rested = this.agents.rest();
+        cx.timer.after(GLANCE_AFTER, (cx) => { this.agents.browse(rested); cx.notify(); });
+      }
     } else {
       const back = this.agents.back();
       if (!this.agents.cancel() && back) run("pane.focus", { pane: back });
@@ -71,6 +75,7 @@ export default class Triage extends View {
     const sidebar = findNode(layout(), SIDEBAR.id);
     const narrow = this.narrow = Boolean(sidebar) && !expanded(sidebar.size?.px ?? DEFAULT_SIDEBAR_WIDTH);
     const keyboard = this.keyboard = this.handle.is_focused();
+    if (!keyboard && Date.now() >= this.agents.holding) this.agents.lost();
     const rows = this.agents.rows(t, narrow, keyboard);
     const cursor = keyboard ? `${this.agents.cursor} ${this.agents.cursorRow}` : null;
     if (cursor !== this.scrolledTo && this.agents.cursorRow !== null) this.scroll.scroll_to_item(this.agents.cursorRow);

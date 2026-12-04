@@ -494,7 +494,7 @@ reaches no network.
 
 | Key | Action |
 |---|---|
-| `j` / `k`, arrows | Move. `g` / `G` jump to the first and last row. The screen follows the cursor once it rests, while the list keeps the keyboard; a settled, snoozed or closed thread is left off it, and a done one you rest on counts as read |
+| `j` / `k`, arrows | Move. `g` / `G` jump to the first and last row. The screen follows the cursor once it rests, while the list keeps the keyboard; a section row or a settled, snoozed or closed thread leaves it as it is, and a done one you rest on counts as read |
 | `enter` | Go to the thread, or fold the section under the cursor |
 | `s` | Settle: closes the agent's tab and keeps the thread to reopen (see below). On a settled thread: unsettle, reopening a closed one. On a working agent: settle it when its turn ends (`s` again calls it off) |
 | `z` | Snooze: `1`–`5` pick 1h, 3h, today 18:00, tomorrow 09:00 or next Mon 09:00. On a snoozed thread: wake |
@@ -504,7 +504,7 @@ reaches no network.
 | `n` | New agent where the thread's agent is working (with no thread under the cursor: in the space on screen): `1`–`4` start claude, codex, opencode or pi in a new tab. `w` first starts it in a new worktree: the app's dialog asks for the branch |
 | `U` | Undo the last settle, snooze, wake, unread or pin, once (the header shows `U undo` while there is one). It puts back what that key changed and leaves what has changed since; a settle that closed the agent is undone by reopening it |
 | `D` | Forget a closed thread (asks `y`) |
-| `esc` / `q` | Back to the terminal you were in before browsing |
+| `esc` / `q` | Back to the terminal you were in before browsing (or stay put, if that one has gone or been settled) |
 
 <img src="docs/app-snooze.png" alt="The snooze choices at the top of the list after pressing z" width="320">
 
