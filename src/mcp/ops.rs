@@ -331,7 +331,7 @@ fn starting_tools() -> Vec<Tool> {
             description: "Start a new agent thread in a new Git worktree of a project open in Herdr, or of a local Git checkout given by its path (its own workspace), and give it its first message. Leave out harness, model and effort to use the user's defaults. Returns its `thread` id. Next: herdr_wait, then herdr_read.",
             properties: json!({
                 "title": {"type": "string", "description": "A short name for the work. Names the thread, and the branch unless `branch` is given."},
-                "project": {"type": "string", "description": "A project name from herdr_projects, a workspace id or label, or an absolute path inside the repository; a Git checkout with no workspace open gets one. Left out: the project you are running in, when you run inside Herdr."},
+                "project": {"type": "string", "description": "A project name from herdr_projects, a workspace id, the label of a workspace on the repository's own checkout, or an absolute path inside the repository; a Git checkout with no workspace open gets one. Left out: the project you are running in, when you run inside Herdr."},
                 "message": {"type": "string", "description": "The agent's first prompt. Left out, it starts idle."},
                 "harness": {"type": "string", "enum": HARNESSES},
                 "model": {"type": "string", "description": "A model name the harness accepts."},
@@ -471,8 +471,10 @@ impl<'a> Project<'a> {
             .copied()
     }
 
+    /// A linked worktree's workspace is labelled for its branch, which names no project.
     fn names(&self) -> Vec<&str> {
-        let labels = self.workspaces.iter().map(|w| w.label.as_str());
+        let own = |w: &&&Workspace| w.worktree.as_ref().is_none_or(|c| !c.is_linked_worktree);
+        let labels = self.workspaces.iter().filter(own).map(|w| w.label.as_str());
         std::iter::once(self.name.as_str()).chain(labels).collect()
     }
 
@@ -542,12 +544,8 @@ fn find_project<'a>(
     }
     let named: Vec<usize> = (0..all.len())
         .filter(|&at| {
-            let project = &all[at];
-            project.name.eq_ignore_ascii_case(query)
-                || project
-                    .workspaces
-                    .iter()
-                    .any(|w| w.label.eq_ignore_ascii_case(query))
+            let names = all[at].names();
+            names.iter().any(|name| name.eq_ignore_ascii_case(query))
         })
         .collect();
     match named[..] {
@@ -713,7 +711,7 @@ pub fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done
     let suffix = suffix()?;
     let unsuffixed = format!("{}{}", config.worktree.branch_prefix, slug(&args.title, 40));
     let named = args.label.as_deref().or(args.branch.as_deref());
-    let label = named.unwrap_or(&unsuffixed);
+    let label = &one_line(named.unwrap_or(&unsuffixed));
     let branch = args
         .branch
         .clone()

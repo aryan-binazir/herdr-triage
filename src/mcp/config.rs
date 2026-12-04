@@ -39,7 +39,7 @@ harnesses:
     # effort: medium                # low, medium, high, xhigh, max, as the model allows
     args: []
 
-# Per project (the repository's name, or the workspace's label): override any of the above.
+# Per project (the repository's name, or its own checkout's workspace label): override any of the above.
 projects: {}
 #  acme-api:
 #    harness: codex

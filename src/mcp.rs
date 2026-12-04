@@ -770,6 +770,31 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_worktrees_label_names_no_project_and_brings_no_projects_settings() {
+        let mut rig = rig(vec![], None);
+        rig.config("projects: {notes: {harness: claude}}\n");
+        rig.fake.workspaces.lock().unwrap().push(
+            json!({"workspace_id": "w4", "label": "notes", "tab_count": 1, "pane_count": 1,
+                   "worktree": {"repo_key": "/src/acme-api/.git", "repo_name": "acme-api",
+                                "repo_root": "/src/acme-api", "checkout_path": "/wt/notes",
+                                "is_linked_worktree": true}}),
+        );
+        rig.ok("herdr_launch", json!({"project": "notes", "title": "t"}));
+        assert_eq!(rig.worktrees()[0]["workspace_id"], "w3");
+        assert_eq!(rig.fake.take("agent.start")[0]["kind"], "claude");
+
+        rig.ok("herdr_launch", json!({"project": "acme-api", "title": "t"}));
+        assert_eq!(rig.fake.take("agent.start")[0]["kind"], "pi");
+
+        rig.ok(
+            "herdr_launch",
+            json!({"project": "notes", "title": "t", "branch": "amb/x\n"}),
+        );
+        let asked = rig.fake.take("worktree.create");
+        assert_eq!(asked.last().unwrap()["label"], "amb/x");
+    }
+
+    #[test]
     fn agent_names_keep_to_herdrs_rule_whatever_the_title() {
         let mut rig = rig(vec![], None);
         for title in [

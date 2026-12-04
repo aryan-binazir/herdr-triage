@@ -47,7 +47,7 @@
           },
           "project": {
             "type": "string",
-            "description": "A project name from herdr_projects, a workspace id or label, or an absolute path inside the repository; a Git checkout with no workspace open gets one. Left out: the project you are running in, when you run inside Herdr."
+            "description": "A project name from herdr_projects, a workspace id, the label of a workspace on the repository's own checkout, or an absolute path inside the repository; a Git checkout with no workspace open gets one. Left out: the project you are running in, when you run inside Herdr."
           },
           "message": {
             "type": "string",
