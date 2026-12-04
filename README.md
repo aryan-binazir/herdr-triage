@@ -4,7 +4,7 @@ An agent picker for [Herdr](https://herdr.dev) with T3 Code-style triage. Finish
 **settled** out of the way, **snoozed** until later, marked **unread**, or **pinned** to the top.
 Settling an agent closes its pane, unless it is the last pane in its workspace or Herdr can neither
 tell its state nor resume it. If Herdr can resume
-its session (Claude, OpenCode, Pi, or Codex run with `--no-daemon`), snoozing closes it too, and the
+its session (Claude, OpenCode, Pi, Antigravity, or Codex run with `--no-daemon`), snoozing closes it too, and the
 thread stays in the picker and reopens with its conversation
 when you unsettle, wake or open it. Herdr's native Agents sidebar
 follows the same order and hides parked threads.
@@ -101,7 +101,7 @@ and refused. A time that has passed while the prompt was open is refused too:
   Snoozing the agent you are on and closing the picker leaves it snoozed. Herdr shows a
   notification when a snooze comes due (`Woke: <thread>`). Viewing the agent clears *woke*.
 - **Closing:** settling an agent closes its pane. If Herdr can resume its session (Claude, Codex,
-  OpenCode or Pi with Herdr's integration), the thread stays listed as closed and snoozing closes
+  OpenCode, Pi or Antigravity with Herdr's integration), the thread stays listed as closed and snoozing closes
   it too. Settling an agent with no session to resume first asks: `y` closes it for good (Herdr
   notifies you, the thread leaves the picker and undo can't bring it back), `n` settles it and
   keeps its pane open. Snoozing one, or settling one whose
@@ -110,11 +110,14 @@ and refused. A time that has passed while the prompt was open is refused too:
   once its turn ends (`snoozed · 45m · closes when done`), but never while you are on it: then it
   closes once you are on another agent. Codex only reports its session to Herdr when it runs
   without its shared app-server: start it with `codex --no-daemon` (or alias `codex` to that).
+  Antigravity (`agy`) needs `herdr integration install antigravity-cli`, whose hook runs on
+  `python3`; it reports its conversation when it gets its first prompt, so one closed before
+  that has no session to resume.
 - **After a Herdr restart,** Herdr relaunches restored agents; state changes in the first 20 seconds
   are not treated as new activity, so parked threads stay parked.
 - **Reopening:** unsettling, waking or opening a closed thread starts a new tab in its workspace (or
   the current one, if that workspace is gone) and runs `claude --resume <id>`, `codex resume <id>`,
-  `opencode --session <id>` or `pi --session <id>`. A closed snooze that comes due shows as
+  `opencode --session <id>`, `pi --session <id>` or `agy --conversation <id>`. A closed snooze that comes due shows as
   `woke · closed` and waits for you. OpenCode uses its configured server and creates a session if
   the saved ID no longer exists; reopening does not recover deleted conversation history.
   Herdr accepting the launch command does not guarantee that the application starts successfully;
@@ -319,11 +322,11 @@ the connect action, and reads it on every tool call:
 # false turns the server off on this machine: a client that starts it is offered no tools.
 enabled: true
 
-# The agent to launch: pi, claude or codex.
+# The agent to launch: pi, claude, codex or agy (Antigravity).
 default_harness: pi
 
 # Per agent: its model and effort, and any extra command-line arguments.
-# Left out, pi starts on claude-opus-5-5 at medium; claude and codex on their own defaults.
+# Left out, pi starts on claude-opus-5-5 at medium; the others on their own defaults.
 harnesses:
   pi:
     model: claude-opus-5-5      # any pattern `pi --model` accepts
@@ -338,6 +341,10 @@ harnesses:
     # effort: medium            # minimal, low, medium, high, xhigh
     # Codex only has a session Herdr can reopen when it runs with --no-daemon. Add it here
     # unless your `codex` command already passes it: Codex refuses the flag twice.
+    args: []
+  agy:
+    # model: gemini-4-neon-medium   # a slug `agy models` lists, not a display name
+    # effort: medium                # low, medium, high, xhigh, max, as the model allows
     args: []
 
 # Per project (the repository's name, or the workspace's label): override any of the above.
@@ -357,7 +364,8 @@ worktree:
 The caller can name a `harness`, `model` or `effort` for one launch; otherwise the project's
 settings apply, then the harness's, then the built-in defaults above, so a file that only sets
 `worktree` still launches pi on Opus 5.5 at medium. They become `pi --model M --thinking E`,
-`claude --model M --effort E` or `codex --model M --config model_reasoning_effort=E`, followed by
+`claude --model M --effort E`, `codex --model M --config model_reasoning_effort=E` or
+`agy --model M --effort E`, followed by
 `args`. Put flags you always want there, such as a permission mode. A file that does not parse
 stops every tool with the parse error, rather than launching something you did not ask for or
 missing that you turned the server off.

@@ -307,11 +307,12 @@ impl Herdr {
         &mut self,
         pane_id: &str,
         agent: &str,
+        source: &str,
         session_id: &str,
     ) -> io::Result<()> {
         let params = json!({
             "pane_id": pane_id,
-            "source": format!("herdr:{agent}"),
+            "source": source,
             "agent": agent,
             "agent_session_id": session_id,
             "session_start_source": "resume",

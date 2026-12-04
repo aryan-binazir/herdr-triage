@@ -1712,6 +1712,27 @@ mod tests {
             capabilities["harnesses"]["codex"],
             json!({"model": null, "effort": null})
         );
+        assert_eq!(
+            capabilities["harnesses"]["agy"],
+            json!({"model": null, "effort": null})
+        );
+    }
+
+    #[test]
+    fn a_launch_starts_antigravity_with_its_model_and_effort() {
+        let mut rig = rig(vec![], None);
+        let launched = rig.ok(
+            "herdr_launch",
+            json!({"project": "w2", "title": "t", "harness": "agy",
+                   "model": "gemini-4-neon", "effort": "high"}),
+        );
+        assert_eq!(launched["launched"]["harness"], "agy");
+        let start = &rig.fake.take("agent.start")[0];
+        assert_eq!(start["kind"], "agy");
+        assert_eq!(
+            start["args"],
+            json!(["--model", "gemini-4-neon", "--effort", "high"])
+        );
     }
 
     #[test]

@@ -47,17 +47,24 @@ impl Thread {
     pub fn resume_argv(&self) -> Option<Vec<String>> {
         let session = self.session.as_ref()?;
         let agent = self.agent.as_deref()?;
-        if session.source != format!("herdr:{agent}") || session.value.is_empty() {
+        if session.value.is_empty() {
             return None;
         }
         let value = session.value.clone();
-        match (agent, session.kind.as_str()) {
-            ("claude", "id") => Some(vec!["claude".into(), "--resume".into(), value]),
-            ("codex", "id") => Some(vec!["codex".into(), "resume".into(), value]),
-            ("opencode", "id") => Some(vec!["opencode".into(), "--session".into(), value]),
-            ("pi", "id") => Some(vec!["pi".into(), "--session".into(), value]),
-            ("pi", "path") if value.starts_with('/') => {
+        match (agent, session.source.as_str(), session.kind.as_str()) {
+            ("claude", "herdr:claude", "id") => {
+                Some(vec!["claude".into(), "--resume".into(), value])
+            }
+            ("codex", "herdr:codex", "id") => Some(vec!["codex".into(), "resume".into(), value]),
+            ("opencode", "herdr:opencode", "id") => {
+                Some(vec!["opencode".into(), "--session".into(), value])
+            }
+            ("pi", "herdr:pi", "id") => Some(vec!["pi".into(), "--session".into(), value]),
+            ("pi", "herdr:pi", "path") if value.starts_with('/') => {
                 Some(vec!["pi".into(), "--session".into(), value])
+            }
+            ("agy", "herdr:antigravity_cli", "id") => {
+                Some(vec!["agy".into(), "--conversation".into(), value])
             }
             _ => None,
         }
@@ -615,7 +622,7 @@ pub struct Launch<'a> {
     pub workspace: Option<&'a str>,
     pub cwd: Option<&'a str>,
     pub argv: &'a [String],
-    pub session_to_report: Option<(&'a str, &'a str)>,
+    pub session_to_report: Option<(&'a str, &'a SessionRef)>,
 }
 
 impl ReopenPlan {
@@ -634,9 +641,7 @@ impl ReopenPlan {
             .as_deref()
             .filter(|id| workspaces.contains(id));
         let session_to_report = match (self.thread.agent.as_deref(), &self.thread.session) {
-            (Some(agent @ ("codex" | "opencode")), Some(session)) => {
-                Some((agent, session.value.as_str()))
-            }
+            (Some(agent @ ("codex" | "opencode" | "agy")), Some(session)) => Some((agent, session)),
             _ => None,
         };
         Launch {
@@ -3756,8 +3761,36 @@ mod tests {
         closed_settled(&mut state, &codex);
         let plan = reopen(&mut state, "c", NOW + 20);
         let launch = plan.launch(GEN, &["w1"]);
-        assert_eq!(launch.session_to_report, Some(("codex", "0199-abc")));
+        assert_eq!(
+            launch.session_to_report,
+            Some(("codex", codex.thread.session.as_ref().unwrap()))
+        );
         assert_eq!(launch.argv, ["codex", "resume", "0199-abc"]);
+    }
+
+    #[test]
+    fn a_reopened_antigravity_session_is_reported_under_herdrs_own_source() {
+        let agy = Observed {
+            thread: Thread {
+                agent: Some("agy".into()),
+                session: Some(SessionRef {
+                    source: "herdr:antigravity_cli".into(),
+                    kind: "id".into(),
+                    value: "conv-1".into(),
+                }),
+                ..resumable("c", Status::Idle, 1).thread
+            },
+            ..resumable("c", Status::Idle, 1)
+        };
+        let mut state = State::default();
+        closed_settled(&mut state, &agy);
+        let plan = reopen(&mut state, "c", NOW + 20);
+        let launch = plan.launch(GEN, &["w1"]);
+        assert_eq!(
+            launch.session_to_report,
+            Some(("agy", agy.thread.session.as_ref().unwrap()))
+        );
+        assert_eq!(launch.argv, ["agy", "--conversation", "conv-1"]);
     }
 
     fn reopen(state: &mut State, key: &str, now: i64) -> Box<ReopenPlan> {
@@ -3933,6 +3966,22 @@ mod tests {
         assert_eq!(
             thread("pi", "herdr:pi", "id", "x").resume_argv().unwrap(),
             ["pi", "--session", "x"]
+        );
+        assert_eq!(
+            thread("agy", "herdr:antigravity_cli", "id", "conv-1")
+                .resume_argv()
+                .unwrap(),
+            ["agy", "--conversation", "conv-1"]
+        );
+        assert!(
+            thread("agy", "herdr:agy", "id", "x")
+                .resume_argv()
+                .is_none()
+        );
+        assert!(
+            thread("agy", "herdr:antigravity_cli", "path", "/x")
+                .resume_argv()
+                .is_none()
         );
         assert!(
             thread("pi", "herdr:pi", "path", "relative")

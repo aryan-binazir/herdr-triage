@@ -320,7 +320,7 @@ fn starting_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_capabilities",
             title: "Show launch settings",
-            description: "The harnesses herdr_launch can start (pi, claude, codex), each one's default model and effort, per-project overrides, and the file the user sets them in.",
+            description: "The harnesses herdr_launch can start, each one's default model and effort, per-project overrides, and the file the user sets them in.",
             properties: json!({}),
             required: &[],
             read_only: true,
