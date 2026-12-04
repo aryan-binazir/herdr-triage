@@ -2,7 +2,7 @@
 
 An agent picker for [Herdr](https://herdr.dev) with T3 Code-style triage. Finished threads can be
 **settled** out of the way, **snoozed** until later, marked **unread**, or **pinned** to the top.
-Settling an agent closes its pane, unless it is the last pane in its workspace or Herdr can neither
+Settling an agent closes its pane, unless Herdr can neither
 tell its state nor resume it. If Herdr can resume
 its session (Claude, OpenCode, Pi, Antigravity, or Codex run with `--no-daemon`), snoozing closes it too, and the
 thread stays in the picker and reopens with its conversation
@@ -111,8 +111,9 @@ and refused. A time that has passed while the prompt was open is refused too:
   it too. Settling an agent with no session to resume first asks: `y` closes it for good (Herdr
   notifies you, the thread leaves the picker and undo can't bring it back), `n` settles it and
   keeps its pane open. Snoozing one, or settling one whose
-  state Herdr can't tell (`unknown`), leaves it open, and so does the last pane of a workspace;
-  these are marked `stays open`. Snoozing a resumable agent that is working or blocked closes it
+  state Herdr can't tell (`unknown`), leaves it open;
+  these are marked `stays open`. Closing the last pane of a workspace first opens a blank tab
+  there, so the workspace stays and a reopened thread returns to it. Snoozing a resumable agent that is working or blocked closes it
   once its turn ends (`snoozed · 45m · closes when done`), but never while you are on it: then it
   closes once you are on another agent. Codex only reports its session to Herdr when it runs
   without its shared app-server: start it with `codex --no-daemon` (or alias `codex` to that).
@@ -420,8 +421,8 @@ missing that you turned the server off.
   A settle queued in the picker on the pane the caller runs in still settles the thread when its
   turn ends, but these calls leave that pane open; a sidebar they could not update does not fail
   them, and the plugin's hooks report it.
-- **A thread launched into a worktree stays open when settled**, because its pane is the only one
-  in its workspace. It leaves the list; closing the workspace and removing the worktree are yours
+- **Settling a thread launched into a worktree leaves its workspace open** on a blank tab, because
+  its pane was the only one there. Closing the workspace and removing the worktree are yours
   to do.
 - **Reading** returns the terminal's recent rows, not a transcript; an agent showing a full-screen
   dialog is read as it shows now.

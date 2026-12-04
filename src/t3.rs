@@ -184,7 +184,6 @@ fn item(snapshot: &Snapshot, thread: &T3Thread, now: i64) -> Item {
         status: Status::Unknown,
         settle_pending: false,
         close_pending: false,
-        workspace_panes: 0,
         thread: Thread {
             label: thread.title.clone(),
             agent: Some(kind.clone()),

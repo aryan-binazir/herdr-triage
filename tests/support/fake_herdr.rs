@@ -103,7 +103,7 @@ impl FakeHerdr {
                     }
                     "agent.view.set" => json!({"type": "agent_view", "active": true}),
                     method => agent_api(
-                        method,
+                        count_opened_tab(&workspaces, method, params),
                         &follow_moved_pane(&moved.lock().unwrap(), params),
                         &mut agents.lock().unwrap(),
                         &screen,
@@ -331,15 +331,31 @@ fn worktree_source(workspaces: &[Value], params: &Value) -> Value {
 fn close_pane(agents: &mut Vec<Value>, workspaces: &Mutex<Vec<Value>>, params: &Value) {
     let closed = agents.iter().find(|a| a["pane_id"] == params["pane_id"]);
     if let Some(workspace) = closed.map(|a| a["workspace_id"].clone()) {
-        for w in workspaces.lock().unwrap().iter_mut() {
-            if w["workspace_id"] == workspace
-                && let Some(count) = w["pane_count"].as_u64()
-            {
-                w["pane_count"] = json!(count.saturating_sub(1));
-            }
-        }
+        count_panes(workspaces, &workspace, -1);
     }
     agents.retain(|a| a["pane_id"] != params["pane_id"]);
+}
+
+fn count_opened_tab<'a>(
+    workspaces: &Mutex<Vec<Value>>,
+    method: &'a str,
+    params: &Value,
+) -> &'a str {
+    if method == "tab.create" {
+        let workspace = params["workspace_id"].as_str().unwrap_or("w1");
+        count_panes(workspaces, &json!(workspace), 1);
+    }
+    method
+}
+
+fn count_panes(workspaces: &Mutex<Vec<Value>>, workspace: &Value, change: i64) {
+    for w in workspaces.lock().unwrap().iter_mut() {
+        if w["workspace_id"] == *workspace
+            && let Some(count) = w["pane_count"].as_i64()
+        {
+            w["pane_count"] = json!((count + change).max(0));
+        }
+    }
 }
 
 pub fn agent(pane: &str, status: &str, seq: u64) -> Value {
