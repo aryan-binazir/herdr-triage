@@ -9,7 +9,7 @@ use chrono::Local;
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyEvent;
 
-use crate::herdr::Herdr;
+use crate::herdr::{Herdr, Reach};
 use crate::picker::{self, Effect, Item, Picker, Target};
 use crate::session::{self, Outcome, Session, View};
 use crate::t3;
@@ -93,7 +93,7 @@ impl Screen {
             Some(Target::Closed) => ui::Preview::Note("closed: no screen until it is reopened"),
             Some(Target::T3 { .. }) => ui::Preview::Note("a T3 Code thread has no screen here"),
             Some(Target::Pane(pane)) => match self.preview.screens.get(pane) {
-                None => ui::Preview::Note("reading its screen…"),
+                None => ui::Preview::Note(""),
                 Some(Ok(text)) if text.is_empty() => ui::Preview::Note("its screen is blank"),
                 Some(Ok(text)) => ui::Preview::Screen(text),
                 Some(Err(error)) => ui::Preview::Failed(error),
@@ -271,7 +271,7 @@ impl Preview {
 
 fn read_screen(socket: &Path, pane: &str) -> Result<String, String> {
     let mut herdr = Herdr::at(socket).map_err(|error| error.to_string())?;
-    match herdr.read_agent(pane, PREVIEW_LINES, PREVIEW_TIMEOUT) {
+    match herdr.read_agent(pane, Reach::Screen, PREVIEW_LINES, PREVIEW_TIMEOUT) {
         Ok(Ok(read)) => Ok(read.text),
         Ok(Err(refused)) => Err(refused.message),
         Err(error) => Err(error.to_string()),
@@ -391,10 +391,11 @@ mod tests {
         let mut screen = screen_on(&fake);
         until_drawn(&mut screen, "› first look");
         let first = selected_pane(&screen).unwrap();
+        let reads = fake.take("agent.read");
+        assert!(reads.iter().all(|read| read["target"] == first));
         assert!(
-            fake.take("agent.read")
-                .iter()
-                .all(|read| read["target"] == first)
+            reads.iter().all(|read| read["source"] == "visible"),
+            "reading past the screen scrolls the agent's own view: {reads:?}"
         );
 
         *fake.screen.lock().unwrap() = "› a later turn".into();

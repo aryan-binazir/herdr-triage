@@ -129,10 +129,27 @@ pub struct Tab {
     pub number: usize,
 }
 
+/// How far back [`Herdr::read_agent`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// Only what the terminal shows now; never moves the agent's view.
+    Screen,
+    ScrollBack,
+}
+
 /// What [`Herdr::read_agent`] read.
 pub struct AgentText {
     pub text: String,
     pub truncated: bool,
+}
+
+impl From<&Value> for AgentText {
+    fn from(read: &Value) -> Self {
+        Self {
+            text: compact_screen(read["read"]["text"].as_str().unwrap_or_default()),
+            truncated: read["read"]["truncated"] == true,
+        }
+    }
 }
 
 /// Screen text without trailing blanks, with blank runs cut to one row and drawn rules to a few
@@ -276,35 +293,33 @@ impl Herdr {
         self.list("tab.list", "tabs")
     }
 
-    /// The most recent text on an agent's terminal, newest last. Herdr scrolls back past the
-    /// screen of an agent showing a full-screen view only while it is idle, so a blocked one is
-    /// read as it shows now.
+    /// The text on an agent's terminal, newest last. [`Reach::ScrollBack`] reads past the screen:
+    /// Herdr does that for an agent showing a full-screen view only while it is idle, by scrolling
+    /// the agent's own view, which moves it on screen; a blocked one is read as it shows now.
     pub fn read_agent(
         &mut self,
         pane_id: &str,
+        reach: Reach,
         lines: u64,
         timeout: Duration,
     ) -> io::Result<Result<AgentText, Refused>> {
         let mut params = json!({
             "target": pane_id,
-            "source": "recent",
+            "source": "visible",
             "lines": lines,
             "format": "text",
             "strip_ansi": true,
         });
-        let read = if let Ok(read) = self.request("agent.read", &params, timeout)? {
-            read
-        } else {
-            params["source"] = json!("visible");
-            match self.request("agent.read", &params, timeout)? {
-                Ok(read) => read,
-                Err(refused) => return Ok(Err(refused)),
+        if reach == Reach::ScrollBack {
+            params["source"] = json!("recent");
+            if let Ok(read) = self.request("agent.read", &params, timeout)? {
+                return Ok(Ok(AgentText::from(&read)));
             }
-        };
-        Ok(Ok(AgentText {
-            text: compact_screen(read["read"]["text"].as_str().unwrap_or_default()),
-            truncated: read["read"]["truncated"] == true,
-        }))
+            params["source"] = json!("visible");
+        }
+        Ok(self
+            .request("agent.read", &params, timeout)?
+            .map(|read| AgentText::from(&read)))
     }
 
     pub fn focus(&mut self, pane_id: &str) -> io::Result<()> {

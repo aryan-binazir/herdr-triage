@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use super::Env;
 use super::config::{Config, HARNESSES, Selection};
-use crate::herdr::{self, Herdr, Refused, Repository, Workspace};
+use crate::herdr::{self, Herdr, Reach, Refused, Repository, Workspace};
 use crate::picker::{Item, Target};
 use crate::session::{Outcome, Session};
 use crate::triage::{Action, Display, Park, Want};
@@ -1015,7 +1015,9 @@ fn read_tool(call: &mut Call, arguments: Value) -> Done {
         .lines
         .unwrap_or(READ_DEFAULT_LINES)
         .clamp(1, READ_MAX_LINES);
-    let asked = call.herdr.read_agent(&pane, lines, QUICK);
+    let asked = call
+        .herdr
+        .read_agent(&pane, Reach::ScrollBack, lines, QUICK);
     let read = asked.map_err(|error| call.late(error))??;
     let text = read.text;
     let max = args

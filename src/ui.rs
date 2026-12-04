@@ -46,7 +46,7 @@ pub fn draw(
 ) {
     let area = frame.area().inner(Margin::new(1, 0));
     let rows = picker.rows();
-    let preview_rows = preview_height(area.height.saturating_sub(CHROME), rows.len());
+    let preview_rows = preview_height(area.height.saturating_sub(CHROME));
     let [
         search,
         _,
@@ -144,14 +144,14 @@ pub fn draw(
     }
 }
 
-/// The preview's share of `room`, the rows the list and preview split: the list keeps its rows
-/// up to half the room and never fewer than [`MIN_LIST`], and the preview goes first when short.
-fn preview_height(room: u16, rows: usize) -> u16 {
+/// The preview's share of `room`, the rows the list and preview split: half, leaving the list at
+/// least [`MIN_LIST`], or none when that leaves too little. It depends only on the room, so the
+/// layout holds still as threads come and go.
+fn preview_height(room: u16) -> u16 {
     if room < MIN_LIST + MIN_PREVIEW {
         return 0;
     }
-    let wanted = u16::try_from(rows).unwrap_or(u16::MAX);
-    room - wanted.clamp(MIN_LIST, (room / 2).max(MIN_LIST))
+    room - (room / 2).max(MIN_LIST)
 }
 
 fn draw_preview(frame: &mut Frame, selected: Option<&Item>, preview: &Preview, area: Rect) {
@@ -951,7 +951,7 @@ mod tests {
         assert_eq!(at("screen row 40"), Some(28 - 1));
         assert_eq!(lines[28].trim(), "─".repeat(98));
         assert!(lines[29].contains("esc/q close"));
-        assert_eq!(at("screen row 29"), Some(heading + 1), "{lines:#?}");
+        assert_eq!(at("screen row 32"), Some(heading + 1), "{lines:#?}");
     }
 
     #[test]
@@ -992,7 +992,21 @@ mod tests {
 
         let (lines, _) = render_previewing(&mut many, 100, 40, &screen);
         let listed = lines.iter().filter(|line| line.contains("idle")).count();
-        assert_eq!(listed, 16, "a long list takes half the room");
+        assert_eq!(listed, 16, "the list takes half the room");
+    }
+
+    #[test]
+    fn the_preview_holds_its_place_as_threads_are_added() {
+        let screen = Preview::Screen("prompt");
+        let heading_row = |count| {
+            let mut picker = Picker::new(idle(count), None, &BTreeSet::new());
+            let (lines, _) = render_previewing(&mut picker, 100, 40, &screen);
+            lines.iter().position(|line| line.contains("screen · "))
+        };
+        let first = heading_row(2);
+        assert!(first.is_some());
+        assert_eq!(heading_row(3), first);
+        assert_eq!(heading_row(30), first);
     }
 
     #[test]
