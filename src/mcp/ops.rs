@@ -1,5 +1,8 @@
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -55,6 +58,9 @@ impl Failure {
 
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
+        if error.kind() == io::ErrorKind::Interrupted {
+            return cancelled();
+        }
         Failure::new("herdr_unavailable", error.to_string())
     }
 }
@@ -84,6 +90,15 @@ impl From<Refused> for Failure {
 
 pub(super) type Done = Result<Value, Failure>;
 
+pub(super) static NEVER_STOPPED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn cancelled() -> Failure {
+    Failure::new(
+        "cancelled",
+        "the wait was cancelled before the agent's turn ended",
+    )
+}
+
 pub struct Call<'a> {
     env: &'a Env,
     client: &'a str,
@@ -101,7 +116,32 @@ struct Caller {
 
 impl<'a> Call<'a> {
     pub fn open(env: &'a Env, client: &'a str, config: &'a Config) -> Result<Self, Failure> {
-        let herdr = Herdr::at(&env.socket).map_err(|error| {
+        Self::opened(env, client, config, Herdr::at(&env.socket))
+    }
+
+    /// For a wait: reaching Herdr, what it asks Herdr itself and its waiting are given up on
+    /// once `stop` is set, and it ends with `cancelled`. Its session is left to finish: looking
+    /// the threads up also lands the triage changes that were due, and those are not cut short.
+    pub fn open_unless(
+        env: &'a Env,
+        client: &'a str,
+        config: &'a Config,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<Self, Failure> {
+        let herdr = Herdr::at_unless(&env.socket, stop);
+        if stop.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        Self::opened(env, client, config, herdr)
+    }
+
+    fn opened(
+        env: &'a Env,
+        client: &'a str,
+        config: &'a Config,
+        herdr: io::Result<Herdr>,
+    ) -> Result<Self, Failure> {
+        let herdr = herdr.map_err(|error| {
             let at = env.socket.display();
             Failure::new(
                 "herdr_unavailable",
@@ -303,8 +343,11 @@ pub struct Tool {
 #[derive(Clone, Copy)]
 pub enum Run {
     Plain(fn(&mut Call, Value) -> Done),
+    /// Changes nothing and may take long, so it runs beside other calls and can be stopped.
+    Wait(fn(&mut Call, Value) -> Done),
     Launch(fn(&mut Call, &LaunchArgs, Duration) -> Done),
     App(fn(&app::Call, Value) -> Done),
+    AppWait(fn(&app::Call, Value) -> Done),
     AppLaunch(fn(&mut app::Call, &LaunchArgs, Duration) -> Done),
 }
 
@@ -399,7 +442,7 @@ fn thread_tools() -> Vec<Tool> {
             required: &[],
             read_only: true,
             destructive: false,
-            run: Run::Plain(wait_tool),
+            run: Run::Wait(wait_tool),
         },
         Tool {
             name: "herdr_threads",
@@ -926,9 +969,40 @@ fn detail(fields: &[(&str, Value)]) -> Map<String, Value> {
         .collect()
 }
 
+/// One sender at a time at a pane's prompt. A launch types its first message beside other calls:
+/// a message sent to the new thread meanwhile waits, finds the agent in the turn that started,
+/// and is refused rather than typed into it.
+struct Typing(String);
+
+static TYPING: (Mutex<BTreeSet<String>>, Condvar) = (Mutex::new(BTreeSet::new()), Condvar::new());
+
+impl Typing {
+    fn at(pane: &str) -> Self {
+        let (typing, done) = &TYPING;
+        let mut typing = typing.lock().unwrap_or_else(PoisonError::into_inner);
+        while typing.contains(pane) {
+            typing = done.wait(typing).unwrap_or_else(PoisonError::into_inner);
+        }
+        typing.insert(pane.to_owned());
+        Self(pane.to_owned())
+    }
+}
+
+impl Drop for Typing {
+    fn drop(&mut self) {
+        let (typing, done) = &TYPING;
+        typing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+        done.notify_all();
+    }
+}
+
 /// Herdr's `agent.prompt` wait counts a turn already running, so a message to an agent mid-turn
 /// is refused before it goes.
 fn prompt(call: &mut Call, pane: &str, text: &str, deadline: Instant) -> Result<(), Failure> {
+    let _typing = Typing::at(pane);
     let status = call.ask("agent.get", &json!({"target": pane}), QUICK)?;
     if status["agent"]["agent_status"] == "working" {
         return Err(Failure::new(

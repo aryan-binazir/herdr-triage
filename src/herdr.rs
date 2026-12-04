@@ -7,7 +7,8 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -16,6 +17,7 @@ use serde_json::{Map, Value, json};
 use crate::triage::Status;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
+const STOP_CHECK: Duration = Duration::from_millis(100);
 const RULE_STROKES: usize = 8;
 const WORKTREE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const PICKER_FOCUS: &str = "HERDR_TRIAGE_FOCUS";
@@ -187,6 +189,9 @@ pub struct Herdr {
     path: PathBuf,
     next_id: u64,
     pub deadline: Option<Instant>,
+    /// Set, every request is given up on, with `Interrupted`, soon after: Herdr sees its caller
+    /// hang up, as it does when one runs out of patience.
+    pub stop: Option<Arc<AtomicBool>>,
 }
 
 impl Herdr {
@@ -195,11 +200,20 @@ impl Herdr {
     }
 
     pub fn at(path: &Path) -> io::Result<Self> {
-        connect(path, TIMEOUT)?;
+        Self::reached(path, None)
+    }
+
+    pub fn at_unless(path: &Path, stop: &Arc<AtomicBool>) -> io::Result<Self> {
+        Self::reached(path, Some(Arc::clone(stop)))
+    }
+
+    fn reached(path: &Path, stop: Option<Arc<AtomicBool>>) -> io::Result<Self> {
+        connect(path, TIMEOUT, stop.as_deref())?;
         Ok(Self {
             path: path.to_owned(),
             next_id: 0,
             deadline: None,
+            stop,
         })
     }
 
@@ -233,6 +247,11 @@ impl Herdr {
         params: &Value,
         timeout: Duration,
     ) -> io::Result<Result<Value, Refused>> {
+        let stop = self.stop.clone();
+        let stopped = || {
+            stop.as_ref()
+                .is_some_and(|stop| stop.load(Ordering::Relaxed))
+        };
         let timeout = match self.deadline {
             None => timeout,
             Some(deadline) => {
@@ -243,27 +262,55 @@ impl Herdr {
                 timeout.min(left)
             }
         };
+        if stopped() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         self.next_id += 1;
         let id = format!("triage-{}", self.next_id);
         let request = json!({"id": id, "method": method, "params": params});
         // Herdr answers one request per connection, then closes it.
-        let mut stream = connect(&self.path, timeout)?;
-        stream.set_read_timeout(Some(timeout))?;
+        let mut stream = connect(&self.path, timeout, stop.as_deref())?;
+        let until = Instant::now() + timeout;
+        let patience = match &stop {
+            Some(_) => timeout.min(STOP_CHECK),
+            None => timeout,
+        };
+        stream.set_read_timeout(Some(patience))?;
         stream.set_write_timeout(Some(timeout))?;
         let mut bytes = serde_json::to_vec(&request).map_err(io::Error::other)?;
         bytes.push(b'\n');
         stream.write_all(&bytes)?;
         let mut reader = BufReader::new(stream);
-        let mut line = String::new();
+        let mut line = Vec::new();
         loop {
-            line.clear();
-            if reader.read_line(&mut line)? == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "herdr closed the socket",
-                ));
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "herdr closed the socket",
+                    ));
+                }
+                Ok(_) => {}
+                // What was read of the line so far stays in `line`.
+                Err(error)
+                    if stop.is_some()
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    if stopped() {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    if Instant::now() >= until {
+                        return Err(error);
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
             }
-            let mut reply: Value = serde_json::from_str(&line).map_err(io::Error::other)?;
+            let mut reply: Value = serde_json::from_slice(&line).map_err(io::Error::other)?;
+            line.clear();
             if reply["id"] != id {
                 continue;
             }
@@ -472,32 +519,47 @@ type Connecting = mpsc::Receiver<io::Result<UnixStream>>;
 
 /// A Herdr that stops accepting connections fills its socket's backlog, where `connect` waits for
 /// ever.
-fn connect(path: &Path, within: Duration) -> io::Result<UnixStream> {
+fn connect(path: &Path, within: Duration, stop: Option<&AtomicBool>) -> io::Result<UnixStream> {
     static STILL_CONNECTING: Mutex<Option<(PathBuf, Connecting)>> = Mutex::new(None);
-    let mut still_connecting = STILL_CONNECTING
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    let connecting = match still_connecting.take() {
-        Some((socket, connecting)) if socket == path => connecting,
-        _ => {
-            let (sent, connecting) = mpsc::channel();
-            let path = path.to_owned();
-            std::thread::spawn(move || sent.send(UnixStream::connect(path)));
-            connecting
+    let until = Instant::now() + within;
+    loop {
+        // The one attempt is waited on a little at a time, so that a caller told to stop does,
+        // and callers take turns at it.
+        {
+            let mut still_connecting = STILL_CONNECTING
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let connecting = match still_connecting.take() {
+                Some((socket, connecting)) if socket == path => connecting,
+                _ => {
+                    let (sent, connecting) = mpsc::channel();
+                    let path = path.to_owned();
+                    std::thread::spawn(move || sent.send(UnixStream::connect(path)));
+                    connecting
+                }
+            };
+            let left = until.saturating_duration_since(Instant::now());
+            match connecting.recv_timeout(left.min(STOP_CHECK)) {
+                Ok(connected) => return connected,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    *still_connecting = Some((path.to_owned(), connecting));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other(
+                        "the connection attempt ended without a result",
+                    ));
+                }
+            }
         }
-    };
-    match connecting.recv_timeout(within) {
-        Ok(connected) => connected,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            *still_connecting = Some((path.to_owned(), connecting));
-            Err(io::Error::new(
+        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if Instant::now() >= until {
+            return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("Herdr accepted no connection within {within:?}"),
-            ))
+            ));
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
-            "the connection attempt ended without a result",
-        )),
     }
 }
 

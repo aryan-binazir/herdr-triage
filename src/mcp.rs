@@ -3,10 +3,15 @@ mod config;
 mod connect;
 mod ops;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
+use std::mem;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread::{self, JoinHandle};
 
 use serde_json::{Value, json};
 
@@ -35,7 +40,7 @@ pub struct Env {
     pub socket: PathBuf,
     pub config: Option<PathBuf>,
     pub caller_pane: Option<String>,
-    pub session: Box<dyn Fn() -> io::Result<Session>>,
+    pub session: Box<dyn Fn() -> io::Result<Session> + Send + Sync>,
     /// Set, the tools drive the Herdr desktop app and the socket and session go unused.
     pub app: Option<app::Desktop>,
 }
@@ -176,11 +181,34 @@ fn enabled_config(env: &Env) -> Result<config::Config, Failure> {
     Ok(config)
 }
 
+type Launches = Mutex<BTreeMap<String, Result<Value, Failure>>>;
+
 struct Server {
     env: Env,
     client: String,
     instance: String,
-    launches_by_request_id: BTreeMap<String, Result<Value, Failure>>,
+    launches_by_request_id: Launches,
+}
+
+enum Routed {
+    Reply(Option<Value>),
+    Call {
+        id: Value,
+        who: String,
+        run: Run,
+        arguments: Value,
+    },
+}
+
+fn reply(id: &Value, result: Result<Value, Value>) -> Value {
+    match result {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
+    }
+}
+
+fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Server {
@@ -195,28 +223,43 @@ impl Server {
         }
     }
 
-    fn call(&mut self, run: Run, arguments: Value) -> Result<Value, Failure> {
+    /// Only a wait gives up when the call is stopped: every other tool finishes what it started.
+    fn call(
+        &self,
+        who: &str,
+        run: Run,
+        arguments: Value,
+        flight: &Flight,
+    ) -> Result<Value, Failure> {
         let config = enabled_config(&self.env)?;
-        let who = format!("{}:{}", self.client, self.instance);
-        let (env, launched) = (&self.env, &mut self.launches_by_request_id);
+        let (env, launched) = (&self.env, &self.launches_by_request_id);
         match run {
-            Run::Plain(run) => run(&mut Call::open(env, &who, &config)?, arguments),
-            Run::App(run) => run(&app::Call::open(env, &who, &config)?, arguments),
-            Run::Launch(run) => launch_once(launched, arguments, |args| {
-                Call::open(env, &who, &config)
+            Run::Plain(run) => run(&mut Call::open(env, who, &config)?, arguments),
+            Run::Wait(run) => flight.unless_stopped(
+                Call::open_unless(env, who, &config, &flight.stop)
+                    .and_then(|mut call| run(&mut call, arguments)),
+            ),
+            Run::App(run) => run(&app::Call::open(env, who, &config)?, arguments),
+            Run::AppWait(run) => flight.unless_stopped(
+                app::Call::open(env, who, &config)
+                    .and_then(|call| run(&call.stopped_by(&flight.stop), arguments)),
+            ),
+            Run::Launch(run) => launch_once(launched, arguments, &flight.unheard, |args| {
+                Call::open(env, who, &config)
                     .and_then(|mut call| run(&mut call, args, ops::LAUNCH_BUDGET))
             }),
-            Run::AppLaunch(run) => launch_once(launched, arguments, |args| {
-                app::Call::open(env, &who, &config)
+            Run::AppLaunch(run) => launch_once(launched, arguments, &flight.unheard, |args| {
+                app::Call::open(env, who, &config)
                     .and_then(|mut call| run(&mut call, args, ops::LAUNCH_BUDGET))
             }),
         }
     }
 
-    fn answer(&mut self, request: &Value) -> Option<Value> {
+    /// `client` is the name the client gave itself, kept by whoever reads the requests in order.
+    fn route(&self, client: &mut String, request: &Value) -> Routed {
         let invalid = |id: &Value, message: &str| {
             let error = json!({"code": -32600, "message": message});
-            Some(json!({"jsonrpc": "2.0", "id": id, "error": error}))
+            Routed::Reply(Some(reply(id, Err(error))))
         };
         if request.is_array() {
             return invalid(&Value::Null, "batches are not supported");
@@ -224,7 +267,7 @@ impl Server {
         let method = request["method"].as_str();
         let id = match (request.get("id"), method) {
             (Some(id), _) if id.is_string() || id.is_i64() || id.is_u64() => id.clone(),
-            (None, Some(_)) if request["jsonrpc"] == "2.0" => return None,
+            (None, Some(_)) if request["jsonrpc"] == "2.0" => return Routed::Reply(None),
             _ => return invalid(&Value::Null, "a request needs a string or integer `id`"),
         };
         let Some(method) = method.filter(|_| request["jsonrpc"] == "2.0") else {
@@ -237,7 +280,7 @@ impl Server {
         let result = match method {
             "initialize" => {
                 if let Some(name) = params["clientInfo"]["name"].as_str() {
-                    name.clone_into(&mut self.client);
+                    name.clone_into(client);
                 }
                 let asked = params["protocolVersion"].as_str().unwrap_or_default();
                 let protocol = PROTOCOLS.iter().find(|known| **known == asked);
@@ -267,24 +310,60 @@ impl Server {
                     Some(_) if !(arguments.is_object() || arguments.is_null()) => {
                         Err(json!({"code": -32602, "message": "`arguments` must be an object"}))
                     }
-                    Some(tool) => Ok(tool_result(self.call(tool.run, arguments))),
+                    Some(tool) => {
+                        let who = format!("{client}:{}", self.instance);
+                        let run = tool.run;
+                        return Routed::Call {
+                            id,
+                            who,
+                            run,
+                            arguments,
+                        };
+                    }
                 }
             }
             method => Err(json!({"code": -32601, "message": format!("no method `{method}`")})),
         };
-        Some(match result {
-            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
-        })
+        Routed::Reply(Some(reply(&id, result)))
+    }
+
+    #[cfg(test)]
+    fn answer(&mut self, request: &Value) -> Option<Value> {
+        let mut client = mem::take(&mut self.client);
+        let routed = self.route(&mut client, request);
+        self.client = client;
+        match routed {
+            Routed::Reply(reply) => reply,
+            Routed::Call {
+                id,
+                who,
+                run,
+                arguments,
+            } => {
+                let done = self.call(&who, run, arguments, &Flight::default());
+                Some(reply(&id, Ok(tool_result(done))))
+            }
+        }
     }
 }
 
+/// The lock is held for the whole launch, so a second call with a `request_id` still being
+/// launched waits for that launch and gets its result, and no two launches open a worktree off
+/// one checkout at the same moment.
 fn launch_once(
-    launched: &mut BTreeMap<String, Result<Value, Failure>>,
+    launched: &Launches,
     arguments: Value,
+    unheard: &AtomicBool,
     launch: impl FnOnce(&LaunchArgs) -> Result<Value, Failure>,
 ) -> Result<Value, Failure> {
     let args = LaunchArgs::decode(arguments)?;
+    let mut launched = held(launched);
+    if unheard.load(Ordering::Relaxed) {
+        return Err(Failure::new(
+            "cancelled",
+            "the client stopped listening before this launch began",
+        ));
+    }
     if let Some(first) = args.request_id.as_ref().and_then(|id| launched.get(id)) {
         return first.clone();
     }
@@ -320,38 +399,253 @@ fn tool_result(done: Result<Value, Failure>) -> Value {
     })
 }
 
-pub fn serve(env: Env, input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+/// A tool call still running.
+#[derive(Default)]
+struct Flight {
+    /// Set, a wait gives up: the client cancelled the call, or hung up.
+    stop: Arc<AtomicBool>,
+    /// Set, the client cancelled the call and takes no answer to it.
+    unanswered: AtomicBool,
+    /// Set, no answer can reach the client any more: a launch that has not begun does not.
+    unheard: AtomicBool,
+}
+
+impl Flight {
+    /// A wait told to stop ends `cancelled`, whatever it had come to by the time it noticed.
+    fn unless_stopped(&self, waited: Result<Value, Failure>) -> Result<Value, Failure> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(ops::cancelled());
+        }
+        waited
+    }
+}
+
+/// The tool calls still running, by the JSON of their request ids.
+#[derive(Default)]
+struct Flights(Mutex<BTreeMap<String, Arc<Flight>>>, AtomicBool);
+
+impl Flights {
+    fn begin(&self, id: &Value) -> Option<Arc<Flight>> {
+        let mut flights = held(&self.0);
+        if flights.contains_key(&id.to_string()) {
+            return None;
+        }
+        let flight = Arc::new(Flight::default());
+        flights.insert(id.to_string(), Arc::clone(&flight));
+        Some(flight)
+    }
+
+    fn cancel(&self, id: &Value) {
+        if let Some(flight) = held(&self.0).get(&id.to_string()) {
+            flight.unanswered.store(true, Ordering::Relaxed);
+            flight.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the call that just ended is still to be answered. Cancelling and this are decided
+    /// under one lock: a cancelled call is answered before its cancellation is read, or never.
+    fn end(&self, id: &Value) -> bool {
+        let ended = held(&self.0).remove(&id.to_string());
+        ended.is_some_and(|flight| !flight.unanswered.load(Ordering::Relaxed))
+    }
+
+    fn stop_waits(&self) {
+        for flight in held(&self.0).values() {
+            flight.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The client can no longer be answered: waits end, and no request read from here on is
+    /// taken.
+    fn hang_up(&self) {
+        self.1.store(true, Ordering::Relaxed);
+        for flight in held(&self.0).values() {
+            flight.unheard.store(true, Ordering::Relaxed);
+            flight.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn hung_up(&self) -> bool {
+        self.1.load(Ordering::Relaxed)
+    }
+}
+
+type Ran = thread::Result<Result<Value, Failure>>;
+
+enum Out {
+    Say(Value),
+    /// The call with this id ran in its turn, on the thread every such call runs on.
+    Done(Value, Ran),
+    /// The call with this id was started on this thread of its own.
+    Began(Value, JoinHandle<Ran>),
+    /// The call with this id has its result and its thread is about to end.
+    Ended(Value),
+}
+
+/// Writes each reply whole, and the reply of a call on a thread of its own only once that thread
+/// is gone, so that a client with every answer it asked for sees a server with nothing running.
+fn write(mut output: impl Write, said: mpsc::Receiver<Out>, flights: &Flights) -> io::Result<()> {
+    let mut failed = None;
+    let mut say = |reply: Value| {
+        if failed.is_some() {
+            return;
+        }
+        if let Err(error) = writeln!(output, "{reply}").and_then(|()| output.flush()) {
+            failed = Some(error);
+            flights.hang_up();
+        }
+    };
+    let (mut running, mut ended) = (BTreeMap::new(), BTreeSet::new());
+    for out in said {
+        let (id, ran) = match out {
+            Out::Say(reply) => {
+                say(reply);
+                continue;
+            }
+            Out::Done(id, ran) => (id, ran),
+            Out::Began(id, thread) if ended.remove(&id.to_string()) => {
+                (id, thread.join().and_then(|ran| ran))
+            }
+            Out::Began(id, thread) => {
+                running.insert(id.to_string(), thread);
+                continue;
+            }
+            Out::Ended(id) => {
+                let Some(thread) = running.remove(&id.to_string()) else {
+                    ended.insert(id.to_string());
+                    continue;
+                };
+                (id, thread.join().and_then(|ran| ran))
+            }
+        };
+        if flights.end(&id) {
+            let stopped = |_| json!({"code": -32603, "message": "the tool stopped unexpectedly"});
+            say(reply(&id, ran.map(tool_result).map_err(stopped)));
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+type Work = Box<dyn FnOnce() -> Ran + Send>;
+
+fn beside(out: &mpsc::Sender<Out>, id: Value, work: Work) {
+    let (ended, of) = (out.clone(), id.clone());
+    let spawned = thread::Builder::new().spawn(move || {
+        let ran = work();
+        let _ = ended.send(Out::Ended(of));
+        ran
+    });
+    // The writer has gone only if it panicked.
+    let _ = out.send(match spawned {
+        Ok(thread) => Out::Began(id, thread),
+        Err(error) => Out::Done(id, Err(Box::new(error))),
+    });
+}
+
+/// Runs the calls that are no waits one after another, in the order they were read. A launch's
+/// turn is its start: it goes on beside the calls after it.
+fn take_turns(
+    turns: mpsc::Receiver<(Value, Run, Work)>,
+    out: &mpsc::Sender<Out>,
+    flights: &Flights,
+) {
+    for (id, run, work) in turns {
+        match run {
+            _ if flights.hung_up() => drop(flights.end(&id)),
+            Run::Launch(_) | Run::AppLaunch(_) => beside(out, id, work),
+            _ => drop(out.send(Out::Done(id, work()))),
+        }
+    }
+}
+
+/// Requests are read and routed in order, and tool calls run one after another in that order,
+/// but for the two that take long: a wait runs beside everything from the moment it is read,
+/// and a launch from its turn on, so neither holds up what is sent after it.
+pub fn serve(env: Env, input: impl BufRead, output: impl Write + Send) -> io::Result<()> {
     let mut server = Server {
         env,
         client: "unknown".into(),
         instance: ops::suffix().map_err(|failure| io::Error::other(failure.message))?,
-        launches_by_request_id: BTreeMap::new(),
+        launches_by_request_id: Launches::default(),
     };
-    for line in input.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => server.answer(&request),
-            Err(error) => Some(json!({
-                "jsonrpc": "2.0", "id": null,
-                "error": {"code": -32700, "message": error.to_string()},
-            })),
+    let mut client = mem::take(&mut server.client);
+    let (server, flights) = (Arc::new(server), Flights::default());
+    let (out, said) = mpsc::channel();
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| write(output, said, &flights));
+        let (in_turn, turns) = mpsc::channel();
+        let (told, flying) = (out.clone(), &flights);
+        scope.spawn(move || take_turns(turns, &told, flying));
+        let say = |reply: Value| drop(out.send(Out::Say(reply)));
+        let refuse = |id: &Value, code: i64, message: &str| {
+            say(reply(id, Err(json!({"code": code, "message": message}))));
         };
-        if let Some(reply) = reply {
-            writeln!(output, "{reply}")?;
-            output.flush()?;
-        }
-    }
-    Ok(())
+        let read = || -> io::Result<()> {
+            for line in input.lines() {
+                let line = line?;
+                if flights.hung_up() {
+                    break;
+                }
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let request = match serde_json::from_str::<Value>(&line) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        refuse(&Value::Null, -32700, &error.to_string());
+                        continue;
+                    }
+                };
+                let (id, who, run, arguments) = match server.route(&mut client, &request) {
+                    Routed::Reply(None) if request["method"] == "notifications/cancelled" => {
+                        flights.cancel(&request["params"]["requestId"]);
+                        continue;
+                    }
+                    Routed::Reply(reply) => {
+                        reply.into_iter().for_each(say);
+                        continue;
+                    }
+                    Routed::Call {
+                        id,
+                        who,
+                        run,
+                        arguments,
+                    } => (id, who, run, arguments),
+                };
+                let Some(flight) = flights.begin(&id) else {
+                    refuse(&id, -32600, "a request with this `id` is still in progress");
+                    continue;
+                };
+                let server = Arc::clone(&server);
+                let work: Work = Box::new(move || {
+                    let run = || server.call(&who, run, arguments, &flight);
+                    panic::catch_unwind(AssertUnwindSafe(run))
+                });
+                match run {
+                    Run::Wait(_) | Run::AppWait(_) => beside(&out, id, work),
+                    _ => drop(in_turn.send((id, run, work))),
+                }
+            }
+            Ok(())
+        };
+        let read = read();
+        // The client hung up, or its requests can no longer be read: waits end now, and the
+        // writer ends once every call already read has finished what it started.
+        flights.stop_waits();
+        drop((in_turn, out));
+        let written = writer
+            .join()
+            .unwrap_or_else(|panic| panic::resume_unwind(panic));
+        read.and(written)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::io::BufReader;
+    use std::sync::atomic::AtomicI64;
+    use std::time::{Duration, Instant};
 
     use chrono::DateTime;
     use serde_json::{Value, json};
@@ -408,7 +702,7 @@ mod tests {
             env,
             client: "test-client".into(),
             instance: "i1".into(),
-            launches_by_request_id: BTreeMap::new(),
+            launches_by_request_id: Launches::default(),
         };
         Rig {
             fake,
@@ -477,6 +771,442 @@ mod tests {
             let listed = self.ok("herdr_threads", json!({"include_settled": true}));
             listed["threads"].as_array().unwrap().clone()
         }
+    }
+
+    const PROMPTLY: Duration = Duration::from_secs(10);
+
+    pub(crate) struct Wire {
+        say: io::PipeWriter,
+        heard: mpsc::Receiver<String>,
+        served: mpsc::Receiver<io::Result<()>>,
+    }
+
+    impl Wire {
+        pub(crate) fn open(env: Env) -> Self {
+            let (requests, say) = io::pipe().unwrap();
+            let (replies, reply) = io::pipe().unwrap();
+            let (ended, served) = mpsc::channel();
+            thread::spawn(move || ended.send(serve(env, BufReader::new(requests), reply)));
+            let (hear, heard) = mpsc::channel();
+            thread::spawn(move || {
+                for line in BufReader::new(replies).lines() {
+                    if hear.send(line.unwrap()).is_err() {
+                        break;
+                    }
+                }
+            });
+            Self { say, heard, served }
+        }
+
+        pub(crate) fn say(&mut self, message: &Value) {
+            writeln!(self.say, "{message}").unwrap();
+        }
+
+        pub(crate) fn request(&mut self, id: u64, method: &str, params: &Value) {
+            self.say(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        }
+
+        pub(crate) fn call(&mut self, id: u64, name: &str, arguments: &Value) {
+            self.request(
+                id,
+                "tools/call",
+                &json!({"name": name, "arguments": arguments}),
+            );
+        }
+
+        pub(crate) fn cancel(&mut self, id: u64) {
+            self.say(
+                &json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                             "params": {"requestId": id, "reason": "the user pressed Esc"}}),
+            );
+        }
+
+        /// The next reply, which has to be one whole message on its line.
+        pub(crate) fn hear(&self) -> Value {
+            let line = self.heard.recv_timeout(PROMPTLY).expect("a reply in time");
+            serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"))
+        }
+
+        pub(crate) fn hang_up(self) -> Vec<Value> {
+            drop(self.say);
+            let ended = self.served.recv_timeout(PROMPTLY);
+            ended.expect("the server ends in time").unwrap();
+            let rest = self.heard.iter();
+            rest.map(|line| serde_json::from_str(&line).unwrap())
+                .collect()
+        }
+    }
+
+    pub(crate) fn until(what: &str, mut happened: impl FnMut() -> bool) {
+        let asked = Instant::now();
+        while !happened() {
+            assert!(asked.elapsed() < PROMPTLY, "never saw {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn content(reply: &Value) -> &Value {
+        &reply["result"]["structuredContent"]
+    }
+
+    #[test]
+    fn calls_made_during_a_wait_are_answered_before_it_ends() {
+        let rig = rig(vec![resumable("w1:p1", "working", 3)], None);
+        rig.fake.hold("agent.wait");
+        let mut wire = Wire::open(rig.server.env);
+        wire.call(1, "herdr_wait", &json!({"thread": "w1:p1"}));
+        until("the wait reach Herdr", || rig.fake.holding() == 1);
+
+        wire.request(2, "ping", &json!({}));
+        wire.call(3, "herdr_read", &json!({"thread": "w1:p1"}));
+        wire.call(4, "herdr_threads", &json!({}));
+        let early: BTreeMap<u64, Value> = (0..3)
+            .map(|_| wire.hear())
+            .map(|reply| (reply["id"].as_u64().unwrap(), reply))
+            .collect();
+        assert_eq!(early[&2]["result"], json!({}));
+        assert!(content(&early[&3])["text"].is_string(), "{}", early[&3]);
+        assert_eq!(content(&early[&4])["threads"][0]["pane_id"], "w1:p1");
+
+        rig.fake.release();
+        let waited = wire.hear();
+        assert_eq!(
+            (&waited["id"], &content(&waited)["timed_out"]),
+            (&json!(1), &json!(false))
+        );
+        assert_eq!(wire.hang_up(), [] as [Value; 0]);
+    }
+
+    #[test]
+    fn a_cancelled_wait_stops_at_once_and_is_never_answered() {
+        let rig = rig(vec![resumable("w1:p1", "working", 3)], None);
+        rig.fake.hold("agent.wait");
+        let mut wire = Wire::open(rig.server.env);
+        wire.call(1, "herdr_wait", &json!({"thread": "w1:p1"}));
+        until("the wait reach Herdr", || rig.fake.holding() == 1);
+
+        wire.cancel(1);
+        assert!(
+            rig.fake.held_is_dropped(Duration::from_secs(1)),
+            "the wait went on after it was cancelled"
+        );
+        wire.cancel(1);
+        wire.cancel(99);
+        wire.request(2, "ping", &json!({}));
+        assert_eq!(wire.hear()["id"], 2);
+        assert_eq!(wire.hang_up(), [] as [Value; 0]);
+    }
+
+    #[test]
+    fn an_id_still_in_progress_is_not_taken_twice() {
+        let rig = rig(vec![resumable("w1:p1", "working", 3)], None);
+        rig.fake.hold("agent.wait");
+        let mut wire = Wire::open(rig.server.env);
+        wire.call(1, "herdr_wait", &json!({"thread": "w1:p1"}));
+        until("the wait reach Herdr", || rig.fake.holding() == 1);
+
+        wire.call(1, "herdr_threads", &json!({}));
+        let refused = wire.hear();
+        assert_eq!(
+            (&refused["id"], &refused["error"]["code"]),
+            (&json!(1), &json!(-32600))
+        );
+        rig.fake.release();
+        assert_eq!(content(&wire.hear())["timed_out"], false);
+        wire.hang_up();
+    }
+
+    #[test]
+    fn replies_to_calls_made_together_are_each_one_whole_line() {
+        let rig = rig(vec![resumable("w1:p1", "idle", 3)], None);
+        *rig.fake.screen.lock().unwrap() = "screen ".repeat(20_000);
+        let mut wire = Wire::open(rig.server.env);
+        let read = json!({"thread": "w1:p1", "max_chars": 60_000});
+        for id in 1..=12 {
+            wire.call(id, "herdr_read", &read);
+        }
+        let mut answered = BTreeSet::new();
+        for _ in 1..=12 {
+            let reply = wire.hear();
+            assert_eq!(content(&reply)["text"].as_str().unwrap().len(), 60_000);
+            answered.insert(reply["id"].as_u64().unwrap());
+        }
+        assert_eq!(answered, (1..=12).collect());
+        assert_eq!(wire.hang_up(), [] as [Value; 0]);
+    }
+
+    #[test]
+    fn two_launches_made_together_with_one_request_id_start_one_agent() {
+        let rig = rig(vec![], None);
+        rig.fake.hold("worktree.create");
+        let mut wire = Wire::open(rig.server.env);
+        let launch = json!({"project": "acme-api", "title": "Once", "request_id": "r1"});
+        wire.call(1, "herdr_launch", &launch);
+        until("the launch reach Herdr", || rig.fake.holding() == 1);
+        wire.call(2, "herdr_launch", &launch);
+        wire.request(3, "ping", &json!({}));
+        assert_eq!(wire.hear()["id"], 3, "a launch holds up nothing else");
+
+        rig.fake.release();
+        let (first, second) = (wire.hear(), wire.hear());
+        let ids = BTreeSet::from([first["id"].as_u64(), second["id"].as_u64()]);
+        assert_eq!(ids, BTreeSet::from([Some(1), Some(2)]));
+        assert!(content(&first)["thread"].is_string(), "{first}");
+        assert_eq!(first["result"], second["result"]);
+        assert_eq!(rig.fake.take("worktree.create").len(), 1);
+        wire.hang_up();
+    }
+
+    #[test]
+    fn a_cancelled_launch_is_finished_unanswered_and_kept_for_its_retry() {
+        let rig = rig(vec![], None);
+        rig.fake.hold("worktree.create");
+        let mut wire = Wire::open(rig.server.env);
+        let launch = json!({"project": "acme-api", "title": "Once", "request_id": "r1"});
+        wire.call(1, "herdr_launch", &launch);
+        until("the launch reach Herdr", || rig.fake.holding() == 1);
+        wire.cancel(1);
+        wire.call(2, "herdr_launch", &launch);
+        rig.fake.release();
+
+        let retried = wire.hear();
+        assert_eq!(retried["id"], 2);
+        let thread = content(&retried)["thread"].as_str().unwrap();
+        wire.call(3, "herdr_threads", &json!({}));
+        let listed = wire.hear();
+        let threads = content(&listed)["threads"].as_array().unwrap();
+        assert!(
+            threads.iter().any(|row| row["thread"] == thread),
+            "{listed}"
+        );
+        assert_eq!(rig.fake.take("worktree.create").len(), 1);
+        assert_eq!(
+            rig.fake.take("agent.start").len(),
+            1,
+            "the launch ran to its end"
+        );
+        assert_eq!(wire.hang_up(), [] as [Value; 0]);
+    }
+
+    #[test]
+    fn a_client_that_hangs_up_ends_the_waits_it_left_and_the_server() {
+        let rig = rig(vec![resumable("w1:p1", "working", 3)], None);
+        rig.fake.hold("agent.wait");
+        let mut wire = Wire::open(rig.server.env);
+        wire.call(1, "herdr_wait", &json!({"thread": "w1:p1"}));
+        wire.call(2, "herdr_wait", &json!({"thread": "w1:p1"}));
+        until("the waits reach Herdr", || rig.fake.holding() == 2);
+
+        let hung_up = Instant::now();
+        let last = wire.hang_up();
+        assert!(
+            hung_up.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            hung_up.elapsed()
+        );
+        let ended = |reply: &Value| content(reply)["error"]["code"] == "cancelled";
+        assert_eq!((last.len(), last.iter().all(ended)), (2, true), "{last:?}");
+    }
+
+    #[test]
+    fn a_wait_that_comes_to_its_answer_after_the_client_hung_up_ends_cancelled() {
+        let rig = rig(vec![resumable("w1:p1", "idle", 3)], None);
+        rig.fake.hold("agent.wait");
+        let mut wire = Wire::open(rig.server.env);
+        wire.call(1, "herdr_wait", &json!({"thread": "w1:p1"}));
+        until("the wait reaches Herdr", || rig.fake.holding() == 1);
+        rig.fake.release_to_hold("agent.list");
+        until("the wait looks up where its thread stopped", || {
+            rig.fake.holding() == 1
+        });
+
+        let last = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(500));
+                rig.fake.release();
+            });
+            wire.hang_up()
+        });
+        assert_eq!(content(&last[0])["error"]["code"], "cancelled", "{last:?}");
+    }
+
+    #[test]
+    fn a_call_sent_just_before_hanging_up_is_still_answered() {
+        let rig = rig(vec![resumable("w1:p1", "idle", 3)], None);
+        let mut wire = Wire::open(rig.server.env);
+        wire.call(1, "herdr_threads", &json!({}));
+        let last = wire.hang_up();
+        assert_eq!(
+            content(&last[0])["threads"][0]["pane_id"],
+            "w1:p1",
+            "{last:?}"
+        );
+    }
+
+    #[test]
+    fn changes_made_while_waits_read_the_store_all_reach_it() {
+        let panes: Vec<String> = (1..=8).map(|pane| format!("w1:p{pane}")).collect();
+        let rig = rig(
+            panes
+                .iter()
+                .map(|pane| resumable(pane, "idle", 3))
+                .collect(),
+            None,
+        );
+        let mut wire = Wire::open(rig.server.env);
+        for (id, pane) in (1..).zip(&panes) {
+            let rename = json!({"action": "rename", "thread": key(pane), "title": pane});
+            wire.call(id, "herdr_organize", &rename);
+            wire.call(
+                id + 100,
+                "herdr_organize",
+                &json!({"action": "pin", "thread": key(pane)}),
+            );
+            wire.call(id + 200, "herdr_wait", &json!({"thread": key(pane)}));
+        }
+        for _ in 0..24 {
+            let changed = wire.hear();
+            assert_eq!(changed["result"]["isError"], false, "{changed}");
+        }
+        wire.call(300, "herdr_threads", &json!({}));
+        let listed = wire.hear();
+        let kept: BTreeSet<(&str, bool)> = content(&listed)["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (row["title"].as_str().unwrap(), row["pinned"] == true))
+            .collect();
+        assert_eq!(
+            kept,
+            panes.iter().map(|pane| (pane.as_str(), true)).collect()
+        );
+        wire.hang_up();
+    }
+
+    #[test]
+    fn a_cancellation_that_is_no_notification_cancels_nothing() {
+        let rig = rig(vec![resumable("w1:p1", "working", 3)], None);
+        rig.fake.hold("agent.wait");
+        let mut wire = Wire::open(rig.server.env);
+        wire.call(1, "herdr_wait", &json!({"thread": "w1:p1"}));
+        until("the wait reach Herdr", || rig.fake.holding() == 1);
+
+        wire.say(&json!({"method": "notifications/cancelled", "params": {"requestId": 1}}));
+        assert_eq!(wire.hear()["error"]["code"], -32600);
+        rig.fake.release();
+        assert_eq!(content(&wire.hear())["timed_out"], false);
+        wire.hang_up();
+    }
+
+    #[test]
+    fn two_messages_sent_together_to_one_agent_are_not_both_typed() {
+        let rig = rig(vec![resumable("w1:p1", "idle", 3)], None);
+        rig.fake.hold("agent.get");
+        let mut wire = Wire::open(rig.server.env);
+        let message = |message: &str| json!({"thread": "w1:p1", "message": message});
+        wire.call(1, "herdr_send", &message("first"));
+        until("the first reach Herdr", || rig.fake.holding() == 1);
+        wire.call(2, "herdr_send", &message("second"));
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            rig.fake.holding(),
+            1,
+            "the second looked before the first typed"
+        );
+        rig.fake.release();
+
+        let (one, other) = (wire.hear(), wire.hear());
+        let (sent, refused) = if one["id"] == 1 {
+            (one, other)
+        } else {
+            (other, one)
+        };
+        assert_eq!(content(&sent)["sent"], true, "{sent}");
+        assert_eq!(
+            content(&refused)["error"]["code"],
+            "agent_working",
+            "{refused}"
+        );
+        assert_eq!(rig.fake.take("agent.prompt").len(), 1);
+        wire.hang_up();
+    }
+
+    #[test]
+    fn a_client_that_stopped_listening_starts_nothing_more() {
+        let rig = rig(vec![], None);
+        let (requests, mut say) = io::pipe().unwrap();
+        let (replies, reply) = io::pipe().unwrap();
+        drop(replies);
+        let env = rig.server.env;
+        let served = thread::spawn(move || serve(env, BufReader::new(requests), reply));
+        writeln!(say, r#"{{"jsonrpc":"2.0","id":1,"method":"ping"}}"#).unwrap();
+        thread::sleep(Duration::from_millis(100));
+
+        let launch = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "herdr_launch", "arguments": {"project": "acme-api", "title": "Late"}}});
+        until("the server stop reading", || {
+            writeln!(say, "{launch}").is_err()
+        });
+        let ended = served.join().unwrap();
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(rig.fake.take("worktree.create"), [] as [Value; 0]);
+    }
+
+    #[test]
+    fn a_launch_still_queued_when_the_client_stops_listening_is_not_begun() {
+        let rig = rig(vec![], None);
+        rig.fake.hold("worktree.create");
+        let (requests, mut say) = io::pipe().unwrap();
+        let (replies, reply) = io::pipe().unwrap();
+        drop(replies);
+        let env = rig.server.env;
+        let served = thread::spawn(move || serve(env, BufReader::new(requests), reply));
+        let launch = |id: u64, title: &str| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+                "name": "herdr_launch", "arguments": {"project": "acme-api", "title": title}}})
+        };
+        writeln!(say, "{}", launch(1, "Begun")).unwrap();
+        until("the launch reach Herdr", || rig.fake.holding() == 1);
+        writeln!(say, "{}", launch(2, "Queued")).unwrap();
+        writeln!(say, r#"{{"jsonrpc":"2.0","id":3,"method":"ping"}}"#).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        rig.fake.release();
+        drop(say);
+
+        let ended = served.join().unwrap();
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(rig.fake.take("worktree.create").len(), 1);
+        assert_eq!(
+            rig.fake.take("agent.start").len(),
+            1,
+            "the one begun was finished"
+        );
+    }
+
+    #[test]
+    fn a_wait_on_several_threads_ends_when_the_client_hangs_up() {
+        let rig = rig(
+            vec![
+                resumable("w1:p1", "working", 3),
+                resumable("w1:p2", "working", 4),
+            ],
+            None,
+        );
+        let mut wire = Wire::open(rig.server.env);
+        let both = json!({"threads": ["w1:p1", "w1:p2"], "timeout_ms": 30_000});
+        wire.call(1, "herdr_wait", &both);
+        let polls = || rig.fake.counts().get("agent.list").copied().unwrap_or(0);
+        let looked_up = polls();
+        until("the wait poll Herdr", || polls() > looked_up + 2);
+
+        let hung_up = Instant::now();
+        let last = wire.hang_up();
+        assert!(
+            hung_up.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            hung_up.elapsed()
+        );
+        assert_eq!(content(&last[0])["error"]["code"], "cancelled", "{last:?}");
     }
 
     fn resumable(pane: &str, status: &str, seq: u64) -> Value {

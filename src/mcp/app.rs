@@ -2,6 +2,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,10 +13,11 @@ use serde_json::{Value, json};
 use super::Env;
 use super::config::{Config, HARNESSES};
 use super::ops::{
-    Awaited, Done, Failure, GONE, LIST_DEFAULT, LaunchArgs, READ_DEFAULT_CHARS, READ_DEFAULT_LINES,
-    READ_MAX_CHARS, READ_MAX_LINES, Run, SENT, Tool, WAIT_DEFAULT_MS, WAIT_MAX_MS, WaitArgs,
-    after_launch, after_wait, capabilities, decode, one_line, out_of_time, rfc3339, selection_json,
-    slug, snooze_until, stopped_thread, suffix, typeable, wait_threads, waited_for_several,
+    Awaited, Done, Failure, GONE, LIST_DEFAULT, LaunchArgs, NEVER_STOPPED, READ_DEFAULT_CHARS,
+    READ_DEFAULT_LINES, READ_MAX_CHARS, READ_MAX_LINES, Run, SENT, Tool, WAIT_DEFAULT_MS,
+    WAIT_MAX_MS, WaitArgs, after_launch, after_wait, cancelled, capabilities, decode, one_line,
+    out_of_time, rfc3339, selection_json, slug, snooze_until, stopped_thread, suffix, typeable,
+    wait_threads, waited_for_several,
 };
 use crate::herdr::compact_screen;
 
@@ -33,7 +35,7 @@ pub struct Desktop {
     pub settings: Option<PathBuf>,
     pub home: Option<PathBuf>,
     pub caller_terminal: Option<String>,
-    pub now_ms: Box<dyn Fn() -> i64>,
+    pub now_ms: fn() -> i64,
     /// How long one of the app's programs gets to answer.
     pub patience: Duration,
     /// How long a launched agent gets to come up.
@@ -55,7 +57,7 @@ impl Desktop {
             settings: app_home.map(|dir| dir.join("settings.json")),
             home,
             caller_terminal: set("HC_TERMINAL_ID").and_then(|id| id.into_string().ok()),
-            now_ms: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            now_ms: || chrono::Utc::now().timestamp_millis(),
             patience: Duration::from_secs(20),
             startup: Duration::from_secs(40),
             // Core holds a message up to 60 s for the person's unfinished draft, then watches 5 s
@@ -71,6 +73,8 @@ pub struct Call<'a> {
     config_file: Option<&'a PathBuf>,
     caller: String,
     deadline: Option<Instant>,
+    /// Set, the app's programs this call runs are killed and it ends with `cancelled`.
+    stop: &'a AtomicBool,
 }
 
 impl<'a> Call<'a> {
@@ -91,7 +95,14 @@ impl<'a> Call<'a> {
             config_file: env.config.as_ref(),
             caller,
             deadline: None,
+            stop: &NEVER_STOPPED,
         })
+    }
+
+    /// For a call that changes nothing: it ends, with `cancelled`, once `stop` is set.
+    pub fn stopped_by(mut self, stop: &'a AtomicBool) -> Self {
+        self.stop = stop;
+        self
     }
 }
 
@@ -120,7 +131,15 @@ fn said_by(pipe: &mpsc::Receiver<Vec<u8>>, until: Instant) -> Vec<u8> {
 }
 
 /// A program's output, or `TimedOut` once it has had `patience` and been killed.
-fn output(mut command: Command, patience: Duration) -> io::Result<Output> {
+fn output(command: Command, patience: Duration) -> io::Result<Output> {
+    output_unless(command, patience, &NEVER_STOPPED)
+}
+
+fn output_unless(
+    mut command: Command,
+    patience: Duration,
+    stop: &AtomicBool,
+) -> io::Result<Output> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -132,10 +151,15 @@ fn output(mut command: Command, patience: Duration) -> io::Result<Output> {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if asked.elapsed() >= patience {
+        let gave_up = match () {
+            () if stop.load(Ordering::Relaxed) => Some(io::ErrorKind::Interrupted),
+            () if asked.elapsed() >= patience => Some(io::ErrorKind::TimedOut),
+            () => None,
+        };
+        if let Some(why) = gave_up {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(io::ErrorKind::TimedOut.into());
+            return Err(why.into());
         }
         thread::sleep(Duration::from_millis(2));
     };
@@ -147,12 +171,18 @@ fn output(mut command: Command, patience: Duration) -> io::Result<Output> {
     })
 }
 
-fn run(program: &Path, args: &[&str], patience: Duration) -> Result<(Output, Value), Failure> {
+fn run(
+    program: &Path,
+    args: &[&str],
+    patience: Duration,
+    stop: &AtomicBool,
+) -> Result<(Output, Value), Failure> {
     let mut command = Command::new(program);
     command.args(args);
-    let output = output(command, patience).map_err(|error| {
+    let output = output_unless(command, patience, stop).map_err(|error| {
         let program = program.display();
         let said = match error.kind() {
+            io::ErrorKind::Interrupted => return cancelled(),
             io::ErrorKind::TimedOut => format!(
                 "`{program} {}` did not answer in {}s",
                 args.first().copied().unwrap_or_default(),
@@ -194,7 +224,7 @@ impl Call<'_> {
         patience: Duration,
     ) -> Result<(Output, Value), Failure> {
         let within = self.left(patience)?;
-        run(program, args, within).map_err(|failure| {
+        run(program, args, within, self.stop).map_err(|failure| {
             if within == patience || self.left(patience).is_ok() {
                 return failure;
             }
@@ -855,7 +885,7 @@ fn thread_tools() -> Vec<Tool> {
             required: &[],
             read_only: true,
             destructive: false,
-            run: Run::App(wait_tool),
+            run: Run::AppWait(wait_tool),
         },
         Tool {
             name: "herdr_threads",
@@ -1478,6 +1508,9 @@ fn wait_for_first(call: &Call, named: Vec<String>, timeout_ms: u64) -> Done {
         }
         let left = until.saturating_duration_since(Instant::now());
         thread::sleep(WAIT_POLL.min(left));
+        if call.stop.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
         if Instant::now() < until {
             listing = call.listing()?;
         }
@@ -1674,7 +1707,6 @@ fn organize_tool(call: &Call, arguments: Value) -> Done {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Write;
     use std::fs;
     use std::io;
     use std::process::Command;
@@ -1685,7 +1717,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::mcp::serve;
+    use crate::mcp::tests::{Wire, until};
 
     const NOW_MS: i64 = 1_800_000_000_000;
 
@@ -1694,7 +1726,7 @@ dir=$(dirname "$0")
 name=$(basename "$0")
 { printf '%s' "$name"; for arg in "$@"; do printf ' %s' "$arg"; done; printf '\n'; } >> "$dir/log"
 said="$dir/$name.$1${2:+.$2}"
-[ -f "$said.sleep" ] && sleep "$(cat "$said.sleep")"
+[ -f "$said.sleep" ] && { echo $$ > "$said.pid"; sleep "$(cat "$said.sleep")"; }
 [ -f "$said.err" ] && cat "$said.err" >&2
 left=$(cat "$said.times" 2>/dev/null || echo 0)
 if [ "$left" -gt 0 ]; then echo $((left - 1)) > "$said.times"; cat "$said.first"
@@ -1816,7 +1848,7 @@ exit 0
                     settings: Some(self.at("settings.json")),
                     home: Some(self.at("home")),
                     caller_terminal: self.caller_terminal.map(str::to_owned),
-                    now_ms: Box::new(|| NOW_MS),
+                    now_ms: || NOW_MS,
                     patience: self.patience,
                     startup: self.startup,
                     send: self.send,
@@ -1824,18 +1856,17 @@ exit 0
             }
         }
 
+        /// Each request is sent once the one before it is answered, as a client does that
+        /// needs the answer first.
         fn session(&self, requests: &[(&str, Value)]) -> Vec<Value> {
-            let mut input = String::new();
+            let mut wire = Wire::open(self.env());
+            let mut results = Vec::new();
             for (id, (method, params)) in requests.iter().enumerate() {
-                let request =
-                    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-                writeln!(input, "{request}").unwrap();
+                wire.request(id as u64, method, params);
+                results.push(wire.hear()["result"].take());
             }
-            let mut output = Vec::new();
-            serve(self.env(), input.as_bytes(), &mut output).unwrap();
-            let replies = String::from_utf8(output).unwrap();
-            let result = |line: &str| serde_json::from_str::<Value>(line).unwrap()["result"].take();
-            replies.lines().map(result).collect()
+            assert_eq!(wire.hang_up(), [] as [Value; 0]);
+            results
         }
 
         fn request(&self, method: &str, params: Value) -> Value {
@@ -4506,6 +4537,103 @@ exit 0
         );
         assert!(rig.started().is_empty());
         assert_eq!(worktrees(&acme), 2);
+    }
+
+    fn asleep(rig: &Rig, command: &str, seconds: &str) -> impl Fn() -> Option<String> {
+        let said = rig.at(&command.replace(' ', "."));
+        fs::write(said.with_added_extension("sleep"), seconds).unwrap();
+        move || {
+            let pid = fs::read_to_string(said.with_added_extension("pid")).ok()?;
+            Some(pid.trim().to_owned()).filter(|pid| !pid.is_empty())
+        }
+    }
+
+    #[test]
+    fn calls_made_during_a_wait_are_answered_before_it_ends() {
+        let rig = rig();
+        three_agents(&rig);
+        let waiting = asleep(&rig, "hc wait t1", "20");
+        let mut wire = Wire::open(rig.env());
+        wire.call(1, "herdr_wait", &json!({"thread": "t1"}));
+        until("the wait reach the app", || waiting().is_some());
+
+        wire.request(2, "ping", &json!({}));
+        wire.call(3, "herdr_threads", &json!({}));
+        wire.call(4, "herdr_read", &json!({"thread": "t3"}));
+        let (pinged, listed, read) = (wire.hear(), wire.hear(), wire.hear());
+        assert_eq!((&pinged["id"], &pinged["result"]), (&json!(2), &json!({})));
+        let content = |reply: &Value| reply["result"]["structuredContent"].clone();
+        assert!(content(&listed)["threads"].is_array(), "{listed}");
+        assert!(content(&read)["text"].is_string(), "{read}");
+        assert!(alive(&waiting().unwrap()), "the wait was still under way");
+        let last = wire.hang_up();
+        assert_eq!(last[0]["id"], 1, "{last:?}");
+    }
+
+    fn alive(pid: &str) -> bool {
+        let signalled = Command::new("kill").args(["-0", pid]).output().unwrap();
+        signalled.status.success()
+    }
+
+    #[test]
+    fn a_cancelled_wait_stops_the_apps_wait_at_once_and_is_never_answered() {
+        let rig = rig();
+        three_agents(&rig);
+        let waiting = asleep(&rig, "hc wait t1", "20");
+        let mut wire = Wire::open(rig.env());
+        wire.call(1, "herdr_wait", &json!({"thread": "t1"}));
+        until("the wait reach the app", || waiting().is_some());
+        let running = || alive(&waiting().unwrap());
+        assert!(running());
+
+        let cancelled = Instant::now();
+        wire.cancel(1);
+        until("the app's wait be killed", || !running());
+        assert!(
+            cancelled.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            cancelled.elapsed()
+        );
+        wire.request(2, "ping", &json!({}));
+        assert_eq!(wire.hear()["id"], 2);
+        assert_eq!(wire.hang_up(), [] as [Value; 0]);
+    }
+
+    #[test]
+    fn a_wait_cancelled_while_it_looks_the_thread_up_stops_there() {
+        let rig = rig();
+        three_agents(&rig);
+        let listing = asleep(&rig, "herdr-app ls", "20");
+        let mut wire = Wire::open(rig.env());
+        wire.call(1, "herdr_wait", &json!({"thread": "t1"}));
+        until("the lookup reach the app", || listing().is_some());
+
+        let hung_up = Instant::now();
+        let last = wire.hang_up();
+        assert!(
+            hung_up.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            hung_up.elapsed()
+        );
+        let code = &last[0]["result"]["structuredContent"]["error"]["code"];
+        assert_eq!(code, "cancelled", "{last:?}");
+    }
+
+    #[test]
+    fn two_launches_made_together_with_one_request_id_start_one_agent() {
+        let rig = rig();
+        let (acme, ..) = launching(&rig);
+        let _held_up = asleep(&rig, "herdr-app do space.new", "0.3");
+        let mut wire = Wire::open(rig.env());
+        let launch = json!({"project": "acme-api", "title": "Once", "request_id": "r1"});
+        wire.call(1, "herdr_launch", &launch);
+        wire.call(2, "herdr_launch", &launch);
+        let (first, second) = (wire.hear(), wire.hear());
+        assert_eq!(first["result"]["structuredContent"]["thread"], "t4");
+        assert_eq!(first["result"], second["result"]);
+        assert_eq!(rig.started().len(), 1);
+        assert_eq!(worktrees(&acme), 3);
+        wire.hang_up();
     }
 
     #[test]

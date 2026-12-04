@@ -1411,6 +1411,56 @@ fn the_server_keeps_one_connection_waiting_on_a_herdr_that_accepts_none() {
 }
 
 #[test]
+fn a_wait_on_a_herdr_that_accepts_no_connection_ends_cancelled_when_its_client_hangs_up() {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+
+    let herdr = FakeHerdr::start(vec![]);
+    let stuck = stuck_socket(&herdr);
+    let mut server = herdr
+        .command(&["mcp"])
+        .env("HERDR_SOCKET_PATH", &stuck.path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    let mut replies = std::io::BufReader::new(server.stdout.take().unwrap()).lines();
+    let mut send = |id: u64, request: Value| {
+        let mut request = request;
+        request["jsonrpc"] = json!("2.0");
+        request["id"] = json!(id);
+        writeln!(stdin, "{request}").unwrap();
+    };
+    send(
+        1,
+        json!({"method": "tools/call",
+               "params": {"name": "herdr_wait", "arguments": {"thread": "w1:p1"}}}),
+    );
+    send(2, json!({"method": "ping"}));
+    let pinged: Value = serde_json::from_str(&replies.next().unwrap().unwrap()).unwrap();
+    assert_eq!(pinged["id"], 2, "{pinged}");
+
+    let hung_up = std::time::Instant::now();
+    drop(stdin);
+    let waited: Value = serde_json::from_str(&replies.next().unwrap().unwrap()).unwrap();
+    server.wait().unwrap();
+    assert!(
+        hung_up.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        hung_up.elapsed()
+    );
+    assert_eq!(
+        (
+            &waited["id"],
+            &waited["result"]["structuredContent"]["error"]["code"]
+        ),
+        (&json!(1), &json!("cancelled")),
+        "{waited}"
+    );
+}
+
+#[test]
 fn an_mcp_client_reopens_a_thread_with_the_options_its_agent_was_started_with() {
     let mut codex = agent("w1:p1", "idle", 3);
     codex["agent"] = json!("codex");

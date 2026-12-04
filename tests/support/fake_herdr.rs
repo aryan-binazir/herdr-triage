@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -22,6 +22,8 @@ pub struct FakeHerdr {
     pub worktree_lists: Arc<Mutex<std::collections::BTreeMap<String, Value>>>,
     pub screen: Arc<Mutex<String>>,
     pub moved: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
+    held_method: Arc<Mutex<Option<String>>>,
+    held: Arc<Held>,
     hooks: Arc<Mutex<Vec<(String, Hook)>>>,
 }
 
@@ -48,11 +50,14 @@ impl FakeHerdr {
             screen: Arc::new(Mutex::new(String::new())),
             worktree_lists: Arc::default(),
             moved: Arc::default(),
+            held_method: Arc::default(),
+            held: Arc::default(),
             hooks: Arc::new(Mutex::new(Vec::new())),
         };
         let shown = fake.notification_shown.clone();
         let (fail_code, screen) = (fake.fail_code.clone(), fake.screen.clone());
         let (worktree_lists, moved) = (fake.worktree_lists.clone(), fake.moved.clone());
+        let (held_method, held) = (fake.held_method.clone(), fake.held.clone());
         let (agents, workspaces, tabs, requests, fail, list_delay, hooks) = (
             fake.agents.clone(),
             fake.workspaces.clone(),
@@ -66,7 +71,7 @@ impl FakeHerdr {
             let mut opened = 0;
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
-                let mut writer = stream.try_clone().unwrap();
+                let writer = stream.try_clone().unwrap();
                 let mut line = String::new();
                 if BufReader::new(stream).read_line(&mut line).unwrap_or(0) == 0 {
                     continue;
@@ -123,10 +128,7 @@ impl FakeHerdr {
                 } else {
                     json!({"id": request["id"], "result": result})
                 };
-                // Herdr serializes the reply to a string and writes it whole (src/api/server.rs);
-                // formatting straight into the socket would send it in thousands of fragments.
-                writer.write_all(reply.to_string().as_bytes()).unwrap();
-                writer.write_all(b"\n").unwrap();
+                answer(writer, &request["method"], &reply, (&held_method, &held));
             }
         });
         fake
@@ -164,6 +166,40 @@ impl FakeHerdr {
             .push((method.to_owned(), Box::new(hook)));
     }
 
+    /// Leaves every `method` request unanswered until `release`, while other requests are
+    /// answered: Herdr holding a long request open.
+    #[allow(dead_code, reason = "only the unit tests hold a request open")]
+    pub fn hold(&self, method: &str) {
+        *self.held_method.lock().unwrap() = Some(method.to_owned());
+    }
+
+    #[allow(dead_code, reason = "only the unit tests hold a request open")]
+    pub fn holding(&self) -> usize {
+        self.held.lock().unwrap().len()
+    }
+
+    #[allow(dead_code, reason = "only the unit tests hold a request open")]
+    pub fn release_to_hold(&self, method: &str) {
+        self.release();
+        self.hold(method);
+    }
+
+    #[allow(dead_code, reason = "only the unit tests hold a request open")]
+    pub fn release(&self) {
+        *self.held_method.lock().unwrap() = None;
+        for (mut writer, reply) in self.held.lock().unwrap().drain(..) {
+            let _ = writer.write_all(reply.as_bytes());
+        }
+    }
+
+    /// Whether the caller of the one held request hangs up within `patience`.
+    #[allow(dead_code, reason = "only the unit tests hold a request open")]
+    pub fn held_is_dropped(&self, patience: std::time::Duration) -> bool {
+        let (mut stream, _) = self.held.lock().unwrap().remove(0);
+        stream.set_read_timeout(Some(patience)).unwrap();
+        matches!(std::io::Read::read(&mut stream, &mut [0; 1]), Ok(0))
+    }
+
     pub fn fail(&self, method: &str) {
         *self.fail_method.lock().unwrap() = Some(method.to_owned());
     }
@@ -192,6 +228,24 @@ impl FakeHerdr {
         let (taken, kept) = requests.drain(..).partition(|r| r["method"] == method);
         *requests = kept;
         taken.into_iter().map(|r| r["params"].clone()).collect()
+    }
+}
+
+type Held = Mutex<Vec<(UnixStream, String)>>;
+
+/// Herdr serializes the reply to a string and writes it whole (src/api/server.rs); formatting
+/// straight into the socket would send it in thousands of fragments.
+fn answer(
+    mut writer: UnixStream,
+    method: &Value,
+    reply: &Value,
+    (held_method, held): (&Mutex<Option<String>>, &Held),
+) {
+    let reply = format!("{reply}\n");
+    if held_method.lock().unwrap().as_deref() == method.as_str() {
+        held.lock().unwrap().push((writer, reply));
+    } else {
+        writer.write_all(reply.as_bytes()).unwrap();
     }
 }
 

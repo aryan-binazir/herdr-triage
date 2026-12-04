@@ -51,7 +51,7 @@ fn main() -> ExitCode {
             } else {
                 mcp::Env::of_process()
             };
-            mcp::serve(env, io::stdin().lock(), io::stdout().lock())
+            mcp::serve(env, io::stdin().lock(), io::stdout())
         }
         Some("wake-at") => match args.get(1).and_then(|at| at.parse().ok()) {
             Some(until) => wakers::wake_at(until),
