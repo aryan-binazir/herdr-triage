@@ -11,6 +11,9 @@ follows the same order and hides parked threads.
 
 ![The triage picker: the blocked and idle threads that need you, then an open working section, with the selected working agent's latest terminal lines in a preview below the list](docs/picker.png)
 
+On the Herdr desktop app instead of the terminal? The same triage is a sidebar mod there, with
+nothing to compile: see [Herdr app](#herdr-app).
+
 ## Install
 
 Requires Herdr 0.9.1+, Git, a Rust toolchain (`cargo`) and a C compiler (for the bundled SQLite;
@@ -415,6 +418,101 @@ disabled until the plugin is disabled. Each agent pane gets two tokens:
 The sidebar only displays triage; act on agents from the picker. Marking a done agent read in the
 picker cannot clear Herdr's own done icon in the sidebar; viewing the agent does.
 
+## Herdr app
+
+The [Herdr app](https://herdr.dev) gets the same triage as a mod: a list in the sidebar that takes
+the keyboard, so there is no picker. Threads that need you are on top with no heading, then
+**Working**, **Snoozed** and **Settled**.
+
+![The triage list in the Herdr app's sidebar: a pinned thread, a blocked one under the cursor and an idle one on top, then Working, Snoozed and Settled sections](docs/app.png)
+
+### Install
+
+It is plain JavaScript in the app's own mod format: no Rust, no build. With the app open:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/aryan-binazir/herdr-triage/main/herdr-app/install.sh | sh
+```
+
+That copies [`herdr-app/mods/triage`](herdr-app/mods/triage) into `~/.config/herdr-app/mods/`,
+makes a copy of the layout you are on (`<name>-triage`) with the list in place of the Agents list
+and switches to it, and binds `alt-a` to focus the list if that key is free. Your own layout is
+left as it was (`ctrl-shift-l` switches between them). The layout and key steps need `jq`;
+without it, or to do it by hand, give your layout's `agents` block the content
+`{"mod": "triage"}` and bind a key to `triage.focus` in `keys.json`. Run it again to update.
+`HERDR_TRIAGE_KEY=alt-t` picks another key (empty: none), `HERDR_TRIAGE_REF=v0.2.19` a release.
+
+From a checkout, `sh herdr-app/install.sh` installs that copy. Herdr's own agent can also add it
+from [`herdr-app/`](herdr-app), which has the `RECIPE.md` it reads.
+
+The mod writes labels with `hc label` and runs app commands; it reaches no network.
+
+### Keys
+
+`alt-a` (or the pane keys moving onto the list) gives the list the keyboard.
+
+| Key | Action |
+|---|---|
+| `j` / `k`, arrows | Move. `g` / `G` jump to the first and last row |
+| `enter` | Go to the thread, or fold the section under the cursor |
+| `s` | Settle, or take a settle back |
+| `z` | Snooze: `1`–`5` pick 1h, 3h, today 18:00, tomorrow 09:00 or Mon 09:00. On a snoozed thread: wake |
+| `u` | Mark unread, or read |
+| `p` | Pin, or unpin |
+| `r` | Rename the thread's tab |
+| `esc` / `q` | Back to the terminal you were in |
+
+<img src="docs/app-snooze.png" alt="The snooze choices at the top of the list after pressing z" width="320">
+
+### How it differs from the terminal plugin
+
+- **Settle and snooze put the thread's tab away** with the app's own `tab.settle`; nothing is
+  closed and nothing has to be resumed. The agent keeps running, and the app brings the tab back
+  by itself when the agent finishes or blocks. A snoozed thread that comes back, early or on
+  time, is marked *woke* until you look at it; when its time comes you also get a
+  `Woke: <thread>` notification. The shipped tab bar still lists a settled tab; `tab.next` and
+  `tab.prev` skip it.
+- **It is by tab.** Two agents split in one tab are put away and brought back together.
+- **Settle is refused while an agent is blocked**, as in the plugin; snooze works in any state.
+  Settling unpins, and pinning or marking unread brings a put-away thread back.
+- **No closed threads and no undo:** the app keeps no record of an agent after
+  its terminal ends.
+
+The state is the app's own where it has one, and two labels on the terminal for the rest, so other
+programs can read and change it (`hc get t7 --json`, `hc label t7 triage.unread=1`):
+
+| State | Where it is kept |
+|---|---|
+| Settled | The tab is settled (`settled` in `herdr-app ls`; `tab.settle` / `tab.unsettle`) |
+| Snoozed | A settled tab, and the label `triage.until`: when it ends, in ms since the epoch |
+| Woke | `triage.until` on a thread that is not snoozed |
+| Unread | The label `triage.unread=1` |
+| Pinned | The app's pin (`terminal.pin`, label `herdr.pinned`) |
+
+### MCP server
+
+The [MCP server](#mcp-server) drives the app as well. This part needs the binary (a Rust
+toolchain), and is the only part that does:
+
+```sh
+cargo install --locked --git https://github.com/aryan-binazir/herdr-triage
+claude mcp add --scope user herdr -- herdr-triage mcp --app   # or any client's stdio server entry
+```
+
+`mcp --app` offers the same eight tools over `hc` and `herdr-app`, with the app open. What
+changes:
+
+- A thread's id is its terminal (`t7`).
+- `herdr_launch` makes the worktree itself, under the app's `worktrees.directory`, and opens it
+  as a new space. Its first message reaches the agent as a command-line argument, so it can't
+  start with `-`; send such a message with `herdr_send` once the agent is up. A client started
+  outside a Herdr terminal has to pass `project`, and a space on another machine takes no launch.
+- `herdr_organize` has no `reopen`, `undo` or `forget`, and its `rename` names the tab.
+- A message sent from inside a Herdr terminal arrives marked with the sender
+  (`<hc from="t3">…</hc>`): that is the app's doing.
+
+`mcp.yaml` and its `enabled` switch are the same file.
+
 ## Configuration
 
 `~/.config/herdr/plugins/config/ar.triage/config.toml`:
@@ -445,7 +543,7 @@ first agent event or the first time you open the picker.
 
 ```sh
 mise install    # pinned Rust and lefthook
-make check      # fmt, clippy, tests
+make check      # fmt, clippy, tests (the app mod's rules run on Node: `node --test herdr-app/tests/`)
 make bench      # release performance table + target/bench/latest.json (under 2 min after build)
 ```
 

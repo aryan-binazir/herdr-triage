@@ -10,6 +10,7 @@ lint:
 
 test:
 	cargo test --all-targets --locked
+	node --test herdr-app/tests/
 
 bench:
 	cargo bench --bench perf --locked

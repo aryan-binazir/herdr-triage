@@ -1,0 +1,75 @@
+#!/bin/sh
+# Installs triage into the Herdr app: the mod, a layout that shows it where the
+# Agents list is, and a key to reach it. Run it from a checkout, or straight from
+# GitHub:
+#
+#   curl -fsSL https://raw.githubusercontent.com/aryan-binazir/herdr-triage/main/herdr-app/install.sh | sh
+#
+# HERDR_TRIAGE_REF picks the branch or tag to fetch (default: main), HERDR_TRIAGE_KEY
+# the key (default: alt-a; empty: none). It needs no Rust: the MCP server is the only
+# part that does (see the README).
+set -eu
+
+home=${HERDR_APP_HOME:-$HOME/.config/herdr-app}
+ref=${HERDR_TRIAGE_REF:-main}
+key=${HERDR_TRIAGE_KEY-alt-a}
+mod=$home/mods/triage
+
+[ -d "$home" ] || { echo "install.sh: no Herdr app folder at $home: start the app once first" >&2; exit 1; }
+
+here=$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)
+fresh=$(mktemp -d)
+trap 'rm -rf "$fresh"' EXIT
+if [ -f "$here/mods/triage/main.js" ]; then
+  cp -R "$here/mods/triage" "$fresh/triage"
+else
+  curl -fsSL "https://github.com/aryan-binazir/herdr-triage/archive/$ref.tar.gz" \
+    | tar -xz -C "$fresh" --strip-components=3 --wildcards '*/herdr-app/mods/triage'
+fi
+[ -f "$fresh/triage/main.js" ] || { echo "install.sh: could not fetch the mod" >&2; exit 1; }
+if [ -L "$mod" ]; then
+  echo "install.sh: $mod is a link, left as it is"
+else
+  mkdir -p "$home/mods"
+  rm -rf "$mod"
+  mv "$fresh/triage" "$mod"
+  echo "install.sh: mod installed at $mod"
+fi
+
+show="install.sh: to show it, put {\"mod\": \"triage\"} where your layout has its agents block, and bind a key to \"triage.focus\" in $home/keys.json"
+command -v jq >/dev/null || { echo "$show (jq would let this script do it)"; exit 0; }
+shown=$(herdr-app status 2>/dev/null | jq -r '.layout // empty') || shown=
+[ -n "$shown" ] || { echo "install.sh: the Herdr app is not open; open it and run this again to finish"; exit 0; }
+herdr-app check "$mod" >/dev/null 2>&1 || { echo "install.sh: the app could not load the mod: run herdr-app check $mod" >&2; exit 1; }
+
+# The layout: a copy of the shown one, with the mod in place of its Agents list.
+if grep -qs '"mod": *"triage"' "$home/layouts/$shown.json"; then
+  echo "install.sh: layout $shown already shows it"
+else
+  copy=$shown-triage
+  [ -e "$home/layouts/$copy.json" ] || herdr-app do layout.clone "{\"name\":\"$shown\",\"as\":\"$copy\"}" >/dev/null
+  file=$home/layouts/$copy.json
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$file" ] && break; sleep 0.3; done
+  if jq -e '[.. | objects | select(.id? == "agents" and .type? == "block")] | length == 1' "$file" >/dev/null; then
+    jq '(.. | objects | select(.id? == "agents" and .type? == "block") | .content) = {"mod": "triage"}' "$file" > "$fresh/layout"
+    cat "$fresh/layout" > "$file"
+    herdr-app do layout.switch "{\"name\":\"$copy\"}" >/dev/null
+    echo "install.sh: layout $copy shows it (ctrl-shift-l switches layouts; $shown is as it was)"
+  else
+    echo "$show"
+  fi
+fi
+
+# The key, unless one is already set or this one is taken. Written in place: the file may be a link.
+keys=$home/keys.json
+if [ -z "$key" ]; then
+  :
+elif jq -e '[.. | strings | select(. == "triage.focus")] | length > 0' "$keys" >/dev/null 2>&1; then
+  echo "install.sh: a key for triage.focus is already set"
+elif jq -e --arg key "$key" '.global | has($key) | not' "$keys" >/dev/null 2>&1; then
+  jq --arg key "$key" '.global[$key] = "triage.focus"' "$keys" > "$fresh/keys"
+  cat "$fresh/keys" > "$keys"
+  echo "install.sh: $key focuses the list (change it in $keys)"
+else
+  echo "install.sh: $key is taken; bind a key to \"triage.focus\" in $keys"
+fi

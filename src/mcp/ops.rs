@@ -1,5 +1,5 @@
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::Env;
+use super::app;
 use super::config::{Config, HARNESSES, Selection};
 use crate::herdr::{self, Herdr, Reach, Refused, Repository, Workspace};
 use crate::picker::Item;
@@ -20,13 +21,13 @@ const RESERVED_AFTER_CHECKOUT: Duration = Duration::from_secs(60);
 const START_TIMEOUT: Duration = Duration::from_secs(40);
 const POLL: Duration = Duration::from_millis(200);
 const TURN_START_MS: u64 = 10_000;
-const WAIT_DEFAULT_MS: u64 = 30_000;
-const WAIT_MAX_MS: u64 = 50_000;
-const READ_DEFAULT_LINES: u64 = 100;
-const READ_MAX_LINES: u64 = 2_000;
-const READ_DEFAULT_CHARS: usize = 12_000;
-const READ_MAX_CHARS: usize = 60_000;
-const LIST_DEFAULT: usize = 50;
+pub(super) const WAIT_DEFAULT_MS: u64 = 30_000;
+pub(super) const WAIT_MAX_MS: u64 = 50_000;
+pub(super) const READ_DEFAULT_LINES: u64 = 100;
+pub(super) const READ_MAX_LINES: u64 = 2_000;
+pub(super) const READ_DEFAULT_CHARS: usize = 12_000;
+pub(super) const READ_MAX_CHARS: usize = 60_000;
+pub(super) const LIST_DEFAULT: usize = 50;
 const QUICK: Duration = Duration::from_secs(10);
 const MARGIN: Duration = Duration::from_secs(10);
 
@@ -46,7 +47,7 @@ impl Failure {
         }
     }
 
-    fn with(mut self, name: &str, value: impl Into<Value>) -> Self {
+    pub(super) fn with(mut self, name: &str, value: impl Into<Value>) -> Self {
         self.detail.insert(name.to_owned(), value.into());
         self
     }
@@ -81,7 +82,7 @@ impl From<Refused> for Failure {
     }
 }
 
-type Done = Result<Value, Failure>;
+pub(super) type Done = Result<Value, Failure>;
 
 pub struct Call<'a> {
     env: &'a Env,
@@ -273,7 +274,7 @@ impl Threads {
     }
 }
 
-fn rfc3339(at: i64) -> String {
+pub(super) fn rfc3339(at: i64) -> String {
     Local
         .timestamp_opt(at, 0)
         .single()
@@ -282,12 +283,12 @@ fn rfc3339(at: i64) -> String {
 
 pub struct Tool {
     pub name: &'static str,
-    title: &'static str,
-    description: &'static str,
-    properties: Value,
-    required: &'static [&'static str],
-    read_only: bool,
-    destructive: bool,
+    pub(super) title: &'static str,
+    pub(super) description: &'static str,
+    pub(super) properties: Value,
+    pub(super) required: &'static [&'static str],
+    pub(super) read_only: bool,
+    pub(super) destructive: bool,
     pub run: Run,
 }
 
@@ -295,6 +296,8 @@ pub struct Tool {
 pub enum Run {
     Plain(fn(&mut Call, Value) -> Done),
     Launch(fn(&mut Call, &LaunchArgs, Duration) -> Done),
+    App(fn(&app::Call, Value) -> Done),
+    AppLaunch(fn(&app::Call, &LaunchArgs) -> Done),
 }
 
 pub fn tools() -> Vec<Tool> {
@@ -445,7 +448,7 @@ impl Tool {
     }
 }
 
-fn decode<T: for<'de> Deserialize<'de>>(arguments: Value) -> Result<T, Failure> {
+pub(super) fn decode<T: for<'de> Deserialize<'de>>(arguments: Value) -> Result<T, Failure> {
     let arguments = if arguments.is_null() {
         json!({})
     } else {
@@ -570,7 +573,7 @@ fn find_project<'a>(
     }
 }
 
-fn selection_json(selection: &Selection) -> Value {
+pub(super) fn selection_json(selection: &Selection) -> Value {
     json!({"harness": selection.harness, "model": selection.model, "effort": selection.effort})
 }
 
@@ -617,7 +620,10 @@ fn capabilities_tool(call: &mut Call, arguments: Value) -> Done {
     #[serde(deny_unknown_fields)]
     struct Args {}
     let Args {} = decode(arguments)?;
-    let config = call.config;
+    Ok(capabilities(call.config, call.env.config.as_ref()))
+}
+
+pub(super) fn capabilities(config: &Config, config_file: Option<&PathBuf>) -> Value {
     let harnesses: Map<String, Value> = HARNESSES
         .iter()
         .map(|name| {
@@ -636,28 +642,28 @@ fn capabilities_tool(call: &mut Call, arguments: Value) -> Done {
             (name.clone(), settings)
         })
         .collect();
-    Ok(json!({
+    json!({
         "default_harness": config.default_harness,
         "harnesses": harnesses,
         "projects": overrides,
         "worktree": {"base": config.worktree.base, "branch_prefix": config.worktree.branch_prefix},
-        "config_file": call.env.config,
+        "config_file": config_file,
         "note": "model and effort are passed to the harness as given; null means its own default",
-    }))
+    })
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchArgs {
-    title: String,
-    project: Option<String>,
-    message: Option<String>,
-    harness: Option<String>,
-    model: Option<String>,
-    effort: Option<String>,
-    branch: Option<String>,
-    base: Option<String>,
-    label: Option<String>,
+    pub(super) title: String,
+    pub(super) project: Option<String>,
+    pub(super) message: Option<String>,
+    pub(super) harness: Option<String>,
+    pub(super) model: Option<String>,
+    pub(super) effort: Option<String>,
+    pub(super) branch: Option<String>,
+    pub(super) base: Option<String>,
+    pub(super) label: Option<String>,
     pub request_id: Option<String>,
 }
 
@@ -783,7 +789,7 @@ pub fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done
     Ok(Value::Object(result))
 }
 
-fn after_launch(ready: bool, sent: bool) -> &'static str {
+pub(super) fn after_launch(ready: bool, sent: bool) -> &'static str {
     match (ready, sent) {
         (false, _) => {
             "The agent stopped at a dialog before taking input, so nothing was sent: \
@@ -808,7 +814,7 @@ fn out_of_time() -> Failure {
     )
 }
 
-const SENT: &str = "herdr_wait for the turn to end, then herdr_read. Herdr cannot tie a turn to a \
+pub(super) const SENT: &str = "herdr_wait for the turn to end, then herdr_read. Herdr cannot tie a turn to a \
                     message, so check the reply answers yours: a turn someone else started in the \
                     same instant would end first.";
 
@@ -924,7 +930,7 @@ fn prompt(call: &mut Call, pane: &str, text: &str, deadline: Instant) -> Result<
     call.ask("agent.prompt", &params, within).map(drop)
 }
 
-fn slug(text: &str, max: usize) -> String {
+pub(super) fn slug(text: &str, max: usize) -> String {
     let mut slug = String::new();
     for c in text.chars() {
         if c.is_ascii_alphanumeric() {
@@ -955,14 +961,14 @@ fn agent_name(title: &str, suffix: &str) -> String {
     format!("{lead}{slug}-{suffix}")
 }
 
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     text.split(char::is_control)
         .flat_map(str::split_whitespace)
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn typeable(text: &str) -> Result<(), Failure> {
+pub(super) fn typeable(text: &str) -> Result<(), Failure> {
     if text
         .chars()
         .any(|c| c.is_control() && c != '\n' && c != '\t')
@@ -1065,17 +1071,22 @@ fn wait_tool(call: &mut Call, arguments: Value) -> Done {
     let (item, _) = threads.pane(&pane)?;
     let mut result = threads.describe(item);
     result["timed_out"] = timed_out.into();
-    result["next"] = match (timed_out, item.row.display) {
-        (true, _) => "Still working, or stopped at a prompt Herdr does not recognize: herdr_read shows which. \
-                      Then call herdr_wait again, or end your turn and check later.",
-        (false, Display::Blocked) => {
+    result["next"] = after_wait(timed_out, item.row.display == Display::Blocked).into();
+    Ok(result)
+}
+
+pub(super) fn after_wait(timed_out: bool, blocked: bool) -> &'static str {
+    match (timed_out, blocked) {
+        (true, _) => {
+            "Still working, or stopped at a prompt Herdr does not recognize: herdr_read shows which. \
+                      Then call herdr_wait again, or end your turn and check later."
+        }
+        (false, true) => {
             "It is waiting on an approval or a question: herdr_read it and ask the user. Do not \
              answer it yourself."
         }
-        (false, _) => "herdr_read shows what it did.",
+        (false, false) => "herdr_read shows what it did.",
     }
-    .into();
-    Ok(result)
 }
 
 pub fn threads_tool(call: &mut Call, arguments: Value) -> Done {
@@ -1159,23 +1170,26 @@ struct OrganizeArgs {
     title: Option<String>,
 }
 
-impl OrganizeArgs {
-    fn snooze_until(&self, now: i64) -> Result<i64, Failure> {
-        let invalid = |message: &str| Failure::new("invalid_arguments", message);
-        let until = match (&self.until, self.minutes) {
-            (Some(at), None) => DateTime::parse_from_rfc3339(at)
-                .map_err(|_| {
-                    invalid("`until` must be an RFC 3339 time, like 2027-01-31T09:00:00-05:00")
-                })?
-                .timestamp(),
-            (None, Some(minutes)) => now.saturating_add(minutes.saturating_mul(60)),
-            _ => return Err(invalid("snooze needs `until` or `minutes`, not both")),
-        };
-        if until <= now {
-            return Err(invalid("a snooze has to end in the future"));
-        }
-        Ok(until)
+/// The unix time a snooze asked for with `until` or `minutes` ends.
+pub(super) fn snooze_until(
+    until: Option<&str>,
+    minutes: Option<i64>,
+    now: i64,
+) -> Result<i64, Failure> {
+    let invalid = |message: &str| Failure::new("invalid_arguments", message);
+    let until = match (until, minutes) {
+        (Some(at), None) => DateTime::parse_from_rfc3339(at)
+            .map_err(|_| {
+                invalid("`until` must be an RFC 3339 time, like 2027-01-31T09:00:00-05:00")
+            })?
+            .timestamp(),
+        (None, Some(minutes)) => now.saturating_add(minutes.saturating_mul(60)),
+        _ => return Err(invalid("snooze needs `until` or `minutes`, not both")),
+    };
+    if until <= now {
+        return Err(invalid("a snooze has to end in the future"));
     }
+    Ok(until)
 }
 
 fn organize_tool(call: &mut Call, arguments: Value) -> Done {
@@ -1203,9 +1217,11 @@ fn organize_tool(call: &mut Call, arguments: Value) -> Done {
             Verb::Rename => None,
             Verb::Settle => Some(Action::Ensure(Want::Settled)),
             Verb::Unsettle => Some(Action::Ensure(Want::Unsettled)),
-            Verb::Snooze => Some(Action::SnoozeKeepingBusyOpen(
-                args.snooze_until(call.session.now())?,
-            )),
+            Verb::Snooze => Some(Action::SnoozeKeepingBusyOpen(snooze_until(
+                args.until.as_deref(),
+                args.minutes,
+                call.session.now(),
+            )?)),
             Verb::Wake => Some(Action::Ensure(Want::Awake)),
             Verb::Reopen => Some(Action::Ensure(Want::Open)),
             Verb::Pin => Some(Action::Ensure(Want::Pinned)),
