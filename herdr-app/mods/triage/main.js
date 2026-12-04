@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { agents, checking, focused, layout, nextCommand, props, run, shared, theme } from "herdr";
-import { AgentList } from "./agents.js";
+import { AgentList, GLANCE_AFTER } from "./agents.js";
 import { ThreadMenu } from "./menu.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, toggleSidebar } from "./sidebar.js";
 
@@ -22,6 +22,7 @@ export default class Triage extends View {
           if (this.narrow) toggleSidebar();
           // Back from its right-click menu, the cursor stays on the thread that was clicked.
           this.agents.landing = Date.now() > this.agents.pointed;
+          if (!this.handle.is_focused()) this.agents.take(focused());
           this.handle.focus();
           const pressed = this.pressed;
           // A popup that sent the command gives the keyboard back to the terminal as it closes.
@@ -47,8 +48,13 @@ export default class Triage extends View {
     cx.stop_propagation();
     this.pressed++;
     const leaving = e.keystroke === "escape" || e.keystroke === "q" || this.narrow;
-    if (!leaving) this.agents.key(e);
-    else if (!this.agents.cancel() && focused()?.pane) run("pane.focus", { pane: focused().pane });
+    if (!leaving) {
+      this.agents.key(e);
+      cx.timer.after(GLANCE_AFTER + 10, (cx) => { this.agents.browse(); cx.notify(); });
+    } else {
+      const back = this.agents.back();
+      if (!this.agents.cancel() && back) run("pane.focus", { pane: back });
+    }
     cx.notify();
   }
 

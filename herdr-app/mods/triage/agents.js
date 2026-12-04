@@ -3,10 +3,13 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, hc, exec, run, notify, openOverlay, setAgentOrder, layoutOptions } from "herdr";
-import { arrange, asking, display, follow, holdsTab, needsYou, outcome, plan, restore, resumeArgv, reversal, snapshot, snoozeChoices, snoozed, upkeep, woke, words } from "./triage.js";
+import { arrange, asking, display, follow, glance, holdsTab, needsYou, outcome, plan, restore, resumeArgv, reversal, snapshot, snoozeChoices, snoozed, upkeep, woke, words } from "./triage.js";
 
 const SECTIONS = { working: "Working", snoozed: "Snoozed", settled: "Settled" };
 const HARNESSES = ["claude", "codex", "opencode", "pi"];
+// How long the cursor rests on a thread before the screen shows it: holding j does not flash
+// through every tab on the way.
+export const GLANCE_AFTER = 150;
 const rank = { blocked: 4, done: 3, idle: 2, working: 1 };
 const urgency = status => rank[status] ?? 0;
 
@@ -133,6 +136,11 @@ export class AgentList {
     // Until then a "focus" leaves the cursor where a right-click put it.
     this.pointed = 0;
     this.prompt = null;
+    // The pane the list took the keyboard from, and its agent; the pane a moving cursor showed.
+    this.from = null;
+    this.fromAgent = null;
+    this.glanced = null;
+    this.movedAt = 0;
     this.sessions = new Map();
     this.looking = new Set();
     // Tabs a close just took, until the app's listing shows them gone.
@@ -357,7 +365,9 @@ export class AgentList {
       thread = { ...fresh, resume };
     }
     const now = Date.now();
-    const { steps, refused, ask } = plan(verb, thread, now, { until, on: focused()?.agent, held: this.held(thread, now) });
+    // While the cursor shows another thread, the person is still on the one they came from.
+    const on = this.glanced ? this.fromAgent : focused()?.agent;
+    const { steps, refused, ask } = plan(verb, thread, now, { until, on, held: this.held(thread, now) });
     if (refused) return notify({ title: refused, level: "warning", timeout: 4000 });
     if (ask) { this.prompt = { kind: ask, address: thread.address, name, changed: thread.changed, app: thread.agent.app }; return; }
     if (!steps.length) return;
@@ -437,6 +447,37 @@ export class AgentList {
   leave() {
     this.left++;
     this.holding = 0;
+    this.glanced = null;
+  }
+
+  // The list takes the keyboard from `at` (focused()). Back from its right-click menu, that is
+  // the pane the cursor showed: esc still goes where the list was first opened from.
+  take(at) {
+    if (this.glanced && at?.pane === this.glanced) return;
+    this.from = at?.pane ?? null;
+    this.fromAgent = at?.agent ?? null;
+    this.glanced = null;
+  }
+
+  // Where esc goes: the pane the list took the keyboard from, unless the cursor never showed
+  // another, or that pane is gone or put away since.
+  back() {
+    const from = this.glanced && panes().find(pane => pane.pane === this.from);
+    const tab = from && spaces().flatMap(s => s.tabs).find(tab => tab.id === from.tab);
+    return from && tab && !tab.settled ? from.pane : focused()?.pane;
+  }
+
+  // Once the cursor has rested GLANCE_AFTER, the screen shows the thread under it, as opening it
+  // would, while the list keeps the keyboard.
+  browse() {
+    if (!this.keyboard() || this.prompt || Date.now() - this.movedAt < GLANCE_AFTER) return;
+    const item = this.items.find(item => item.key === this.cursor);
+    const thread = item?.thread && this.threads().find(thread => thread.address === item.thread.address);
+    const pane = glance(thread, Date.now());
+    if (!pane || pane === (this.glanced ?? this.from)) return;
+    this.glanced = pane;
+    this.holding = Date.now() + 600;
+    run("pane.focus", { pane });
   }
 
   toggleSection(id) {
@@ -496,6 +537,7 @@ export class AgentList {
 
   key(e) {
     if (this.prompt) return this.answer(e);
+    this.movedAt = Date.now();
     const item = this.items.find(item => item.key === this.cursor);
     const thread = item?.thread && this.threads().find(thread => thread.address === item.thread.address);
     switch (e.keystroke) {

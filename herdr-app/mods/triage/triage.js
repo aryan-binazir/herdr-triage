@@ -315,6 +315,13 @@ export function snoozeChoices(shown, now = shown) {
   ];
 }
 
+// The pane to show while the keys move the cursor onto `thread`, or null to leave the screen as
+// it is: a parked thread's tab would come back if shown, and a closed one has no pane.
+export function glance(thread, now) {
+  if (!thread || thread.closed || thread.settled || snoozed(thread, now)) return null;
+  return thread.pane;
+}
+
 // Where the cursor is after the rows changed from `before` to `after` (row keys: thread-<address>
 // or section-<id>).
 export function follow(before, after, cursor) {
