@@ -278,12 +278,16 @@ impl Call<'_> {
         })
     }
 
-    fn holder<'l>(&self, thread: &Thread<'l>) -> Result<Option<&'l str>, Failure> {
+    fn holder<'l>(&self, thread: &Thread<'l>, from: Verb) -> Result<Option<&'l str>, Failure> {
         let Place {
             space,
             tab,
             terminal,
         } = thread.place;
+        let put_away = matches!(from, Verb::Settle | Verb::Snooze);
+        if !put_away || thread.refusal(from, None).is_some() {
+            return Ok(None);
+        }
         for other in &tab.terminals {
             if other.address == terminal.address || other.status.as_deref() != Some("blocked") {
                 continue;
@@ -1441,12 +1445,7 @@ fn organize_tool(call: &Call, arguments: Value) -> Done {
         }
         label(&cleared)
     };
-    let held = match args.action {
-        Verb::Settle | Verb::Snooze if thread.refusal(args.action, None).is_none() => {
-            call.holder(&thread)?
-        }
-        _ => None,
-    };
+    let held = call.holder(&thread, args.action)?;
     if let Some(refusal) = thread.refusal(args.action, held) {
         return Err(refusal);
     }
@@ -2939,7 +2938,13 @@ exit 0
                 "{action} {thread}: core is asked once, of no other agent, and nothing changed"
             );
         }
+    }
 
+    #[test]
+    fn reading_and_waiting_tell_the_state_core_says_an_agent_is_in() {
+        let rig = rig();
+        lagging(&rig);
+        rig.ran();
         rig.says("hc read t1", &json!({"complete": true, "text": "busy"}));
         assert_eq!(
             rig.ok("herdr_read", json!({"thread": "t1"}))["state"],
@@ -2976,8 +2981,13 @@ exit 0
             out["next"].as_str().unwrap().contains("herdr_wait again"),
             "a wait that ended on a stale listing says the turn goes on"
         );
-        rig.ran();
+    }
 
+    #[test]
+    fn the_list_shows_the_state_core_says_each_agent_is_in() {
+        let rig = rig();
+        lagging(&rig);
+        rig.ran();
         let states: Vec<(Value, Value)> = rig
             .threads()
             .into_iter()
