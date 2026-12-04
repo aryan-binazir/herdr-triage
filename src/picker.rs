@@ -149,7 +149,7 @@ pub struct Picker {
     matched: usize,
     selected: usize,
     prompt: Option<Prompt>,
-    undo: Option<(&'static str, String)>,
+    can_undo: bool,
     message: Option<String>,
     message_is_error: bool,
     offset: usize,
@@ -171,7 +171,7 @@ impl Picker {
             matched: 0,
             selected: 0,
             prompt: None,
-            undo: None,
+            can_undo: false,
             message: None,
             message_is_error: false,
             offset: 0,
@@ -755,14 +755,12 @@ impl Picker {
         }
     }
 
-    pub fn set_undo(&mut self, undo: Option<(&'static str, String)>) {
-        self.undo = undo;
+    pub fn set_can_undo(&mut self, can_undo: bool) {
+        self.can_undo = can_undo;
     }
 
-    pub fn undo(&self) -> Option<(&'static str, &str)> {
-        self.undo
-            .as_ref()
-            .map(|(verb, label)| (*verb, label.as_str()))
+    pub fn can_undo(&self) -> bool {
+        self.can_undo
     }
 
     pub fn prompt(&self) -> Option<&Prompt> {

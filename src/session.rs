@@ -37,7 +37,7 @@ pub struct Session {
 pub struct View {
     pub items: Vec<Item>,
     pub open_sections: BTreeSet<Section>,
-    pub undo: Option<(&'static str, String)>,
+    pub can_undo: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -60,7 +60,7 @@ struct Snapshot {
     tabs: Vec<Tab>,
     rows: Vec<Row>,
     open_sections: BTreeSet<Section>,
-    undo: Option<(&'static str, String)>,
+    can_undo: bool,
     wake_failed: Option<String>,
     sidebar_update: io::Result<()>,
 }
@@ -281,7 +281,7 @@ impl Session {
         Ok(View {
             items: items(&snapshot, (self.clock)()),
             open_sections: snapshot.open_sections,
-            undo: snapshot.undo,
+            can_undo: snapshot.can_undo,
         })
     }
 
@@ -593,7 +593,7 @@ fn sync_locked<R>(
         tabs,
         rows,
         open_sections: state.open_sections.clone(),
-        undo: state.undo_summary(),
+        can_undo: state.can_undo(),
         wake_failed: None,
     };
     (reconciled, Ok((snapshot, edited)))

@@ -811,23 +811,17 @@ fn footer_line(picker: &Picker, width: usize) -> (Line<'static>, Option<usize>) 
         Mode::Navigate => {
             pairs.extend([("j/k", "move"), ("/", "search")]);
             pairs.extend(row_hints);
-            let undo_at = pairs.len();
+            if picker.can_undo() {
+                pairs.push(("U", "undo"));
+            }
             if picker.filter().is_empty() {
                 pairs.push(("esc/q", "close"));
             } else {
                 pairs.extend([("esc", "clear search"), ("q", "close")]);
             }
             pairs.extend([("n", "new agent"), ("1-9/0", "open")]);
-            let mut pairs = owned(pairs);
-            if let Some((verb, label)) = picker.undo() {
-                let label = ellipsize(label, MIN_LABEL * 3);
-                pairs.insert(undo_at, ("U", format!("undo {verb} “{label}”").into()));
-                if hints(&pairs).width() > width {
-                    pairs[undo_at].1 = Cow::Borrowed("undo");
-                }
-            }
             fitted_hints(
-                pairs,
+                owned(pairs),
                 &["1-9/0", "n", "j/k", "/", "r", "p", "u", "U"],
                 width,
             )
@@ -1619,24 +1613,14 @@ mod tests {
     }
 
     #[test]
-    fn undo_is_offered_only_when_there_is_something_to_undo_and_names_it() {
+    fn undo_is_offered_only_when_there_is_something_to_undo() {
         let mut picker = picker();
         let (lines, _) = render(&mut picker, 160, 14);
         assert!(!lines[13].contains("U undo"), "{}", lines[13]);
-        picker.set_undo(Some(("settle", "docs pass".into())));
+        picker.set_can_undo(true);
         let (lines, _) = render(&mut picker, 160, 14);
         assert!(
-            lines[13].contains("r rename  U undo settle “docs pass”"),
-            "{}",
-            lines[13]
-        );
-        picker.set_undo(Some((
-            "snooze",
-            "a very long thread title that goes on and on".into(),
-        )));
-        let (lines, _) = render(&mut picker, 160, 14);
-        assert!(
-            lines[13].contains("U undo snooze “a very long thread titl…”"),
+            lines[13].contains("r rename  U undo  esc/q close"),
             "{}",
             lines[13]
         );
@@ -1740,7 +1724,7 @@ mod tests {
     #[test]
     fn narrow_footers_drop_whole_hints_but_keep_the_triage_keys_and_close() {
         let mut picker = picker();
-        picker.set_undo(Some(("settle", "docs pass".into())));
+        picker.set_can_undo(true);
         let (lines, _) = render(&mut picker, 80, 14);
         let footer = lines[13].trim_end();
         assert!(

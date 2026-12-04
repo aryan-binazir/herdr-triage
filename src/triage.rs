@@ -1245,37 +1245,10 @@ impl State {
         }
     }
 
-    pub fn undo_summary(&self) -> Option<(&'static str, String)> {
-        let undo = self.undo.as_ref()?;
-        let record = self.records.get(&undo.key)?;
-        let (before, after) = (&undo.before, &undo.after);
-        let verb = if before.title != after.title {
-            "rename"
-        } else if !before.pinned && after.pinned {
-            "pin"
-        } else if after.unread.is_some() && before.unread != after.unread {
-            "unread"
-        } else if before.park != after.park {
-            match (before.park, after.park) {
-                (_, Some(Park::Settled)) => "settle",
-                (_, Some(Park::Snoozed { .. })) => "snooze",
-                (Some(Park::Settled), None) => "unsettle",
-                _ => "wake",
-            }
-        } else if before.pinned && !after.pinned && before.park == after.park {
-            "unpin"
-        } else if before.settle_requested != after.settle_requested {
-            if after.settle_requested.is_some() {
-                "settle"
-            } else {
-                "unsettle"
-            }
-        } else if after.unread.is_some() {
-            "unread"
-        } else {
-            "read"
-        };
-        Some((verb, record.label().to_owned()))
+    pub fn can_undo(&self) -> bool {
+        self.undo
+            .as_ref()
+            .is_some_and(|undo| self.records.contains_key(&undo.key))
     }
 
     pub fn undo(&mut self, now: i64) -> Result<(String, After), Refusal> {
@@ -2983,35 +2956,6 @@ mod tests {
     }
 
     #[test]
-    fn undo_names_the_change_it_would_take_back() {
-        let a = resumable("a", Status::Idle, 2);
-        let done = resumable("d", Status::Done, 2);
-        let mut state = State::default();
-        state.reconcile(GEN, &[a.clone(), done.clone()], NOW);
-        let summary = |state: &State| {
-            state
-                .undo_summary()
-                .map(|(verb, label)| format!("{verb} {label}"))
-        };
-        assert_eq!(summary(&state), None);
-        for (agent, action, expected) in [
-            (&a, Action::TogglePin, "pin thread a"),
-            (&a, Action::TogglePin, "unpin thread a"),
-            (&a, Action::ToggleSettle, "settle thread a"),
-            (&a, Action::ToggleSettle, "unsettle thread a"),
-            (&a, Action::Snooze(NOW + 60), "snooze thread a"),
-            (&a, Action::Wake, "wake thread a"),
-            (&a, Action::ToggleUnread, "unread thread a"),
-            (&done, Action::ToggleUnread, "read thread d"),
-        ] {
-            act(&mut state, agent, action).unwrap();
-            assert_eq!(summary(&state).as_deref(), Some(expected), "{action:?}");
-        }
-        state.rename("a", Some("renamed".into()), NOW);
-        assert_eq!(summary(&state).as_deref(), Some("rename renamed"));
-    }
-
-    #[test]
     fn only_a_known_sessionless_agent_can_be_closed_for_good() {
         let row = |agent: &Observed| {
             let mut state = State::default();
@@ -3100,7 +3044,6 @@ mod tests {
         act(&mut state, &working, Action::ToggleSettle).unwrap();
         let idle = agent("w", Status::Idle, 5);
         state.reconcile(GEN, std::slice::from_ref(&idle), NOW + 4);
-        assert_eq!(state.undo_summary().map(|(verb, _)| verb), Some("settle"));
         state.undo(NOW + 5).unwrap();
         assert_eq!(shown(&state, &idle).1, None, "undo unsettles what landed");
     }
@@ -3357,27 +3300,6 @@ mod tests {
             state.apply("a", Some(&idle), Action::Snooze(NOW), NOW),
             Err(Refusal("that time has passed".into()))
         );
-    }
-
-    #[test]
-    fn unpinning_names_itself_even_when_it_calls_off_a_settle() {
-        let working = resumable("a", Status::Working, 4);
-        let mut state = State::default();
-        state.reconcile(GEN, std::slice::from_ref(&working), NOW);
-        act(&mut state, &working, Action::TogglePin).unwrap();
-        act(&mut state, &working, Action::ToggleSettle).unwrap();
-        act(&mut state, &working, Action::TogglePin).unwrap();
-        assert_eq!(state.undo_summary().map(|(verb, _)| verb), Some("unpin"));
-    }
-
-    #[test]
-    fn undo_of_marking_a_parked_thread_unread_says_unread() {
-        let idle = agent("a", Status::Idle, 4);
-        let mut state = State::default();
-        state.reconcile(GEN, std::slice::from_ref(&idle), NOW);
-        act(&mut state, &idle, Action::ToggleSettle).unwrap();
-        act(&mut state, &idle, Action::ToggleUnread).unwrap();
-        assert_eq!(state.undo_summary().map(|(verb, _)| verb), Some("unread"));
     }
 
     #[test]

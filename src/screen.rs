@@ -38,7 +38,7 @@ impl Screen {
     pub fn open(mut session: Session, focus: Option<&str>) -> io::Result<Self> {
         let view = session.view()?;
         let mut picker = Picker::new(picker::ordered(view.items), focus, &view.open_sections);
-        picker.set_undo(view.undo);
+        picker.set_can_undo(view.can_undo);
         let preview = Preview::start(session.herdr_socket().to_owned());
         Ok(Self {
             session,
@@ -167,7 +167,7 @@ impl Screen {
             Ok(view) => {
                 self.picker
                     .refresh(picker::ordered(view.items), &view.open_sections);
-                self.picker.set_undo(view.undo);
+                self.picker.set_can_undo(view.can_undo);
             }
             Err(error) => self.picker.notify(format!("herdr: {error}")),
         }
