@@ -29,28 +29,24 @@ else
   [ ! -d "$fresh/src/herdr-app/mods/triage" ] || mv "$fresh/src/herdr-app/mods/triage" "$fresh/triage"
 fi
 [ -f "$fresh/triage/main.js" ] || { echo "install.sh: could not fetch the mod" >&2; exit 1; }
-
-shown=
-if command -v jq >/dev/null; then shown=$(herdr-app status 2>/dev/null | jq -r '.layout // empty') || shown=; fi
+# The app's own checker reads the new copy where it is, before anything installed is touched.
+if command -v herdr-app >/dev/null && ! herdr-app check "$fresh/triage" >/dev/null 2>&1; then
+  echo "install.sh: the app cannot load this copy of the mod, so nothing was changed" >&2
+  exit 1
+fi
 
 if [ -L "$mod" ]; then
   echo "install.sh: $mod is a link, left as it is"
 else
   mkdir -p "$home/mods"
-  [ ! -e "$mod" ] || mv "$mod" "$fresh/before"
+  rm -rf "$mod"
   mv "$fresh/triage" "$mod"
-  # The open app says whether it can load it; if not, the mod that was there comes back.
-  if [ -n "$shown" ] && ! herdr-app check "$mod" >/dev/null 2>&1; then
-    rm -rf "$mod"
-    [ ! -e "$fresh/before" ] || mv "$fresh/before" "$mod"
-    echo "install.sh: the app could not load the new mod, so nothing was changed" >&2
-    exit 1
-  fi
   echo "install.sh: mod installed at $mod"
 fi
 
 show="install.sh: to show it, put {\"mod\": \"triage\"} where your layout has its agents block, and bind a key to \"triage.focus\" in $home/keys.json"
 command -v jq >/dev/null || { echo "$show (jq would let this script do it)"; exit 0; }
+shown=$(herdr-app status 2>/dev/null | jq -r '.layout // empty') || shown=
 [ -n "$shown" ] || { echo "install.sh: the Herdr app is not open; open it and run this again to finish"; exit 0; }
 
 # The layout: a copy of the shown one, with the mod in place of its Agents list. A layout

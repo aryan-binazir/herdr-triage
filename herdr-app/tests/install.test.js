@@ -11,7 +11,7 @@ const AGENTS = { id: "agents", type: "block", content: { mod: "agents" } };
 
 // An app folder showing layout `main`, and a stand-in herdr-app that clones and switches
 // layouts as the real one does and writes down what it was asked.
-function rig({ layout = { children: [AGENTS] }, check = 0 } = {}) {
+function rig({ layout = { children: [AGENTS] }, check = 0, open = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), "triage-install-"));
   const home = join(root, "herdr-app");
   mkdirSync(join(home, "layouts"), { recursive: true });
@@ -21,7 +21,7 @@ function rig({ layout = { children: [AGENTS] }, check = 0 } = {}) {
   writeFileSync(join(root, "bin/herdr-app"), `#!/bin/sh
 echo "$*" >> "${root}/asked"
 case "$1 $2" in
-  "status "*) echo '{"layout":"main"}' ;;
+  "status "*) ${open ? `echo '{"layout":"main"}'` : "exit 2"} ;;
   "check "*) exit ${check} ;;
   "do layout.clone") cp "${home}/layouts/main.json" "${home}/layouts/main-triage.json" ;;
 esac
@@ -46,13 +46,24 @@ test("installs the mod, a copy of the shown layout with it in place of the Agent
   assert.equal(read("keys.json").global["alt-a"], "triage.focus");
 });
 
-test("a mod the app cannot load is not installed over the one that works", () => {
-  const { home, run } = rig({ check: 1 });
-  mkdirSync(join(home, "mods/triage"), { recursive: true });
-  writeFileSync(join(home, "mods/triage/main.js"), "// the one that works");
+test("a mod the app cannot load is not installed over the one that works, open app or not", () => {
+  for (const open of [true, false]) {
+    const { home, run, asked } = rig({ check: 1, open });
+    mkdirSync(join(home, "mods/triage"), { recursive: true });
+    writeFileSync(join(home, "mods/triage/main.js"), "// the one that works");
+    const done = run();
+    assert.equal(done.status, 1);
+    assert.equal(readFileSync(join(home, "mods/triage/main.js"), "utf8"), "// the one that works");
+    assert.doesNotMatch(asked(), /check .*mods\/triage/, "it checks the copy it fetched, not the installed one");
+  }
+});
+
+test("with the app closed it installs the checked mod and says how to finish", () => {
+  const { home, run } = rig({ open: false });
   const done = run();
-  assert.equal(done.status, 1);
-  assert.equal(readFileSync(join(home, "mods/triage/main.js"), "utf8"), "// the one that works");
+  assert.equal(done.status, 0, done.stderr);
+  assert.ok(existsSync(join(home, "mods/triage/main.js")));
+  assert.match(done.stdout, /not open/);
 });
 
 test("a layout of your own that has the copy's name is left as it is", () => {

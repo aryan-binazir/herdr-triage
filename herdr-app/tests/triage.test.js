@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { arrange, attention, display, follow, needsYou, outcome, plan, restore, snapshot, snoozeChoices, upkeep, words } from "../mods/triage/triage.js";
+import { arrange, attention, display, follow, holdsTab, needsYou, outcome, plan, restore, reversal, snapshot, snoozeChoices, upkeep, words } from "../mods/triage/triage.js";
 
 const NOW = new Date(2026, 0, 5, 12, 0).getTime(); // a Monday, noon
 const HOUR = 3600000;
@@ -245,6 +245,26 @@ test("undo puts back what the key changed, once, and leaves what has changed sin
   assert.deepEqual(restore(pin, thread("t1", { pinned: true, settled: true, until: NOW + HOUR })), [unpin],
     "a snooze added since stays");
   assert.deepEqual(restore(pin, thread("t1")), [], "already unpinned by someone else");
+  const first = undoOf("settle", { status: "done", seen: 0 });
+  assert.deepEqual(restore(first, thread("t1", { settled: true, seen: 3 })), [label("herdr.seen=0"), unsettle],
+    "a turn count of 0 is a mark like any other");
   const queued = undoOf("settle", { status: "working" });
   assert.deepEqual(restore(queued, thread("t1", { status: "working", queued: true })), [label("triage.settle=")]);
+});
+
+test("a tab stays out for an agent in it that is blocked, or at rest and unseen with no snooze running", () => {
+  assert.equal(holdsTab(thread("t2", { status: "blocked", until: NOW + HOUR }), NOW), true, "its own snooze ends on the block");
+  assert.equal(holdsTab(thread("t2", { status: "done" }), NOW), true);
+  assert.equal(holdsTab(thread("t2", { unread: 1 }), NOW), true);
+  assert.equal(holdsTab(thread("t2", { until: NOW - 1 }), NOW), true);
+  assert.equal(holdsTab(thread("t2", { status: "done", until: NOW + HOUR }), NOW), false, "snoozed too");
+  assert.equal(holdsTab(thread("t2"), NOW), false);
+  assert.equal(holdsTab(thread("t2", { status: "working" }), NOW), false);
+});
+
+test("when core refuses a label, the app commands already run for that key are taken back", () => {
+  const snooze = steps("snooze", { pinned: true }, NOW + HOUR);
+  assert.deepEqual(reversal(snooze.slice(0, 1)), [unsettle]);
+  assert.deepEqual(reversal([unpin, ["label", "t1", "triage.until="], settle, ["run", "pane.focus", { pane: "pane-t1" }]]),
+    [unsettle, ["run", "terminal.pin", { terminal: "t1", pinned: true }]]);
 });

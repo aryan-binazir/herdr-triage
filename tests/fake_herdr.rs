@@ -1240,7 +1240,8 @@ fn herdr_app() -> tempfile::TempDir {
         ("t3", json!({})),
     ] {
         let got = json!({"address": terminal, "cwd": "/src/alpha", "labels": labels,
-            "state": "live", "status": "idle", "status_ms": 1_796_371_601_201_i64, "turn": 2});
+            "state": "live", "status": {"app": "pi", "state": "idle"},
+            "status_ms": 1_796_371_601_201_i64, "turn": 2});
         std::fs::write(at(&format!("get.{terminal}.json")), got.to_string()).unwrap();
     }
     dir

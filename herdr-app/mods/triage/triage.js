@@ -164,6 +164,21 @@ export function upkeep(thread, now, { on = null, tab = null, wasTab = null, awak
   return null;
 }
 
+// Whether an agent keeps its tab out though another agent in the tab is snoozed: it is
+// blocked, or at rest with something unseen and no snooze of its own running.
+export function holdsTab(thread, now) {
+  if (thread.status === "blocked") return true;
+  return !snoozed(thread, now) && (thread.status === "done" || Boolean(thread.unread) || woke(thread, now));
+}
+
+// The app commands that take back the ones in `steps`, last first: what to run when core
+// refuses a label partway through a key's steps.
+export function reversal(steps) {
+  const back = { "tab.settle": args => ["run", "tab.unsettle", args], "tab.unsettle": args => ["run", "tab.settle", args],
+    "terminal.pin": args => ["run", "terminal.pin", { ...args, pinned: !args.pinned }] };
+  return steps.filter(([kind, name]) => kind === "run" && back[name]).map(([, name, args]) => back[name](args)).reverse();
+}
+
 // The state a key can change. An unread you have left since is still the mark the key made.
 export const snapshot = ({ pinned, settled, until, unread, queued, seen }) =>
   ({ pinned, settled, until, unread: unread ? 1 : 0, queued, seen });
@@ -172,7 +187,7 @@ export const snapshot = ({ pinned, settled, until, unread, queued, seen }) =>
 export function outcome(thread, steps) {
   const next = snapshot(thread);
   const set = { "triage.until": v => { next.until = Number(v) || null; }, "triage.unread": v => { next.unread = v ? 1 : 0; },
-    "triage.settle": v => { next.queued = Boolean(v); }, "herdr.seen": v => { next.seen = Number(v) || null; } };
+    "triage.settle": v => { next.queued = Boolean(v); }, "herdr.seen": v => { next.seen = v === "" ? null : Number(v); } };
   for (const [kind, name, ...rest] of steps) {
     if (kind === "label") for (const pair of rest) set[pair.slice(0, pair.indexOf("="))]?.(pair.slice(pair.indexOf("=") + 1));
     else if (name === "tab.settle" || name === "tab.unsettle") next.settled = name === "tab.settle";

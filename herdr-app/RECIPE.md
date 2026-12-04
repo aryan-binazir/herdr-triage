@@ -26,8 +26,8 @@ folder.
 
 - A sidebar mod with `"focusable": true`. Its `focus` command takes the keyboard; `esc` or
   `q` gives it back to the last pane (`pane.focus`: `pane.go` does not leave a panel).
-- A thread is an agent from `agents()` (a helper attached under another has a row, and a
-  turn in `next`, only when pinned); `since` is when it last changed. Its state is the app's own where the app has one:
+- A thread is an agent from `agents()`, helpers with a pane included; only a helper
+  without a pane is a sub-row under its parent. `since` is when it last changed. Its state is the app's own where the app has one:
   its tab's `settled` (`tab.settle`), its pin (`terminal.pin`), and `herdr.seen`, the turn
   the person has seen (`turn` in `terminals()`). Labels on the terminal hold the rest:
   `triage.until` (ms since the epoch, when a snooze ends), `triage.unread` (`1` marked,
@@ -62,10 +62,10 @@ folder.
   went to its tab, and leave the tab out while another agent in it needs the person; carry out a queued
   settle; move `triage.unread` from `1` to `2` once the person is on another agent, and
   clear it when they return or the agent starts a turn.
-- One thread's changes run in the order asked, each `hc` checked: a refusal is shown and
-  stops the rest. The app shows a change a moment after it is made, so for 1.5 seconds a
-  changed thread is taken to be in the state the change leaves it in; a second key on it
-  then plans from that.
+- One thread's changes run in the order asked, each `hc` checked: a refusal is shown,
+  stops the rest and takes back the app commands that key had already run. The app
+  shows a change a moment after it is made, so for 1.5 seconds a changed thread is taken
+  to be in the state the change leaves it in; a key on it then plans from that.
 - Putting away the tab on screen makes the app show another and give its terminal the
   keyboard. For 600 ms after a key's step, a 20 ms timer focuses the list again if it lost
   the keyboard; leaving (`esc`, `q`) or opening a thread ends that at once, also for

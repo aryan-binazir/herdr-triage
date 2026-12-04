@@ -290,7 +290,8 @@ The socket path, pane id and state directory above are the plugin's and play no 
 app is `herdr_unavailable` just the same.
 
 A poll is a snapshot: states an agent passes through between two polls are not seen, only where
-it ended up. A thread's id changes once, when its agent reports its session, and a settled thread
+it ended up. In the plugin a thread's id changes once, when its agent reports its session (with
+`--app` it never does), and a settled thread
 drops out unless `--include-settled` is given. A Herdr that stops answering fails the call within
 seconds rather than leaving it waiting.
 
@@ -497,8 +498,10 @@ the app:
   to either wakes a snooze, and the tab is not put away again while the other needs you.
 - **The list keeps it true.** Waking a snooze on time, putting a finished snoozed agent away
   again, landing a queued settle and reading an unread you came back to are the mod's doing,
-  every five seconds while a layout with the list is open. The MCP server brings back a tab
-  whose snooze has run out whenever it lists threads; the rest waits for the list.
+  every five seconds while a layout with the list is open. Whenever the MCP server lists
+  threads it does the snooze part too: it brings back a tab whose snooze has run out, ends
+  a snooze whose agent blocked, and puts a finished snoozed agent's tab away again unless
+  that tab is on screen (only the list can tell a visit from a tab that was left open).
 - **Putting away the tab on screen shows the next one**, and the app gives that terminal the
   keyboard. The list takes it back within 20 ms, so `s` `s` `s` down a list works; `esc` or
   `enter` right after still leaves.
@@ -542,8 +545,10 @@ and writes the state above, so the list and the server agree. What changes:
 - `herdr_organize` has no `reopen`, `undo` or `forget`, and its `rename` names the tab. As in
   the plugin, it refuses to settle a working or blocked agent and to mark one unread, and an
   action already in effect changes nothing.
-- `herdr_send` answers once the agent's turn is seen to start, within 10 seconds, so a
-  `herdr_wait` that follows waits for that turn; `agent_prompt_stalled` if none is seen.
+- `herdr_send` answers once core has seen the agent's turn start, so a `herdr_wait` that
+  follows waits for that turn. It is `agent_prompt_stalled` if core saw none within its five
+  seconds, or if the agent had started a turn of its own as the message was typed. Core
+  holds a send while you have an unfinished draft in that terminal, for up to a minute.
 - Thread rows carry `turn` (the agent's turn count) in place of `state_change_seq`; compare it
   and `changed_at` between calls.
 - A message sent from inside a Herdr terminal arrives marked with the sender
