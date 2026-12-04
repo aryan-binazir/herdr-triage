@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-pub const HARNESSES: [&str; 3] = ["pi", "claude", "codex"];
+pub const HARNESSES: [&str; 4] = ["pi", "claude", "codex", "agy"];
 
 const TEMPLATE: &str = "\
 # herdr-triage MCP server: what `herdr_launch` starts when the caller does not say.
@@ -14,11 +14,11 @@ const TEMPLATE: &str = "\
 # false turns the server off on this machine: a client that starts it is offered no tools.
 enabled: true
 
-# The agent to launch: pi, claude or codex.
+# The agent to launch: pi, claude, codex or agy (Antigravity).
 default_harness: pi
 
 # Per agent: the model and effort to start it with, and any extra command-line arguments.
-# Left out, pi starts on claude-opus-5-5 at medium; claude and codex on their own defaults.
+# Left out, pi starts on claude-opus-5-5 at medium; the others on their own defaults.
 harnesses:
   pi:
     model: claude-opus-5-5      # any pattern `pi --model` accepts
@@ -33,6 +33,10 @@ harnesses:
     # effort: medium            # minimal, low, medium, high, xhigh
     # Codex only has a session Herdr can reopen when it runs with --no-daemon. Add it here
     # unless your `codex` command already passes it: Codex refuses the flag twice.
+    args: []
+  agy:
+    # model: gemini-4-neon      # an identifier `agy models` lists, not a display name
+    # effort: medium            # low, medium, high, xhigh, max, as the model allows
     args: []
 
 # Per project (the repository's name, or the workspace's label): override any of the above.
@@ -123,7 +127,7 @@ impl Selection {
                 argv.extend(model.into_iter().flat_map(|m| ["--model".into(), m]));
                 argv.extend(effort.into_iter().flat_map(|e| ["--thinking".into(), e]));
             }
-            "claude" => {
+            "claude" | "agy" => {
                 argv.extend(model.into_iter().flat_map(|m| ["--model".into(), m]));
                 argv.extend(effort.into_iter().flat_map(|e| ["--effort".into(), e]));
             }

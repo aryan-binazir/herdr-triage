@@ -499,7 +499,9 @@ impl Session {
             }
             let pane = herdr.create_tab(launch.workspace, cwd, focus)?;
             let launched = match launch.session_to_report {
-                Some((agent, session)) => herdr.report_session(&pane, agent, session),
+                Some((agent, source, session)) => {
+                    herdr.report_session(&pane, agent, source, session)
+                }
                 None => Ok(()),
             }
             .and_then(|()| herdr.run_command(&pane, &shell_command(launch.argv)));
@@ -1275,6 +1277,31 @@ mod tests {
         assert_eq!(
             fake.take("pane.send_input")[0]["text"],
             "codex resume 0199-abc"
+        );
+    }
+
+    #[test]
+    fn reopening_antigravity_resumes_its_conversation_and_tells_herdr_under_its_own_source() {
+        let mut agy = fake_herdr::agent("w1:p1", "idle", 3);
+        agy["agent"] = json!("agy");
+        agy["agent_session"] = json!({
+            "source": "herdr:antigravity_cli", "agent": "agy", "kind": "id", "value": "conv-1"
+        });
+        let fake = FakeHerdr::start(vec![agy, resumable_agent("w1:p2", "idle", 4)]);
+        let (mut session, _) = connect(&fake);
+        let key = "session:agy:id:conv-1";
+        assert_eq!(session.act(key, Action::ToggleSettle).unwrap(), done(key));
+        assert_eq!(session.act(key, Action::Reopen).unwrap(), Outcome::Reopened);
+        assert_eq!(
+            fake.take("pane.report_agent_session"),
+            [json!({
+                "pane_id": "w1:p91", "source": "herdr:antigravity_cli", "agent": "agy",
+                "agent_session_id": "conv-1", "session_start_source": "resume"
+            })]
+        );
+        assert_eq!(
+            fake.take("pane.send_input")[0]["text"],
+            "agy --conversation conv-1"
         );
     }
 
