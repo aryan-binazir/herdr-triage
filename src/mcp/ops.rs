@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use super::Env;
 use super::config::{Config, HARNESSES, Selection};
 use crate::herdr::{self, Herdr, Reach, Refused, Repository, Workspace};
-use crate::picker::{Item, Target};
+use crate::picker::Item;
 use crate::session::{Outcome, Session};
 use crate::triage::{Action, Display, Park, Want};
 
@@ -214,10 +214,9 @@ impl Threads {
     }
 
     fn find(&self, id: &str) -> Result<&Item, Failure> {
-        let pane = Target::Pane(id.to_owned());
         self.items
             .iter()
-            .find(|item| item.row.goes_by(id) || item.target == pane)
+            .find(|item| item.row.goes_by(id) || item.pane_id.as_deref() == Some(id))
             .ok_or_else(|| {
                 Failure::new(
                     "thread_not_found",
@@ -231,7 +230,7 @@ impl Threads {
 
     fn pane(&self, id: &str) -> Result<(&Item, String), Failure> {
         let item = self.find(id)?;
-        match item.pane_id() {
+        match item.pane_id.as_deref() {
             Some(pane) => Ok((item, pane.to_owned())),
             None => Err(Failure::new(
                 "thread_closed",
@@ -264,7 +263,7 @@ impl Threads {
             "snoozed_until": until,
             "pinned": row.pinned,
             "open": row.live(),
-            "pane_id": item.pane_id(),
+            "pane_id": item.pane_id.as_deref(),
             "where": item.location,
             "cwd": row.thread.cwd,
             "mine": self.mine(item),

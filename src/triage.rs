@@ -725,7 +725,21 @@ impl Row {
     }
 
     pub fn status_text(&self, now: i64) -> String {
-        let text = self.state_text(now);
+        let text = self.countdown(now).unwrap_or_else(|| {
+            let word = match self.display {
+                Display::Blocked => "blocked",
+                Display::Working => "working",
+                Display::Done => "done",
+                Display::Unread(Unread::Manual | Unread::Left) => return "unread".into(),
+                Display::Unread(Unread::Woke) => return "woke".into(),
+                Display::Idle => "idle",
+                Display::Unknown => "unknown",
+            };
+            match self.changed_at {
+                Some(at) if self.live() => format!("{word} {}", age(now - at)),
+                _ => word.into(),
+            }
+        });
         match (self.live(), self.park) {
             (false, _) => format!("{text} · closed"),
             (true, Some(_)) if self.close_pending => format!("{text} · closes when done"),
@@ -760,24 +774,6 @@ impl Row {
             (None, true) => Rank::Pinned,
             (None, false) => Rank::Open,
         }
-    }
-
-    fn state_text(&self, now: i64) -> String {
-        self.countdown(now).unwrap_or_else(|| {
-            let word = match self.display {
-                Display::Blocked => "blocked",
-                Display::Working => "working",
-                Display::Done => "done",
-                Display::Unread(Unread::Manual | Unread::Left) => return "unread".into(),
-                Display::Unread(Unread::Woke) => return "woke".into(),
-                Display::Idle => "idle",
-                Display::Unknown => "unknown",
-            };
-            match self.changed_at {
-                Some(at) if self.live() => format!("{word} {}", age(now - at)),
-                _ => word.into(),
-            }
-        })
     }
 
     fn countdown(&self, now: i64) -> Option<String> {

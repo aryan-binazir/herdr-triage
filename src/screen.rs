@@ -10,7 +10,7 @@ use ratatui::Frame;
 use ratatui::crossterm::event::KeyEvent;
 
 use crate::herdr::{Herdr, Reach};
-use crate::picker::{self, Effect, Item, Picker, Target};
+use crate::picker::{self, Effect, Picker};
 use crate::session::{self, Outcome, Session, View};
 use crate::triage::Action;
 use crate::ui;
@@ -51,16 +51,19 @@ impl Screen {
 
     /// Points the preview at the selected thread and takes in the screens read since.
     pub fn hear_from_preview(&mut self) {
-        let pane = self.picker.selected().and_then(Item::pane_id);
+        let pane = self
+            .picker
+            .selected()
+            .and_then(|item| item.pane_id.as_deref());
         self.preview.follow(pane);
         self.preview.hear();
     }
 
     pub fn draw(&mut self, frame: &mut Frame, tick: usize) {
-        let preview = match self.picker.selected().map(|item| &item.target) {
+        let preview = match self.picker.selected().map(|item| &item.pane_id) {
             None => ui::Preview::Note(""),
-            Some(Target::Closed) => ui::Preview::Note("closed: no screen until it is reopened"),
-            Some(Target::Pane(pane)) => match self.preview.screens.get(pane) {
+            Some(None) => ui::Preview::Note("closed: no screen until it is reopened"),
+            Some(Some(pane)) => match self.preview.screens.get(pane) {
                 None => ui::Preview::Note(""),
                 Some(Ok(text)) if text.is_empty() => ui::Preview::Note("its screen is blank"),
                 Some(Ok(text)) => ui::Preview::Screen(text),
@@ -309,7 +312,7 @@ mod tests {
         screen
             .picker
             .selected()
-            .and_then(Item::pane_id)
+            .and_then(|item| item.pane_id.as_deref())
             .map(str::to_owned)
     }
 
@@ -465,7 +468,7 @@ mod tests {
             .picker
             .items()
             .iter()
-            .find(|item| item.pane_id() == Some("w1:p1"));
+            .find(|item| item.pane_id.as_deref() == Some("w1:p1"));
         let row = &item.unwrap().row;
         assert_eq!((row.park, row.settle_pending), (None, false));
         assert_eq!(screen.picker.message(), None);

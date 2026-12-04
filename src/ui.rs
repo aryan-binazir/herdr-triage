@@ -8,7 +8,7 @@ use ratatui::widgets::{
     Block, BorderType, Cell, HighlightSpacing, Padding, Paragraph, Row, Table, TableState,
 };
 
-use crate::picker::{Item, ListRow, Mode, NEW_AGENTS, NewAgentPrompt, Picker, Prompt, Target};
+use crate::picker::{Item, ListRow, Mode, NEW_AGENTS, NewAgentPrompt, Picker, Prompt};
 use crate::triage::{Attention, Display, Section};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -498,7 +498,7 @@ fn row<'a>(
     let parked = item.row.park.is_some();
     let faint = Style::new().gray().dim();
     let glyph = match item.row.display {
-        _ if item.target == Target::Closed => Span::styled("◌", faint),
+        _ if item.pane_id.is_none() => Span::styled("◌", faint),
         _ if parked => Span::styled("○", faint),
         Display::Working => Span::from(SPINNER[tick % SPINNER.len()]).yellow(),
         Display::Blocked => Span::from("◉").red(),
@@ -2046,7 +2046,7 @@ mod tests {
     fn a_notice_that_arrives_during_a_prompt_waits_for_the_prompt_to_close() {
         let mut picker = picker();
         press(&mut picker, KeyCode::Char('z'));
-        picker.inform("undone".into());
+        picker.notify("herdr: connection refused".into());
         press(&mut picker, KeyCode::Char('x'));
         let (lines, _) = render(&mut picker, 120, 14);
         assert!(
@@ -2056,9 +2056,17 @@ mod tests {
         );
         press(&mut picker, KeyCode::Esc);
         let (lines, _) = render(&mut picker, 120, 14);
-        assert!(lines[13].contains("undone"), "{}", lines[13]);
+        assert!(
+            lines[13].contains("herdr: connection refused"),
+            "{}",
+            lines[13]
+        );
         press(&mut picker, KeyCode::Char('j'));
         let (lines, _) = render(&mut picker, 120, 14);
-        assert!(!lines[13].contains("undone"), "{}", lines[13]);
+        assert!(
+            !lines[13].contains("herdr: connection refused"),
+            "{}",
+            lines[13]
+        );
     }
 }

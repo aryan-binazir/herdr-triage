@@ -6,16 +6,10 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::triage::{Action, Park, Refusal, Row, Section, SnoozePreset, snooze_presets};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Target {
-    Pane(String),
-    Closed,
-}
-
 #[derive(Debug, Clone)]
 pub struct Item {
     pub row: Row,
-    pub target: Target,
+    pub pane_id: Option<String>,
     pub location: String,
     pub kind: String,
     pub search: String,
@@ -184,7 +178,11 @@ impl Picker {
             rows_on_screen: 10,
         };
         let start = focus_pane
-            .and_then(|pane| items.iter().position(|item| item.pane_id() == Some(pane)))
+            .and_then(|pane| {
+                items
+                    .iter()
+                    .position(|item| item.pane_id.as_deref() == Some(pane))
+            })
             .or_else(|| items.iter().position(|item| item.focused));
         picker.items = items;
         picker.refilter();
@@ -465,9 +463,9 @@ impl Picker {
     }
 
     fn open(item: &Item) -> (&'static str, Effect) {
-        match &item.target {
-            Target::Pane(pane) => ("focus", Effect::Focus(pane.clone())),
-            Target::Closed => (
+        match &item.pane_id {
+            Some(pane) => ("focus", Effect::Focus(pane.clone())),
+            None => (
                 "reopen",
                 Effect::Apply {
                     key: item.row.key.clone(),
@@ -780,15 +778,6 @@ impl Picker {
     }
 }
 
-impl Item {
-    pub fn pane_id(&self) -> Option<&str> {
-        match &self.target {
-            Target::Pane(pane) => Some(pane),
-            Target::Closed => None,
-        }
-    }
-}
-
 #[cfg(test)]
 impl Item {
     pub(crate) fn projected(fixture: &crate::triage::Fixture, now: i64) -> Vec<Item> {
@@ -796,7 +785,7 @@ impl Item {
             .rows()
             .into_iter()
             .map(|(row, pane_id)| Item {
-                target: pane_id.map_or(Target::Closed, Target::Pane),
+                pane_id,
                 location: "acme-api".into(),
                 kind: "claude".into(),
                 search: row.label().to_owned(),
@@ -819,7 +808,7 @@ pub fn ordered(mut items: Vec<Item>) -> Vec<Item> {
         (
             item.row.rank(),
             wake,
-            item.target == Target::Closed,
+            item.pane_id.is_none(),
             Reverse(item.row.changed_at),
         )
     });
@@ -917,7 +906,7 @@ mod tests {
             .rows()
             .iter()
             .map(|row| match row {
-                ListRow::Agent(item) => item.pane_id().unwrap_or_default().to_owned(),
+                ListRow::Agent(item) => item.pane_id.as_deref().unwrap_or_default().to_owned(),
                 ListRow::Section {
                     section,
                     count,
@@ -935,12 +924,16 @@ mod tests {
     fn opens_on_the_agent_it_was_invoked_from() {
         let picker = Picker::new(items(), Some("p3"), &closed_sections());
         assert_eq!(
-            picker.selected().map(|i| i.pane_id().unwrap_or_default()),
+            picker
+                .selected()
+                .map(|i| i.pane_id.as_deref().unwrap_or_default()),
             Some("p3")
         );
         let picker = Picker::new(items(), None, &closed_sections());
         assert_eq!(
-            picker.selected().map(|i| i.pane_id().unwrap_or_default()),
+            picker
+                .selected()
+                .map(|i| i.pane_id.as_deref().unwrap_or_default()),
             Some("p1")
         );
     }
@@ -995,7 +988,9 @@ mod tests {
         without_target.remove(1);
         picker.refresh(without_target, &closed_sections());
         assert_ne!(
-            picker.selected().map(|i| i.pane_id().unwrap_or_default()),
+            picker
+                .selected()
+                .map(|i| i.pane_id.as_deref().unwrap_or_default()),
             Some("p2")
         );
 
@@ -1372,7 +1367,7 @@ mod tests {
     fn selection_follows_the_agent_even_when_it_moves_to_another_pane() {
         let mut picker = Picker::new(items(), Some("p2"), &closed_sections());
         let mut moved = items();
-        moved[1].target = Target::Pane("p9".into());
+        moved[1].pane_id = Some("p9".into());
         moved.swap(0, 1);
         picker.refresh(moved, &closed_sections());
         assert_eq!(picker.selected().map(|i| i.row.key.as_str()), Some("k-p2"));
@@ -1385,7 +1380,9 @@ mod tests {
         reordered.rotate_left(1);
         picker.refresh(reordered, &closed_sections());
         assert_eq!(
-            picker.selected().map(|i| i.pane_id().unwrap_or_default()),
+            picker
+                .selected()
+                .map(|i| i.pane_id.as_deref().unwrap_or_default()),
             Some("p2")
         );
     }
@@ -1559,12 +1556,16 @@ mod tests {
         let mut picker = Picker::new(items(), None, &closed_sections());
         press(&mut picker, KeyCode::Char('k'));
         assert_eq!(
-            picker.selected().map(|i| i.pane_id().unwrap_or_default()),
+            picker
+                .selected()
+                .map(|i| i.pane_id.as_deref().unwrap_or_default()),
             Some("p3")
         );
         press(&mut picker, KeyCode::Down);
         assert_eq!(
-            picker.selected().map(|i| i.pane_id().unwrap_or_default()),
+            picker
+                .selected()
+                .map(|i| i.pane_id.as_deref().unwrap_or_default()),
             Some("p1")
         );
     }
@@ -1766,7 +1767,10 @@ mod tests {
         let mut picker = Picker::new(shared.clone(), Some("p3"), &closed_sections());
         picker.refresh(shared.clone(), &closed_sections());
         picker.refresh(shared, &closed_sections());
-        assert_eq!(picker.selected().and_then(Item::pane_id), Some("p3"));
+        assert_eq!(
+            picker.selected().and_then(|item| item.pane_id.as_deref()),
+            Some("p3")
+        );
     }
 
     #[test]
