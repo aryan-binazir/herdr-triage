@@ -464,15 +464,24 @@ impl Thread<'_> {
     fn lacks(&self, action: Verb) -> bool {
         let (pinned, queued) = (self.has("herdr.pinned"), self.has("triage.settle"));
         match action {
-            Verb::Settle => !self.settled() && !queued,
+            Verb::Settle => !self.settled() || queued || pinned,
             Verb::Unsettle => self.settled() || queued,
             Verb::Wake => self.has("triage.until"),
-            Verb::Pin => !pinned,
+            Verb::Pin => !pinned || self.snoozed_until.is_some() || self.settled(),
             Verb::Unpin => pinned,
             Verb::MarkUnread => !self.unseen(),
             Verb::MarkRead => self.unseen(),
             Verb::Snooze | Verb::Rename => true,
         }
+    }
+
+    fn as_before(&self, written: &[&str]) -> Vec<String> {
+        let was = |pair: &&str| {
+            let label = pair.split('=').next().unwrap_or_default();
+            let value = self.got["labels"][label].as_str().unwrap_or_default();
+            format!("{label}={value}")
+        };
+        written.iter().map(was).collect()
     }
 
     fn seen(&self) -> Option<String> {
@@ -1412,21 +1421,24 @@ struct Organize {
     title: Option<String>,
 }
 
+impl Organize {
+    fn snooze_labels(&self, now: i64) -> Result<Vec<String>, Failure> {
+        if !matches!(self.action, Verb::Snooze) {
+            return Ok(Vec::new());
+        }
+        let until = snooze_until(self.until.as_deref(), self.minutes, now / 1000)?;
+        let until = format!("triage.until={}", until.saturating_mul(1000));
+        Ok(vec![until, format!("triage.at={now}")])
+    }
+}
+
 fn organize_tool(call: &Call, arguments: Value) -> Done {
     let args: Organize = decode(arguments)?;
     let id = args
         .thread
         .as_deref()
         .ok_or_else(|| Failure::new("invalid_arguments", "`thread` is required"))?;
-    let snooze = match args.action {
-        Verb::Snooze => {
-            let now = (call.app.now_ms)();
-            let until = snooze_until(args.until.as_deref(), args.minutes, now / 1000)?;
-            let until = format!("triage.until={}", until.saturating_mul(1000));
-            vec![until, format!("triage.at={now}")]
-        }
-        _ => Vec::new(),
-    };
+    let snooze = args.snooze_labels((call.app.now_ms)())?;
     let listing = call.listing()?;
     let thread = call.find(&listing, id)?;
     let tab = json!({"id": thread.place.tab.id});
@@ -1439,14 +1451,14 @@ fn organize_tool(call: &Call, arguments: Value) -> Done {
             Ok(Value::Null)
         }
     };
-    let brought_back = |also: Option<&str>| {
-        back()?;
-        let snooze = thread.snoozed_until.map(|_| "triage.until=");
-        let cleared: Vec<&str> = snooze.into_iter().chain(also).collect();
-        if cleared.is_empty() {
-            return Ok(Value::Null);
-        }
-        label(&cleared)
+    let written_then_back = |written: &[&str]| {
+        label(written)?;
+        back().inspect_err(|_| {
+            let before = thread.as_before(written);
+            drop(label(
+                &before.iter().map(String::as_str).collect::<Vec<_>>(),
+            ));
+        })
     };
     let held = call.holder(&thread, args.action)?;
     if let Some(refusal) = thread.refusal(args.action, held) {
@@ -1454,41 +1466,51 @@ fn organize_tool(call: &Call, arguments: Value) -> Done {
     }
     let seen = thread.seen();
     let (pinned, queued) = (thread.has("herdr.pinned"), thread.has("triage.settle"));
+    let awake = thread.snoozed_until.map(|_| "triage.until=");
+    let off: Vec<&str> = awake
+        .into_iter()
+        .chain(queued.then_some("triage.settle="))
+        .collect();
     match args.action {
         _ if !thread.lacks(args.action) => Ok(Value::Null),
         Verb::Settle => {
-            if pinned {
-                pin(false)?;
-            }
             let mut read = vec!["triage.until=", "triage.unread=", "triage.settle="];
             read.extend(seen.as_deref());
             label(&read)?;
+            if pinned {
+                pin(false)?;
+            }
             call.act("tab.settle", &tab)
         }
+        Verb::Unsettle if !thread.settled() => label(&["triage.settle="]),
         Verb::Unsettle => {
             if queued {
                 label(&["triage.settle="])?;
             }
-            if thread.settled() {
-                back()
-            } else {
-                Ok(Value::Null)
-            }
+            back()
         }
-        Verb::Wake => back().and_then(|_| label(&["triage.until=", "triage.settle="])),
+        Verb::Wake => {
+            let off = queued.then_some("triage.settle=");
+            written_then_back(&[&["triage.until="], off.as_slice()].concat())
+        }
         Verb::Snooze => {
             let mut read: Vec<&str> = snooze.iter().map(String::as_str).collect();
             read.extend(["triage.unread=", "triage.settle="]);
             read.extend(seen.as_deref());
             label(&read)?;
-            match held {
-                Some(_) => Ok(Value::Null),
-                None => call.act("tab.settle", &tab),
-            }
+            held.map_or_else(|| call.act("tab.settle", &tab), |_| Ok(Value::Null))
         }
-        Verb::Pin => pin(true).and_then(|_| brought_back(queued.then_some("triage.settle="))),
+        Verb::Pin => {
+            if !off.is_empty() {
+                label(&off)?;
+            }
+            if !pinned {
+                pin(true)?;
+            }
+            back()
+        }
         Verb::Unpin => pin(false),
-        Verb::MarkUnread => label(&["triage.unread=1"]).and_then(|_| brought_back(None)),
+        Verb::MarkUnread => written_then_back(&[&["triage.unread=1"], &off[..]].concat()),
         Verb::MarkRead => {
             let mut read = vec!["triage.unread="];
             if thread.woke {
@@ -1500,10 +1522,7 @@ fn organize_tool(call: &Call, arguments: Value) -> Done {
         }
         Verb::Rename => {
             let name = args.title.as_deref().map(one_line).unwrap_or_default();
-            call.act(
-                "tab.rename",
-                &json!({"id": thread.place.tab.id, "name": name}),
-            )
+            call.act("tab.rename", &json!({"id": tab["id"], "name": name}))
         }
     }?;
     let listing = call.listing()?;
@@ -2724,8 +2743,8 @@ exit 0
         assert_eq!(
             rig.organize("settle", "t5", &json!({})),
             [
-                r#"herdr-app do terminal.pin {"terminal":"t5","pinned":false}"#,
                 "hc label t5 triage.until= triage.unread= triage.settle=",
+                r#"herdr-app do terminal.pin {"terminal":"t5","pinned":false}"#,
                 r#"herdr-app do tab.settle {"id":"tb5"}"#,
             ]
         );
@@ -2740,6 +2759,14 @@ exit 0
             rig.organize("settle", "t10", &json!({}))[0],
             "hc label t10 triage.until= triage.unread= triage.settle= herdr.seen=2",
             "settling a finished agent reads it"
+        );
+        assert_eq!(
+            rig.organize("settle", "t11", &json!({})),
+            [
+                "hc label t11 triage.until= triage.unread= triage.settle=",
+                r#"herdr-app do tab.settle {"id":"tb11"}"#,
+            ],
+            "a snoozed thread's tab is put away again: the list may have brought it back since"
         );
         assert_eq!(
             rig.organize("unsettle", "t8", &json!({})),
@@ -2766,22 +2793,32 @@ exit 0
         assert_eq!(
             rig.organize("wake", "t11", &json!({})),
             [
+                "hc label t11 triage.until=",
                 r#"herdr-app do tab.unsettle {"id":"tb11"}"#,
-                "hc label t11 triage.until= triage.settle="
-            ]
+            ],
+            "the snooze ends first: the list puts a tab that is back and still snoozed away again"
         );
         assert_eq!(
             rig.organize("wake", "t7", &json!({})),
-            ["hc label t7 triage.until= triage.settle="],
+            ["hc label t7 triage.until="],
             "the app had brought its tab back already"
         );
         assert_eq!(
             rig.organize("wake", "t2", &json!({})),
             [
+                "hc label t2 triage.until=",
                 r#"herdr-app do tab.unsettle {"id":"tb2"}"#,
-                "hc label t2 triage.until= triage.settle="
             ],
             "a thread that woke by itself, its tab still away"
+        );
+        rig.has(
+            "t7",
+            &json!({"triage.until": (NOW_MS + 60_000).to_string(), "triage.settle": "1"}),
+        );
+        assert_eq!(
+            rig.organize("wake", "t7", &json!({})),
+            ["hc label t7 triage.until= triage.settle="],
+            "a settle the list had queued behind the snooze is called off with it"
         );
     }
 
@@ -2817,12 +2854,90 @@ exit 0
                 "{action} {thread}: {why}"
             );
         }
+    }
+
+    #[test]
+    fn a_settle_left_queued_on_an_agent_at_rest_lands_now() {
+        let rig = rig();
+        triaged(&rig);
         rig.has("t1", &json!({"triage.settle": "1"}));
         assert_eq!(
             rig.organize("settle", "t1", &json!({})),
-            NOTHING,
-            "a settle is queued already"
+            [
+                "hc label t1 triage.until= triage.unread= triage.settle=",
+                r#"herdr-app do tab.settle {"id":"tb1"}"#,
+            ],
+            "nothing else would land it while the list is not running"
         );
+        rig.has("t8", &json!({"triage.settle": "1"}));
+        assert_eq!(
+            rig.organize("settle", "t8", &json!({})),
+            [
+                "hc label t8 triage.until= triage.unread= triage.settle=",
+                r#"herdr-app do tab.settle {"id":"tb8"}"#,
+            ],
+            "its tab is away already: the queue is cleared"
+        );
+        rig.has("t8", &json!({"herdr.pinned": "1"}));
+        assert_eq!(
+            rig.organize("settle", "t8", &json!({})),
+            [
+                "hc label t8 triage.until= triage.unread= triage.settle=",
+                r#"herdr-app do terminal.pin {"terminal":"t8","pinned":false}"#,
+                r#"herdr-app do tab.settle {"id":"tb8"}"#,
+            ],
+            "a settle that stopped before it unpinned can be asked again"
+        );
+    }
+
+    #[test]
+    fn a_snooze_is_put_back_when_its_tab_would_not_come_back() {
+        let rig = rig();
+        triaged(&rig);
+        rig.fails("herdr-app do tab.unsettle", 1, "");
+        let later = (NOW_MS + 60_000).to_string();
+        rig.has("t11", &json!({"triage.until": later, "triage.settle": "1"}));
+        let until = format!("triage.until={later}");
+        for (action, thread, wrote, put_back) in [
+            (
+                "wake",
+                "t11",
+                "triage.until= triage.settle=",
+                format!("{until} triage.settle=1"),
+            ),
+            (
+                "mark_unread",
+                "t11",
+                "triage.unread=1 triage.until= triage.settle=",
+                format!("triage.unread= {until} triage.settle=1"),
+            ),
+            (
+                "mark_unread",
+                "t8",
+                "triage.unread=1",
+                "triage.unread=".to_owned(),
+            ),
+        ] {
+            rig.ran();
+            rig.failure(
+                "herdr_organize",
+                json!({"action": action, "thread": thread}),
+            );
+            let looks = |ran: &String| ran == "herdr-app ls" || ran.starts_with("hc get ");
+            let ran: Vec<String> = rig.ran().into_iter().filter(|ran| !looks(ran)).collect();
+            assert_eq!(
+                ran,
+                [
+                    format!("hc label {thread} {wrote}"),
+                    format!(
+                        "herdr-app do tab.unsettle {}",
+                        json!({"id": thread.replace('t', "tb")})
+                    ),
+                    format!("hc label {thread} {put_back}"),
+                ],
+                "{action} {thread}: as it was, so the same call can be made again"
+            );
+        }
     }
 
     #[test]
@@ -3167,15 +3282,15 @@ exit 0
         assert_eq!(
             rig.organize("pin", "t11", &json!({})),
             [
+                "hc label t11 triage.until=".to_owned(),
                 pinned("t11", true),
                 r#"herdr-app do tab.unsettle {"id":"tb11"}"#.to_owned(),
-                "hc label t11 triage.until=".to_owned(),
             ],
-            "a pin ends a snooze"
+            "a pin ends a snooze, before its tab comes back"
         );
         assert_eq!(
             rig.organize("pin", "t7", &json!({})),
-            [pinned("t7", true), "hc label t7 triage.until=".to_owned()],
+            ["hc label t7 triage.until=".to_owned(), pinned("t7", true)],
             "a snooze whose tab is already back ends with its label"
         );
         assert_eq!(
@@ -3188,8 +3303,24 @@ exit 0
         );
         assert_eq!(
             rig.organize("pin", "t9", &json!({})),
-            [pinned("t9", true), "hc label t9 triage.settle=".to_owned()],
+            ["hc label t9 triage.settle=".to_owned(), pinned("t9", true)],
             "a pin calls off a settle queued for the end of the turn"
+        );
+        let later = (NOW_MS + 60_000).to_string();
+        rig.has("t11", &json!({"herdr.pinned": "1", "triage.until": later}));
+        assert_eq!(
+            rig.organize("pin", "t11", &json!({})),
+            [
+                "hc label t11 triage.until=",
+                r#"herdr-app do tab.unsettle {"id":"tb11"}"#,
+            ],
+            "a pinned thread that is snoozed comes back too"
+        );
+        rig.has("t8", &json!({"herdr.pinned": "1"}));
+        assert_eq!(
+            rig.organize("pin", "t8", &json!({})),
+            [r#"herdr-app do tab.unsettle {"id":"tb8"}"#],
+            "and a pin that stopped halfway, its tab still away, can be asked again"
         );
         assert_eq!(
             rig.organize("unpin", "t4", &json!({})),
@@ -3214,7 +3345,22 @@ exit 0
         );
         assert_eq!(
             rig.organize("mark_unread", "t7", &json!({})),
-            ["hc label t7 triage.unread=1", "hc label t7 triage.until="]
+            ["hc label t7 triage.unread=1 triage.until="]
+        );
+        rig.has("t11", &json!({"triage.until": later}));
+        assert_eq!(
+            rig.organize("mark_unread", "t11", &json!({})),
+            [
+                "hc label t11 triage.unread=1 triage.until=",
+                r#"herdr-app do tab.unsettle {"id":"tb11"}"#,
+            ],
+            "the snooze ends in the same write, before its tab comes back"
+        );
+        rig.has("t11", &json!({"triage.until": later, "triage.settle": "1"}));
+        assert_eq!(
+            rig.organize("mark_unread", "t11", &json!({}))[0],
+            "hc label t11 triage.unread=1 triage.until= triage.settle=",
+            "and so does a settle the list had queued, which would put it away again"
         );
     }
 
