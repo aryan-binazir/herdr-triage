@@ -471,10 +471,11 @@ impl<'a> Project<'a> {
             .copied()
     }
 
-    /// A linked worktree's workspace is labelled for its branch, which names no project.
     fn names(&self) -> Vec<&str> {
-        let own = |w: &&&Workspace| w.worktree.as_ref().is_none_or(|c| !c.is_linked_worktree);
-        let labels = self.workspaces.iter().filter(own).map(|w| w.label.as_str());
+        let named_for_a_branch =
+            |w: &Workspace| w.worktree.as_ref().is_some_and(|c| c.is_linked_worktree);
+        let labels = self.workspaces.iter().filter(|w| !named_for_a_branch(w));
+        let labels = labels.map(|w| w.label.as_str());
         std::iter::once(self.name.as_str()).chain(labels).collect()
     }
 
