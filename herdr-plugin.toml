@@ -1,6 +1,6 @@
 id = "ar.triage"
 name = "Triage"
-version = "0.2.13"
+version = "0.2.14"
 min_herdr_version = "0.9.1"
 description = "Agent picker with T3 Code-style triage: settle, snooze, unread and pin, with closed threads you can reopen"
 platforms = ["linux", "macos"]
@@ -54,5 +54,5 @@ id = "picker"
 title = "Agents"
 placement = "popup"
 width = "95%"
-height = "60%"
+height = "90%"
 command = ["./target/release/herdr-triage", "picker"]

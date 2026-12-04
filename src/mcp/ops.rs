@@ -22,7 +22,6 @@ const POLL: Duration = Duration::from_millis(200);
 const TURN_START_MS: u64 = 10_000;
 const WAIT_DEFAULT_MS: u64 = 30_000;
 const WAIT_MAX_MS: u64 = 50_000;
-const RULE_STROKES: usize = 8;
 const READ_DEFAULT_LINES: u64 = 100;
 const READ_MAX_LINES: u64 = 2_000;
 const READ_DEFAULT_CHARS: usize = 12_000;
@@ -886,7 +885,7 @@ fn screen_of(call: &mut Call, pane: &str) -> String {
         "pane_id": pane, "source": "recent", "lines": 30, "format": "text", "strip_ansi": true,
     });
     let read = call.ask("pane.read", &params, QUICK).unwrap_or_default();
-    let text = compact_screen(read["read"]["text"].as_str().unwrap_or_default());
+    let text = herdr::compact_screen(read["read"]["text"].as_str().unwrap_or_default());
     let cut = text.chars().count().saturating_sub(800);
     text.chars().skip(cut).collect()
 }
@@ -1012,22 +1011,13 @@ fn read_tool(call: &mut Call, arguments: Value) -> Done {
     let args: Args = decode(arguments)?;
     let threads = call.threads()?;
     let (item, pane) = threads.pane(&args.thread)?;
-    let mut params = json!({
-        "target": pane,
-        "source": "recent",
-        "lines": args.lines.unwrap_or(READ_DEFAULT_LINES).clamp(1, READ_MAX_LINES),
-        "format": "text",
-        "strip_ansi": true,
-    });
-    // Herdr scrolls back past the screen of an agent showing a full-screen view only while it
-    // is idle, so a blocked one is read as it shows now.
-    let read = if let Ok(read) = call.request("agent.read", &params, QUICK)? {
-        read
-    } else {
-        params["source"] = json!("visible");
-        call.ask("agent.read", &params, QUICK)?
-    };
-    let text = compact_screen(read["read"]["text"].as_str().unwrap_or_default());
+    let lines = args
+        .lines
+        .unwrap_or(READ_DEFAULT_LINES)
+        .clamp(1, READ_MAX_LINES);
+    let asked = call.herdr.read_agent(&pane, lines, QUICK);
+    let read = asked.map_err(|error| call.late(error))??;
+    let text = read.text;
     let max = args
         .max_chars
         .unwrap_or(READ_DEFAULT_CHARS)
@@ -1036,29 +1026,8 @@ fn read_tool(call: &mut Call, arguments: Value) -> Done {
     let kept: String = text.chars().skip(cut).collect();
     let mut result = threads.describe(item);
     result["text"] = kept.into();
-    result["truncated"] = (cut > 0 || read["read"]["truncated"] == true).into();
+    result["truncated"] = (cut > 0 || read.truncated).into();
     Ok(result)
-}
-
-fn compact_screen(screen: &str) -> String {
-    let mut text = String::new();
-    for row in screen.lines().map(str::trim_end) {
-        if row.is_empty() && (text.is_empty() || text.ends_with("\n\n")) {
-            continue;
-        }
-        let mut drawn = row.chars();
-        let rule = drawn.next().filter(|first| {
-            !first.is_alphanumeric()
-                && row.chars().count() > RULE_STROKES
-                && drawn.all(|c| c == *first)
-        });
-        match rule {
-            Some(stroke) => text.extend(std::iter::repeat_n(stroke, RULE_STROKES)),
-            None => text.push_str(row),
-        }
-        text.push('\n');
-    }
-    text.trim_end().to_owned()
 }
 
 fn wait_tool(call: &mut Call, arguments: Value) -> Done {
