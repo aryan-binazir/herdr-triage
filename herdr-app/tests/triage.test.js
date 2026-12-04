@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { arrange, asking, attention, display, follow, holdsTab, needsYou, outcome, plan, restore, resumeArgv, reversal, snapshot, snoozeChoices, upkeep, words } from "../mods/triage/triage.js";
+import { arrange, asking, attention, display, follow, glance, holdsTab, needsYou, outcome, plan, restore, resumeArgv, reversal, snapshot, snoozeChoices, upkeep, words } from "../mods/triage/triage.js";
 
 const NOW = new Date(2026, 0, 5, 12, 0).getTime();
 const HOUR = 3600000;
@@ -259,6 +259,17 @@ test("the cursor stays on its row, and takes the row in its place when that row 
   assert.equal(follow(before, ["thread-a", "section-working", "thread-c"], "thread-b"), "thread-a");
   assert.equal(follow(before, ["thread-b", "section-working", "thread-c"], "thread-a"), "thread-b");
   assert.equal(follow(before, [], "thread-a"), null);
+});
+
+test("browsing shows the pane of the thread under the cursor, but never brings a parked one back", () => {
+  assert.equal(glance(thread("t1"), NOW), "pane-t1");
+  assert.equal(glance(thread("t1", { status: "done" }), NOW), "pane-t1", "a done one is shown, and so read");
+  assert.equal(glance(thread("t1", { status: "working", pinned: true }), NOW), "pane-t1");
+  assert.equal(glance(thread("t1", { settled: true }), NOW), null, "showing a settled tab brings it back");
+  assert.equal(glance(thread("t1", { until: NOW + HOUR }), NOW), null, "snoozed, its tab put away or held out");
+  assert.equal(glance(thread("t1", { until: NOW - 1 }), NOW), "pane-t1", "woke: upkeep brings it back anyway");
+  assert.equal(glance(thread("t1", { closed: true, pane: null }), NOW), null, "a closed thread has no pane");
+  assert.equal(glance(undefined, NOW), null, "a section row");
 });
 
 test("undo puts back what the key changed, once, and leaves what has changed since", () => {

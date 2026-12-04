@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { agents, checking, focused, layout, nextCommand, props, run, shared, theme } from "herdr";
-import { AgentList } from "./agents.js";
+import { AgentList, GLANCE_AFTER } from "./agents.js";
 import { ThreadMenu } from "./menu.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, toggleSidebar } from "./sidebar.js";
 
@@ -22,6 +22,7 @@ export default class Triage extends View {
           if (this.narrow) toggleSidebar();
           // Back from its right-click menu, the cursor stays on the thread that was clicked.
           this.agents.landing = Date.now() > this.agents.pointed;
+          if (!this.handle.is_focused()) this.agents.take(focused());
           this.handle.focus();
           const pressed = this.pressed;
           // A popup that sent the command gives the keyboard back to the terminal as it closes.
@@ -37,7 +38,13 @@ export default class Triage extends View {
     cx.timer.every(500, (cx) => { if (this.keyboard || this.agents.busy.size) cx.notify(); });
     // When the tab on screen is put away, the app gives the next tab's terminal the keyboard.
     cx.timer.every(20, (cx) => {
-      if (Date.now() >= this.agents.holding || this.handle.is_focused()) return;
+      const list = this.agents;
+      if (Date.now() >= list.holding) return;
+      if (this.handle.is_focused()) {
+        if (list.glancing && list.reclaimed) list.holding = 0;
+        return;
+      }
+      list.reclaimed = true;
       this.handle.focus();
       cx.notify();
     });
@@ -47,8 +54,17 @@ export default class Triage extends View {
     cx.stop_propagation();
     this.pressed++;
     const leaving = e.keystroke === "escape" || e.keystroke === "q" || this.narrow;
-    if (!leaving) this.agents.key(e);
-    else if (!this.agents.cancel() && focused()?.pane) run("pane.focus", { pane: focused().pane });
+    if (!leaving) {
+      const was = this.agents.cursor;
+      this.agents.key(e);
+      if (this.agents.cursor !== was) {
+        const rested = this.agents.rest();
+        cx.timer.after(GLANCE_AFTER, (cx) => { this.agents.browse(rested); cx.notify(); });
+      }
+    } else {
+      const back = this.agents.back();
+      if (!this.agents.cancel() && back) run("pane.focus", { pane: back });
+    }
     cx.notify();
   }
 
@@ -65,6 +81,7 @@ export default class Triage extends View {
     const sidebar = findNode(layout(), SIDEBAR.id);
     const narrow = this.narrow = Boolean(sidebar) && !expanded(sidebar.size?.px ?? DEFAULT_SIDEBAR_WIDTH);
     const keyboard = this.keyboard = this.handle.is_focused();
+    if (!keyboard && Date.now() >= this.agents.holding) this.agents.lost();
     const rows = this.agents.rows(t, narrow, keyboard);
     const cursor = keyboard ? `${this.agents.cursor} ${this.agents.cursorRow}` : null;
     if (cursor !== this.scrolledTo && this.agents.cursorRow !== null) this.scroll.scroll_to_item(this.agents.cursorRow);
