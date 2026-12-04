@@ -6,7 +6,7 @@ const NOW = new Date(2026, 0, 5, 12, 0).getTime();
 const HOUR = 3600000;
 const thread = (address, more = {}) => ({
   address, tab: `tab-${address}`, pane: `pane-${address}`, status: "idle", pinned: false, settled: false, until: null,
-  unread: 0, queued: false, seen: null, at: null, changed: 0, turn: 3, ...more,
+  unread: 0, queued: false, seen: null, at: null, changed: 0, turn: 3, resume: null, ...more,
 });
 const addresses = list => list.map(t => t.address);
 
@@ -79,7 +79,7 @@ test("the second line names the park, counts a snooze down and says a settle is 
 test("settling an agent with no session to resume asks; kept open, it is read, unpinned and its tab put away", () => {
   assert.deepEqual(plan("settle", thread("t1"), NOW), { steps: [], ask: "close" });
   assert.deepEqual(steps("settle-open"), [label("triage.until=", "triage.unread=", "triage.settle="), settle]);
-  assert.deepEqual(steps("close"), [["run", "pane.close", { pane: "pane-t1" }]], "closed for good: nothing kept");
+  assert.deepEqual(steps("close"), [["close", "t1", { pane: "pane-t1", tab: "tab-t1", space: undefined, kept: null }]], "closed for good: nothing kept");
   assert.equal(refused("close", { status: "working" }), "can't close a working agent");
   assert.deepEqual(steps("settle-open", { status: "done", pinned: true, unread: 1 }),
     [unpin, label("triage.until=", "triage.unread=", "triage.settle=", "herdr.seen=3"), settle]);
@@ -92,8 +92,9 @@ test("settling a working agent waits for its turn to end, and s again calls it o
     "a snoozed agent mid-turn is settled when the turn ends too");
   const turn = more => upkeep(thread("t1", { queued: true, ...more }), NOW, {});
   assert.deepEqual(turn({ status: "done", resume: ["claude", "--resume", "s1"] }).steps,
-    [["shelve", "t1", { settled: true, until: null, at: null, unread: 0, pinned: false }], ["run", "pane.close", { pane: "pane-t1" }]],
+    [["close", "t1", { pane: "pane-t1", tab: "tab-t1", space: undefined, kept: { settled: true, until: null, at: null, unread: 0, pinned: false } }]],
     "one with a session to resume closes when its turn ends");
+  assert.equal(turn({ status: "done", resume: undefined }), null, "it waits until its session is looked up");
   assert.deepEqual(turn({ status: "idle", until: NOW + HOUR }).steps,
     [label("triage.until=", "triage.unread=", "triage.settle="), settle], "the queued settle takes the snooze's place");
   assert.equal(turn({ status: "working" }), null);
@@ -306,29 +307,14 @@ test("when core refuses a label, the app commands already run for that key are t
 
 test("settling an agent with a session to resume closes its pane and keeps the thread closed", () => {
   const resume = ["claude", "--resume", "s1"];
-  const close = ["run", "pane.close", { pane: "pane-t1" }];
-  assert.deepEqual(steps("settle", { status: "done", pinned: true, resume }),
-    [["shelve", "t1", { settled: true, until: null, at: null, unread: 0, pinned: false }], close]);
-  assert.deepEqual(steps("settle", { resume, alone: true, space: "sp1" }),
-    [["run", "tab.new", { space: "sp1", focus: false }], ["shelve", "t1", { settled: true, until: null, at: null, unread: 0, pinned: false }], close],
-    "the last pane of a space: a blank tab keeps the space");
+  const closing = kept => [["close", "t1", { pane: "pane-t1", tab: "tab-t1", space: "sp1", kept }]];
+  const kept = { settled: true, until: null, at: null, unread: 0, pinned: false };
+  assert.deepEqual(steps("settle", { status: "done", pinned: true, resume, space: "sp1" }), closing(kept));
   assert.deepEqual(steps("settle", { status: "working", resume }), [label("triage.settle=1")], "working: when its turn ends");
   assert.deepEqual(steps("snooze", { resume }, NOW + HOUR),
-    [["shelve", "t1", { settled: false, until: NOW + HOUR, at: NOW, unread: 0, pinned: false }], close], "a snooze closes it too");
-  assert.deepEqual(steps("snooze", { status: "working", resume }, NOW + HOUR),
-    [settle, label(`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=", "triage.settle=")], "mid-turn: it stays open for now");
-  assert.equal(words(thread("t1", { status: "working", resume, settled: true, until: NOW + HOUR }), NOW).word, "snoozed · closes when done");
-});
-
-test("a snoozed agent with a session to resume closes once its turn ends, never under you", () => {
-  const resume = ["claude", "--resume", "s1"];
-  const tended = (more, view = {}) => upkeep(thread("t1", { until: NOW + HOUR, at: NOW - 5, resume, ...more }), NOW, view)?.steps;
-  const shut = [["shelve", "t1", { settled: false, until: NOW + HOUR, at: NOW - 5, unread: 0, pinned: false }], ["run", "pane.close", { pane: "pane-t1" }]];
-  assert.deepEqual(tended({ settled: true, status: "done" }), shut);
-  assert.deepEqual(tended({ status: "idle" }, { on: "t9", tab: "tab-t9" }), shut);
-  assert.equal(tended({ settled: true, status: "working" }), undefined);
-  assert.deepEqual(tended({ status: "done" }, { on: "t1", tab: "tab-t1", wasTab: "tab-t1" }), [settle], "you are on it: not closed");
-  assert.deepEqual(tended({ status: "done" }, { tab: "tab-t1", wasTab: "tab-t2" }), [label("triage.until=")], "going to it ends the snooze");
+    [settle, label(`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=", "triage.settle=")], "a snooze puts the tab away, as before");
+  assert.deepEqual(upkeep(thread("t1", { until: NOW + HOUR, resume, status: "done" }), NOW, {})?.steps, [settle],
+    "nor does upkeep close a snoozed agent");
 });
 
 test("a closed thread is settled, snoozed, pinned and marked in the store, and reopens to be seen", () => {
@@ -358,6 +344,11 @@ test("resuming starts the agent again with the options that still apply, then th
   assert.deepEqual(resumeArgv("claude", ["claude", "--permission-mode", "auto", "fix the login"], "s1"),
     ["claude", "--permission-mode", "auto", "--resume", "s1"], "not the first prompt again");
   assert.deepEqual(resumeArgv("claude", ["claude", "--resume", "old", "--model=opus"], "s1"), ["claude", "--model=opus", "--resume", "s1"]);
+  assert.deepEqual(resumeArgv("claude", ["claude", "--", "--dangerously-skip-permissions"], "s1"), ["claude", "--resume", "s1"],
+    "words after -- are a prompt, not options");
+  assert.equal(resumeArgv("claude", ["claude", "--disallowedTools", "Bash"], "s1"), null, "an option it can't carry: no resume");
+  assert.equal(resumeArgv("claude", ["claude", "--add-dir", "a", "b"], "s1"), null, "several values");
+  assert.equal(resumeArgv("claude", ["claude", "--permission-mode"], "s1"), null, "an option missing its value");
   assert.deepEqual(resumeArgv("codex", ["codex", "--no-daemon", "-c", "a=b", "--sandbox", "workspace-write"], "s2"),
     ["codex", "--no-daemon", "-c", "a=b", "--sandbox", "workspace-write", "resume", "s2"]);
   assert.equal(resumeArgv("pi", ["pi"], "s3"), null);

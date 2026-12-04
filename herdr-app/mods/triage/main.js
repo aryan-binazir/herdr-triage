@@ -56,9 +56,11 @@ export default class Triage extends View {
     const t = theme();
     if (this.menu) return this.menu.render(t);
     const ask = shared("triage.ask");
-    if (ask?.id && ask.id !== this.asked && Date.now() - ask.at < 5000) {
+    if (ask?.id && ask.owner === this.agents.id && ask.id !== this.asked && Date.now() - ask.at < 5000) {
       this.asked = ask.id;
       this.agents.request(ask);
+      // A prompt it opened (a new agent, forget, close for good) is answered from the keyboard.
+      if (this.agents.prompt) this.handle.focus();
     }
     const sidebar = findNode(layout(), SIDEBAR.id);
     const narrow = this.narrow = Boolean(sidebar) && !expanded(sidebar.size?.px ?? DEFAULT_SIDEBAR_WIDTH);

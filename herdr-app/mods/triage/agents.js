@@ -72,8 +72,8 @@ function helperChoices() {
 }
 const saveHelperChoices = choices => localStorage.setItem("helpers.folded", JSON.stringify(choices));
 
-// Closed threads: an agent whose pane a settle or snooze closed, kept to be reopened with its
-// session. Forgotten after 30 days untouched, unless pinned.
+// Closed threads: an agent whose pane a settle closed, kept to be reopened with its session.
+// Forgotten after 30 days untouched, unless pinned. Read fresh each time, as helperChoices is.
 const KEPT_FOR = 30 * 24 * 3600000;
 function loadShelf() {
   try {
@@ -84,26 +84,27 @@ function loadShelf() {
 const shelfKey = resume => `~${resume.at(-1)}`;
 const machineOf = address => address.includes("/") ? address.split("/")[0] : null;
 const SESSION_KINDS = { "claude-code": "claude", codex: "codex" };
-const UUID = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/m;
+const ROLLOUT = /\/\.codex\/sessions\/.*\/rollout-[^/\n]*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/m;
 
-// The command that resumes an agent's conversation, or null: Claude Code writes its session to
-// sessions/<pid>.json, and Codex (run with --no-daemon) keeps its rollout file open.
+// The command that resumes an agent's conversation, or null when it has none: Claude Code writes
+// its session to sessions/<pid>.json, and Codex (run with --no-daemon) keeps its rollout file
+// open. Throws when it can't tell, so an agent is never closed for good on a failed read.
 async function lookup(a) {
   const kind = SESSION_KINDS[a.app];
   if (!kind) return null;
-  try {
-    const got = await hc(["get", a.address, "--json"]);
-    const fg = got.code === 0 ? JSON.parse(got.stdout).foreground : null;
-    if (!fg?.pid || !fg.argv?.length) return null;
-    const pid = String(fg.pid);
-    const options = { on: machineOf(a.address), timeout: 5000 };
-    const read = kind === "claude"
-      ? await exec("sh", ["-c", 'cat "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions/$1.json"', "sh", pid], options)
-      : await exec("lsof", ["-p", pid, "-Fn"], options);
-    if (read.code !== 0) return null;
-    const session = kind === "claude" ? JSON.parse(read.stdout).sessionId : read.stdout.match(UUID)?.[1];
-    return resumeArgv(kind, fg.argv, session);
-  } catch { return null; }
+  const got = await hc(["get", a.address, "--json"]);
+  if (got.code !== 0) throw new Error(said(got));
+  const fg = JSON.parse(got.stdout).foreground;
+  if (!fg?.pid || !fg.argv?.length) return null;
+  const pid = String(fg.pid);
+  const options = { on: machineOf(a.address), timeout: 5000 };
+  if (kind === "claude") {
+    const read = await exec("sh", ["-c", 'cat "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions/$1.json"', "sh", pid], options);
+    return read.code === 0 ? resumeArgv(kind, fg.argv, JSON.parse(read.stdout).sessionId) : null;
+  }
+  const read = await exec("lsof", ["-p", pid, "-Fn"], options);
+  if (read.code !== 0) throw new Error(`lsof: ${(read.stderr || "").trim() || read.code}`);
+  return resumeArgv(kind, fg.argv, read.stdout.match(ROLLOUT)?.[1]);
 }
 
 function said(done) {
@@ -134,7 +135,10 @@ export class AgentList {
     this.prompt = null;
     this.sessions = new Map();
     this.looking = new Set();
-    this.shelf = loadShelf();
+    // Tabs a close just took, until the app's listing shows them gone.
+    this.closedTabs = new Map();
+    // Which list a right-click menu answers to.
+    this.id = Math.random().toString(36).slice(2);
     try { this.closed = new Set(JSON.parse(localStorage.getItem("triage.closed") ?? '["snoozed","settled"]')); }
     catch { this.closed = new Set(["snoozed", "settled"]); }
 
@@ -146,9 +150,6 @@ export class AgentList {
     const known = new Map(all.map(k => [k.address, k]));
     const every = spaces();
     const tabs = new Map(every.flatMap(s => s.tabs).map(tab => [tab.id, tab]));
-    const tabsIn = new Map(every.map(s => [s.id, s.tabs.length]));
-    const panesIn = new Map();
-    for (const pane of panes()) panesIn.set(pane.tab, (panesIn.get(pane.tab) ?? 0) + 1);
     const now = Date.now();
     const expected = address => this.busy.get(address) > now ? this.expected.get(address) : null;
     // An agent being closed is shown as the thread kept for it.
@@ -168,7 +169,7 @@ export class AgentList {
         at: Number(own["triage.at"]) || null,
         unread: own["triage.unread"] ? Number(own["triage.unread"]) || 1 : 0, queued: Boolean(own["triage.settle"]),
         seen: own["herdr.seen"] == null ? null : Number(own["herdr.seen"]), changed: a.since ?? 0, cwd: terminal?.cwd, agent: a,
-        resume: this.sessions.get(a.address)?.resume ?? null, alone: tabsIn.get(a.space) === 1 && panesIn.get(a.tab) === 1,
+        resume: this.sessions.has(a.address) ? this.sessions.get(a.address).resume : undefined,
         ...expected(a.address) };
     }), ...closed];
   }
@@ -179,16 +180,36 @@ export class AgentList {
     return resume;
   }
 
-  // Keeps the session of an agent that may close with no key pressed (a queued settle, a snooze) known.
+  // Keeps the session of an agent a queued settle will close known.
   refresh(a) {
     const known = this.sessions.get(a.address);
     if (this.looking.has(a.address) || (known && Date.now() - known.at < 20000)) return;
     this.looking.add(a.address);
-    this.resolve(a).finally(() => this.looking.delete(a.address));
+    this.resolve(a).catch(() => {}).finally(() => this.looking.delete(a.address));
   }
 
-  saveShelf() {
-    if (this.persist) localStorage.setItem("triage.shelf", JSON.stringify(this.shelf));
+  get shelf() {
+    return loadShelf();
+  }
+
+  set shelf(records) {
+    if (this.persist) localStorage.setItem("triage.shelf", JSON.stringify(records));
+  }
+
+  // The app closes the space with its last tab, so that pane gets a blank tab beside it first.
+  // Tabs closed a moment ago still show in the listing: they don't count.
+  closePane(thread, { pane, tab, space, kept }) {
+    const now = Date.now();
+    for (const [id, at] of this.closedTabs) if (now - at > 5000) this.closedTabs.delete(id);
+    const last = panes().filter(other => other.tab === tab).length <= 1;
+    const others = (spaces().find(other => other.id === space)?.tabs ?? []).filter(other => other.id !== tab && !this.closedTabs.has(other.id));
+    if (last) this.closedTabs.set(tab, now);
+    if (last && others.length === 0) run("tab.new", { space, focus: false });
+    run("pane.close", { pane });
+    if (!kept) return;
+    this.shelve(thread, kept);
+    const key = shelfKey(thread.resume);
+    if (this.undo?.address === thread.address) this.undo = { ...this.undo, shelved: key };
   }
 
   shelve(thread, kept) {
@@ -202,26 +223,30 @@ export class AgentList {
       detail: detail ?? null, program: a.program ?? null, app: a.app ?? null, machine: machineOf(a.address),
       changed: thread.changed || now, ...kept };
     this.shelf = [...this.shelf.filter(other => other.key !== key), record];
-    this.saveShelf();
   }
 
   keep(key, patch) {
     this.shelf = this.shelf.map(record => record.key === key ? { ...record, ...patch, touched: Date.now() } : record);
-    this.saveShelf();
   }
 
+  // In its own space, else one on the same machine: its session and folder are there.
   reopen(key, { focus }) {
     const record = this.shelf.find(record => record.key === key);
     if (!record) return;
-    this.forget(key);
-    const space = spaces().find(space => space.id === record.space) ? record.space : focused()?.space;
-    run("tab.new", { ...(space ? { space } : {}), ...(record.cwd ? { folder: record.cwd } : {}), argv: record.resume,
+    const machine = record.machine ?? null;
+    const every = spaces();
+    const at = focused()?.space;
+    const space = every.find(space => space.id === record.space)
+      ?? every.find(space => space.id === at && (space.machine ?? null) === machine)
+      ?? every.find(space => (space.machine ?? null) === machine);
+    if (!space) throw new Error(`no space on ${machine ?? "this computer"} to reopen it in`);
+    run("tab.new", { space: space.id, ...(record.cwd ? { folder: record.cwd } : {}), argv: record.resume,
       ...(record.named && record.tab_name ? { name: record.tab_name } : {}), focus });
+    this.forget(key);
   }
 
   forget(key) {
     this.shelf = this.shelf.filter(record => record.key !== key);
-    this.saveShelf();
   }
 
   ordered(threads = this.threads()) {
@@ -249,7 +274,7 @@ export class AgentList {
           action: thread.closed ? { name: "triage.focus" } : { name: "pane.focus", args: { pane: thread.pane } } });
       }
       if (thread.closed || this.busy.has(thread.address)) continue;
-      if (thread.queued || snoozed(thread, now)) this.refresh(a);
+      if (thread.queued) this.refresh(a);
       const mates = threads.filter(other => other !== thread && !other.closed && other.tab === thread.tab);
       const due = upkeep(thread, now, { on: at?.agent ?? null, tab, wasTab: this.wasTab,
         awake: mates.some(other => holdsTab(other, now)), held: mates.some(other => asking(other, now)) });
@@ -259,8 +284,11 @@ export class AgentList {
     if (!this.persist) return;
     const live = new Set(agents().map(a => a.address));
     for (const address of this.sessions.keys()) if (!live.has(address)) this.sessions.delete(address);
-    const kept = this.shelf.filter(record => record.pinned || now - (record.touched ?? 0) < KEPT_FOR);
-    if (kept.length !== this.shelf.length) { this.shelf = kept; this.saveShelf(); }
+    // Kept, unless untouched for long, or its pane outlived the close (it did not land).
+    const shelf = this.shelf;
+    const kept = shelf.filter(record => (record.pinned || now - (record.touched ?? 0) < KEPT_FOR)
+      && !(now - record.closedAt > 15000 && now - record.closedAt < 60000 && live.has(record.from)));
+    if (kept.length !== shelf.length) this.shelf = kept;
     const choices = helperChoices();
     const here = new Set(agents().map(a => a.address));
     const stale = here.size ? Object.keys(choices).filter(address => !here.has(address)) : [];
@@ -278,7 +306,7 @@ export class AgentList {
         for (const [kind, ...step] of steps) {
           if (keepKeyboard && left === this.left) this.holding = Date.now() + 600;
           if (kind === "run") run(...step);
-          else if (kind === "shelve") this.shelve(thread, step[1]);
+          else if (kind === "close") this.closePane(thread, step[1]);
           else if (kind === "keep") this.keep(...step);
           else if (kind === "reopen") this.reopen(...step);
           else if (kind === "forget") this.forget(step[0]);
@@ -317,19 +345,26 @@ export class AgentList {
   }
 
   async act(verb, thread, until) {
-    const a = thread.agent;
     const name = this.nameOf(thread);
-    // Whether a settle or snooze closes the pane turns on its session, read as it is now.
-    if (!thread.closed && (verb === "settle" || (verb === "snooze" && until != null))) thread = { ...thread, resume: await this.resolve(a) };
+    // Whether a settle closes the pane turns on its session, read as it is now; the agent may
+    // have moved on while it was read.
+    if (verb === "settle" && !thread.closed && !thread.queued && thread.status !== "working" && thread.status !== "blocked") {
+      let resume;
+      try { resume = await this.resolve(thread.agent); }
+      catch (error) { return notify({ title: `can't read ${name}'s session: ${error?.message ?? error}`, level: "warning", timeout: 6000 }); }
+      const fresh = this.threads().find(other => other.address === thread.address);
+      if (!fresh) return;
+      thread = { ...fresh, resume };
+    }
     const now = Date.now();
     const { steps, refused, ask } = plan(verb, thread, now, { until, on: focused()?.agent, held: this.held(thread, now) });
     if (refused) return notify({ title: refused, level: "warning", timeout: 4000 });
-    if (ask) { this.prompt = { kind: ask, address: thread.address, name }; return; }
+    if (ask) { this.prompt = { kind: ask, address: thread.address, name, changed: thread.changed, app: thread.agent.app }; return; }
     if (!steps.length) return;
-    const final = verb === "open" || verb === "close" || verb === "forget";
-    const shelved = steps.some(([kind]) => kind === "shelve") ? shelfKey(thread.resume) : null;
+    // A reopened agent is a new terminal: there is nothing of the key's left to take back.
+    const final = verb === "open" || verb === "close" || verb === "forget" || steps.some(([kind]) => kind === "reopen");
     const undo = final ? null : { address: thread.address, before: snapshot(thread), after: outcome(thread, steps),
-      at: thread.changed, verb: verb === "settle-open" ? "settle" : verb, name, shelved };
+      at: thread.changed, verb: verb === "settle-open" ? "settle" : verb, name, shelved: null };
     const prior = this.undo;
     if (undo) this.undo = undo;
     else if (verb === "open") this.leave();
@@ -385,7 +420,9 @@ export class AgentList {
   menu(thread) {
     this.cursor = `thread-${thread.address}`;
     this.pointed = Date.now() + 1500;
-    openOverlay({ mod: "triage", kind: "popup", width: 216, height: 430, props: { menu: "thread", address: thread.address } });
+    const { address, closed, status, pinned, settled, until, queued, unread } = thread;
+    openOverlay({ mod: "triage", kind: "popup", width: 216, height: 430,
+      props: { menu: "thread", owner: this.id, thread: { address, closed: Boolean(closed), status, pinned, settled, until, queued, unread } } });
   }
 
   held(thread, now) {
@@ -442,7 +479,11 @@ export class AgentList {
       if (!yes && !(prompt.kind === "close" && e.keystroke === "n")) return;
       this.prompt = null;
       const asked = thread();
-      if (asked) this.act(prompt.kind === "forget" ? "forget" : yes ? "close" : "settle-open", asked);
+      if (!asked) return;
+      if (prompt.kind === "close" && (asked.changed !== prompt.changed || asked.agent.app !== prompt.app)) {
+        return notify({ title: `${prompt.name} changed since you were asked: settle it again`, level: "warning", timeout: 4000 });
+      }
+      this.act(prompt.kind === "forget" ? "forget" : yes ? "close" : "settle-open", asked);
       return;
     }
     if (e.keystroke === "w") prompt.worktree = !prompt.worktree;
@@ -592,6 +633,7 @@ export class AgentList {
     if (rail) return open.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
       .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
       .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => this.act("open", open[i]))
+      .on_mouse_down("right", (_e, cx) => { this.menu(open[i]); cx.notify(); })
       .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
       .child(mark(t, a.status, true))));
 

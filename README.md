@@ -472,7 +472,7 @@ reaches no network.
 | `p` | Pin, or unpin |
 | `r` | Rename the thread's tab |
 | `n` | New agent where the thread's agent is working (with no thread under the cursor: in the space on screen): `1`–`4` start claude, codex, opencode or pi in a new tab. `w` first starts it in a new worktree: the app's dialog asks for the branch |
-| `U` | Undo the last settle, snooze, wake, unread or pin, once (the header names it: `U undo settle “docs”`). It puts back what that key changed and leaves what has changed since; a settle or snooze that closed the agent is undone by reopening it |
+| `U` | Undo the last settle, snooze, wake, unread or pin, once (the header names it: `U undo settle “docs”`). It puts back what that key changed and leaves what has changed since; a settle that closed the agent is undone by reopening it |
 | `D` | Forget a closed thread (asks `y`) |
 | `esc` / `q` | Back to the terminal you were in |
 
@@ -493,28 +493,31 @@ in each state, what is refused (`can't settle a blocked agent`), where the curso
 settle or snooze, the snooze times and when `today 18:00` is crossed out. What differs comes from
 the app:
 
-- **Settle and snooze close the agent's pane**, as the plugin does, when the list can resume
-  it: Claude Code (from the session it writes in `~/.claude/sessions/<pid>.json`) and Codex
-  run with `--no-daemon` (from the rollout file it keeps open). Closing the last pane of a
-  space opens a blank tab there first. The thread stays in the list as closed (`settled ·
-  closed`, `woke · closed`), kept in the mod's own store; unsettling, waking or opening it
-  starts a tab in its space (or the one on screen) running `claude … --resume <id>` or
-  `codex … resume <id>`, with the options it was started with that still apply (such as
-  `--permission-mode`), not its first prompt. A snooze of a working or blocked agent closes
-  it once its turn ends, never while you are in its tab. Settling an agent with no session to
-  resume (Pi, OpenCode, Codex with its app-server) asks first: `y` closes it for good, `n`
-  settles it and keeps it running with its tab put away (`tab.settle`); a snooze of one keeps
-  it running the same way. Pinning or marking a closed thread unread brings it back without
-  reopening it. A reopened thread is a new agent, so it does not keep its pin. Closed threads
-  are forgotten after 30 days untouched unless pinned. The MCP server sees only open threads,
-  and its `settle` and `snooze` put the tab away without closing it.
+- **Settle closes the agent's pane**, as the plugin does, when the list can resume it: Claude
+  Code (from the session it writes in `~/.claude/sessions/<pid>.json`) and Codex run with
+  `--no-daemon` (from the rollout file it keeps open). Closing the last pane of a space opens a
+  blank tab there first. A settled working agent closes when its turn ends. The thread stays in
+  the list as closed (`settled · closed`), kept in the mod's own store; snoozing it, pinning it
+  or marking it unread changes how it is kept, and unsettling, waking or opening it starts a
+  tab in its space (or another on the same machine) running `claude … --resume <id>` or
+  `codex … resume <id>` with the options it was started with, never its first prompt. An agent
+  started with an option the list can't carry over is treated as having no session, so it never
+  comes back with other permissions. Settling an agent with no session to resume (Pi, OpenCode,
+  Codex with its app-server) asks first: `y` closes it for good, `n` settles it and keeps it
+  running with its tab put away (`tab.settle`). A reopened thread is a new agent, so it does
+  not keep its pin, and the reopen can't be undone. Closed threads are forgotten after 30 days
+  untouched unless pinned. The MCP server sees only open threads, and its `settle` puts the tab
+  away without closing it.
+- **Snooze puts the thread's tab away** with the app's own `tab.settle`; the agent keeps
+  running. The shipped tab bar still lists a put-away tab; `tab.next` and `tab.prev` skip it.
 - **The app brings a put-away tab back** by itself when its agent finishes or blocks. For a
   settled thread that is the rule anyway. A snoozed one wakes early only if it blocked or you
   went to it: one that just finished is put away again, within five seconds.
 - **It is by tab.** Two agents split in one tab are put away and brought back together. Going
   to either wakes a snooze, and the tab is not put away again while the other needs you.
-  While the other is blocked the tab is not put away at all: settle is refused (`can't
-  settle: another agent in this tab is blocked`), and a snooze or a queued settle waits for
+  While the other is blocked the tab is not put away at all: settling one that would stay
+  open is refused (`can't settle: another agent in this tab is blocked`; one that can be
+  resumed closes its own pane and leaves the tab), and a snooze or a queued settle waits for
   it. An undo then puts back the rest and leaves the tab out.
 - **A blocked agent is not left put away**, in whatever way its tab got there, unless you
   snoozed it as it stood; that one comes back when it asks again. Over MCP, `settle` is

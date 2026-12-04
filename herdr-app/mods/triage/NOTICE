@@ -1,5 +1,6 @@
 The triage mod draws its rows the way the Herdr app's own Agents list does.
 sidebar.js is copied unchanged, and agents.js is adapted, from the app's shipped
 `sheet-side` mod (https://github.com/herdrdev/herdr-app), licensed under the
-Apache License, Version 2.0 (LICENSE-APACHE). triage.js and main.js are new.
+Apache License, Version 2.0 (LICENSE-APACHE). menu.js adapts that mod's space menu
+renderer (menus.js). triage.js and main.js are new.
 The rest of this repository is MIT (LICENSE at its root).

@@ -1,18 +1,18 @@
+// Adapted from the Herdr app's sheet-side mod (menus.js, SidebarMenu). Apache-2.0: see LICENSE-APACHE and NOTICE.
 // A thread's right-click menu, drawn as the Herdr app's space menu (sheet-side's menus.js) draws
-// its own. It runs in a popup copy of this mod; the list's copy carries the action out, so undo
-// and the rest of its state stay in one place.
+// its own. It runs in a popup copy of this mod, given the thread as it stood; the list that
+// opened it (`owner`) carries the action out, so undo and the rest of its state stay in one place.
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { closeOverlay, props, setShared } from "herdr";
-import { AgentList } from "./agents.js";
 import { display, snoozeChoices, snoozed } from "./triage.js";
 
 const icon = (name, size) => svg(`mods/workspace-chrome/${name}.svg`).size(size).flex_none();
 
 export class ThreadMenu {
   constructor(options, cx) {
-    this.address = options.address;
-    this.list = new AgentList(cx, false);
+    this.thread = options.thread;
+    this.owner = options.owner;
     this.shown = Date.now();
     this.at = 0;
     this.snoozing = false;
@@ -21,7 +21,7 @@ export class ThreadMenu {
   }
 
   send(request) {
-    setShared("triage.ask", { id: `${Date.now()}-${Math.random()}`, at: Date.now(), address: this.address, ...request });
+    setShared("triage.ask", { id: `${Date.now()}-${Math.random()}`, at: Date.now(), owner: this.owner, address: this.thread.address, ...request });
     closeOverlay(props().overlay);
   }
 
@@ -52,11 +52,7 @@ export class ThreadMenu {
   }
 
   render(t) {
-    const thread = this.list.threads().find(thread => thread.address === this.address);
-    if (!thread) {
-      closeOverlay(props().overlay);
-      return div();
-    }
+    const thread = this.thread;
     const menu = this.items(thread);
     this.at = Math.min(this.at, menu.length - 1);
     return v_flex().id("triage-menu").track_focus(this.focus).w_full().min_h(0).p(5).bg(t.popover).text_size(12.8)

@@ -1,5 +1,5 @@
 // A thread: { address, space, tab, pane, status, turn, pinned, settled, until, at, unread, queued, seen, changed,
-//   resume, alone, closed }.
+//   resume, closed }.
 //   settled: its tab is put away (the app's tab.settle). The app brings the tab back by
 //            itself when an agent in it finishes or blocks, or when it is shown. On a closed
 //            thread: settled while closed.
@@ -10,9 +10,9 @@
 //   seen:    the app's own label herdr.seen, the turn you have seen: it shows an agent
 //            that finished a later one as done.
 //   changed: when its status last changed, in ms.
-//   resume:  the command that brings its conversation back in a new tab, or null when it has
-//            no session to resume. A settle or snooze closes the pane of an agent that has one.
-//   alone:   its pane is the last of its space, so closing it would close the space.
+//   resume:  the command that brings its conversation back in a new tab, null when it has no
+//            session to resume, undefined while that is not known yet. A settle closes the pane
+//            of an agent that has one.
 //   closed:  its pane is gone: the thread is kept (the mod's store) until it is reopened.
 
 export const snoozed = (thread, now) => thread.until != null && thread.until > now;
@@ -62,14 +62,9 @@ function age(ms) {
   return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
 }
 
-const idleNow = thread => thread.status === "idle" || thread.status === "done";
-
 export function words(thread, now) {
   const tail = thread.closed ? " · closed" : "";
-  if (snoozed(thread, now)) {
-    const later = !thread.closed && thread.resume && !idleNow(thread) ? " · closes when done" : "";
-    return { word: `snoozed${tail}${later}`, aside: age(thread.until - now + 59000) };
-  }
+  if (snoozed(thread, now)) return { word: `snoozed${tail}`, aside: age(thread.until - now + 59000) };
   const word = (settled(thread) ? "settled" : display(thread, now)) + tail;
   return { word: thread.queued ? `${word} · settles when done` : word, aside: thread.changed ? age(now - thread.changed) : "" };
 }
@@ -91,13 +86,8 @@ function tools(thread) {
     label("triage.until=", "triage.unread=", "triage.settle=", ...seen),
     ...(thread.settled ? [] : [tab("tab.settle")]),
   ];
-  // Its pane goes; `kept` is the thread as it is kept closed (none: closed for good). The last
-  // pane of a space takes the space with it, so a blank tab goes there first.
-  const close = kept => [
-    ...(thread.alone ? [["run", "tab.new", { space: thread.space, focus: false }]] : []),
-    ...(kept ? [["shelve", thread.address, kept]] : []),
-    ["run", "pane.close", { pane: thread.pane }],
-  ];
+  // Its pane goes; `kept` is the thread as it is kept closed (null: closed for good).
+  const close = kept => [["close", thread.address, { pane: thread.pane, tab: thread.tab, space: thread.space, kept }]];
   const shelveSettled = close({ settled: true, until: null, at: thread.at, unread: 0, pinned: false });
   return { tab, label, pin, seen, settleNow, close, shelveSettled };
 }
@@ -161,9 +151,6 @@ export function plan(verb, thread, now, { until, on, held = false } = {}) {
         return { steps: [], refused: "only closed threads can be forgotten" };
       case "snooze":
         if (until == null) return snoozed(thread, now) ? back : [];
-        if (thread.resume && idleNow(thread)) {
-          return close({ settled: false, until, at: now, unread: 0, pinned: thread.pinned });
-        }
         return [...(thread.settled || held ? [] : [tab("tab.settle")]),
           label(`triage.until=${until}`, `triage.at=${now}`, "triage.unread=", "triage.settle=", ...seen)];
       case "unread": {
@@ -189,13 +176,13 @@ export function plan(verb, thread, now, { until, on, held = false } = {}) {
 // `on` is the agent whose terminal holds the keyboard and `tab` its tab (none while the list
 // holds it), `wasTab` the tab that held it the time before. `awake`: another agent in the
 // thread's tab holds it out (`holdsTab`); `held`: one is asking.
-// A snoozed agent with a session to resume is closed once its turn has ended and you are not
-// in its tab.
+// A queued settle waits until it is known whether the agent can be resumed.
 export function upkeep(thread, now, { on = null, tab = null, wasTab = null, awake = false, held = false } = {}) {
   if (thread.closed) return null;
-  const { tab: turn, label, settleNow, close, shelveSettled } = tools(thread);
+  const { tab: turn, label, settleNow, shelveSettled } = tools(thread);
   if (thread.queued && thread.status !== "working") {
     if (thread.status === "blocked") return { steps: [label("triage.settle=")] };
+    if (thread.resume === undefined) return null;
     if (thread.resume) return { steps: shelveSettled };
     if (held) return null;
     return { steps: settleNow };
@@ -208,12 +195,9 @@ export function upkeep(thread, now, { on = null, tab = null, wasTab = null, awak
       if (thread.settled) return { steps: [turn("tab.unsettle")] };
       return here ? { steps: [label("triage.until=")] } : null;
     }
-    const arrived = here && wasTab !== thread.tab;
-    if (!thread.settled && (wants || arrived)) return { steps: [label("triage.until=")] };
-    if (thread.resume && idleNow(thread) && !wants && !here && on !== thread.address) {
-      return { steps: close({ settled: false, until: thread.until, at: thread.at, unread: 0, pinned: thread.pinned }) };
-    }
     if (thread.settled) return null;
+    const arrived = here && wasTab !== thread.tab;
+    if (wants || arrived) return { steps: [label("triage.until=")] };
     return awake ? null : { steps: [turn("tab.settle")] };
   }
   if (thread.unread) {
@@ -278,13 +262,16 @@ export function restore({ before, after, at }, thread, { held = false } = {}) {
 }
 
 // The command that resumes an agent's conversation: its program and the options it was started
-// with that still apply (a prompt or another session is not carried over), then the session.
-// `kind` is "claude" or "codex"; null for any other.
+// with, then the session. A prompt or another session is not carried over. An option whose
+// meaning can't be kept (one not listed, or one taking several values) makes it null: resuming
+// without it could run the agent with other permissions than it had. `kind` is "claude" or
+// "codex"; null for any other.
 const CARRIED = {
-  claude: { values: ["--permission-mode", "--model", "--add-dir", "--settings", "--mcp-config", "--agent", "--effort", "--fallback-model"],
-    flags: ["--dangerously-skip-permissions", "--verbose", "--strict-mcp-config"] },
+  claude: { values: ["--permission-mode", "--model", "--settings", "--agent", "--effort", "--fallback-model"],
+    flags: ["--dangerously-skip-permissions", "--verbose", "--strict-mcp-config"],
+    sessions: { "--resume": true, "-r": true, "--session-id": true, "--continue": false, "-c": false, "--fork-session": false } },
   codex: { values: ["-c", "--config", "-s", "--sandbox", "-a", "--ask-for-approval", "-m", "--model", "-p", "--profile", "--enable", "--disable"],
-    flags: ["--no-daemon", "--search", "--full-auto", "--dangerously-bypass-approvals-and-sandbox", "--yolo"] },
+    flags: ["--no-daemon", "--search", "--full-auto", "--dangerously-bypass-approvals-and-sandbox", "--yolo"], sessions: {} },
 };
 
 export function resumeArgv(kind, argv, session) {
@@ -293,11 +280,17 @@ export function resumeArgv(kind, argv, session) {
   const kept = [];
   for (let i = 1; i < argv.length; i++) {
     const word = argv[i];
+    if (word === "--") break;
+    if (!word.startsWith("-")) continue;
     const [name] = word.split("=", 1);
+    const valued = !word.includes("=") && i + 1 < argv.length && !argv[i + 1].startsWith("-");
     if (carried.values.includes(name)) {
       if (word.includes("=")) kept.push(word);
-      else if (i + 1 < argv.length) kept.push(word, argv[++i]);
+      else if (valued) kept.push(word, argv[++i]);
+      else return null;
     } else if (carried.flags.includes(word)) kept.push(word);
+    else if (name in carried.sessions) { if (carried.sessions[name] && valued) i++; }
+    else return null;
   }
   return kind === "claude" ? [argv[0], ...kept, "--resume", session] : [argv[0], ...kept, "resume", session];
 }
