@@ -162,8 +162,9 @@ export class AgentList {
         notify({ title: `Woke: ${a.space_name || a.tab_name}`, action: { name: "pane.focus", args: { pane: thread.pane } } });
       }
       if (this.busy.has(thread.address)) continue;
-      const awake = threads.some(other => other !== thread && other.tab === thread.tab && holdsTab(other, now));
-      const due = upkeep(thread, now, { on: at?.agent ?? null, tab, wasTab: this.wasTab, awake });
+      const mates = threads.filter(other => other !== thread && other.tab === thread.tab);
+      const due = upkeep(thread, now, { on: at?.agent ?? null, tab, wasTab: this.wasTab,
+        awake: mates.some(other => holdsTab(other, now)), held: mates.some(other => asking(other, now)) });
       if (due) this.carry(thread, due.steps);
     }
     if (tab) this.wasTab = tab;
@@ -219,8 +220,7 @@ export class AgentList {
   // Runs what a key asks for (triage.js plans it), remembering what it changed for undo.
   act(verb, thread, until) {
     const now = Date.now();
-    const held = this.threads().some(other => other.address !== thread.address && other.tab === thread.tab && asking(other, now));
-    const { steps, refused } = plan(verb, thread, now, { until, on: focused()?.agent, held });
+    const { steps, refused } = plan(verb, thread, now, { until, on: focused()?.agent, held: this.held(thread, now) });
     if (refused) return notify({ title: refused, level: "warning", timeout: 4000 });
     if (!steps.length) return;
     const a = thread.agent;
@@ -242,7 +242,12 @@ export class AgentList {
     this.undo = null;
     const thread = was && this.threads().find(thread => thread.address === was.address);
     if (!thread) return notify({ title: "nothing to undo", level: "warning", timeout: 4000 });
-    this.carry(thread, restore(was, thread), true);
+    this.carry(thread, restore(was, thread, { held: this.held(thread, Date.now()) }), true);
+  }
+
+  // Whether another agent in the thread's tab is asking, so the tab is not put away.
+  held(thread, now) {
+    return this.threads().some(other => other.address !== thread.address && other.tab === thread.tab && asking(other, now));
   }
 
   // Goes to the next thread that needs you: blocked first, then finished, unread or woke.

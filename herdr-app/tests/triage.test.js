@@ -154,6 +154,8 @@ test("an agent that is asking is not left in a tab that was put away", () => {
   assert.equal(plan("settle", thread("t1", { status: "done" }), NOW, { held: true }).refused, "can't settle: another agent in this tab is blocked");
   assert.equal(plan("settle", thread("t1", { status: "working" }), NOW, { held: true }).refused, "can't settle: another agent in this tab is blocked");
   assert.deepEqual(steps("settle", { settled: true }, undefined, undefined, true), [unsettle], "bringing one back is not held");
+  assert.equal(upkeep(thread("t1", { queued: true, status: "done" }), NOW, { held: true }), null, "a queued settle waits for it");
+  assert.deepEqual(upkeep(thread("t1", { queued: true, status: "blocked" }), NOW, { held: true }).steps, [label("triage.settle=")]);
   assert.deepEqual(steps("snooze", {}, NOW + HOUR, undefined, true),
     [label(`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=", "triage.settle=")], "snoozed, its tab stays for the other");
 });
@@ -263,6 +265,8 @@ test("undo puts back what the key changed, once, and leaves what has changed sin
   const woken = undoOf("snooze", { settled: true, until: NOW + HOUR });
   assert.deepEqual(restore(woken, thread("t1")), [label(`triage.until=${NOW + HOUR}`), settle]);
   assert.deepEqual(restore(woken, thread("t1", { changed: 1 })), [], "it has done something new: not parked again");
+  assert.deepEqual(restore(woken, thread("t1"), { held: true }), [label(`triage.until=${NOW + HOUR}`)],
+    "another agent in its tab is asking: snoozed again, the tab left out");
   const pin = undoOf("pin");
   assert.deepEqual(restore(pin, thread("t1", { pinned: true, settled: true, until: NOW + HOUR })), [unpin],
     "a snooze added since stays");

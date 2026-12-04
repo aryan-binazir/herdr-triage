@@ -142,11 +142,14 @@ export function plan(verb, thread, now, { until, on, held = false } = {}) {
 // What keeping a thread's state true takes right now, with no key pressed; null for nothing.
 // `on` is the agent whose terminal holds the keyboard and `tab` its tab (none while the list
 // holds it), `wasTab` the tab that held it the time before. `awake`: another agent in the
-// thread's tab holds it out (`holdsTab`).
-export function upkeep(thread, now, { on = null, tab = null, wasTab = null, awake = false } = {}) {
+// thread's tab holds it out (`holdsTab`); `held`: one is asking.
+export function upkeep(thread, now, { on = null, tab = null, wasTab = null, awake = false, held = false } = {}) {
   const { tab: turn, label, settleNow } = tools(thread);
   if (thread.queued && thread.status !== "working") {
-    return { steps: thread.status === "blocked" ? [label("triage.settle=")] : settleNow };
+    if (thread.status === "blocked") return { steps: [label("triage.settle=")] };
+    // A queued settle waits for an agent asking in its tab.
+    if (held) return null;
+    return { steps: settleNow };
   }
   const wants = asking(thread, now);
   if (wants && thread.settled) return { steps: [...(thread.until != null ? [label("triage.until=")] : []), turn("tab.unsettle")] };
@@ -207,8 +210,9 @@ export function outcome(thread, steps) {
 
 // Undo: back to `before`, the thread as it stood before a key, where it still stands as the
 // key left it (`after`): what has changed since is not this key's to take back. A thread
-// that has done something new since is not parked again, nor marked read or queued.
-export function restore({ before, after, at }, thread) {
+// that has done something new since is not parked again, nor marked read or queued, and a
+// tab is not put away again while another agent in it is asking (`held`).
+export function restore({ before, after, at }, thread, { held = false } = {}) {
   const { tab, label, pin } = tools(thread);
   const now = snapshot(thread);
   const moved = thread.changed > at;
@@ -223,7 +227,7 @@ export function restore({ before, after, at }, thread) {
   return [
     ...(mine("pinned") ? [pin(before.pinned)] : []),
     ...(pairs.length ? [label(...pairs)] : []),
-    ...(park && mine("settled") ? [tab(before.settled ? "tab.settle" : "tab.unsettle")] : []),
+    ...(park && mine("settled") && !(before.settled && held) ? [tab(before.settled ? "tab.settle" : "tab.unsettle")] : []),
   ];
 }
 

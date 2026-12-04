@@ -63,12 +63,21 @@ test("if the new mod cannot be put in place, the one that was there is back", ()
   mkdirSync(join(home, "mods/triage"), { recursive: true });
   writeFileSync(join(home, "mods/triage/main.js"), "// the one that works");
   writeFileSync(join(root, "bin/mv"), `#!/bin/sh
-case "$1 $2" in */triage" "*/mods/triage) echo "mv: no space left" >&2; exit 1 ;; esac
+case "$2" in */mods/triage) case "$1" in ${"$"}{FAIL:-*/triage.new}) echo "mv: refused" >&2; exit 1 ;; esac ;; esac
 exec /usr/bin/mv "$@"
 `);
   chmodSync(join(root, "bin/mv"), 0o755);
   const done = run();
   assert.equal(done.status, 1);
+  assert.equal(readFileSync(join(home, "mods/triage/main.js"), "utf8"), "// the one that works");
+
+  const stuck = run(undefined, { FAIL: "*" });
+  assert.equal(stuck.status, 1);
+  assert.equal(readFileSync(join(home, "triage.before/main.js"), "utf8"), "// the one that works", "it cannot go back either: kept");
+  assert.match(stuck.stderr, /triage\.before/);
+
+  const next = run();
+  assert.equal(next.status, 1, "the next run puts it back before anything else");
   assert.equal(readFileSync(join(home, "mods/triage/main.js"), "utf8"), "// the one that works");
 });
 

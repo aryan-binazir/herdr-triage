@@ -16,10 +16,14 @@ key=${HERDR_TRIAGE_KEY-alt-a}
 mod=$home/mods/triage
 
 [ -d "$home" ] || { echo "install.sh: no Herdr app folder at $home: start the app once first" >&2; exit 1; }
+# A run that was cut short left the installed mod set aside: it goes back first.
+before=$home/triage.before
+stage=$home/triage.new
+if [ -e "$before" ] && [ ! -e "$mod" ]; then mkdir -p "$home/mods"; mv "$before" "$mod"; fi
 
 here=$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)
 fresh=$(mktemp -d)
-trap 'rm -rf "$fresh"' EXIT
+trap 'rm -rf "$fresh" "$stage"' EXIT
 if [ -f "$here/mods/triage/main.js" ]; then
   cp -R "$here/mods/triage" "$fresh/triage"
 else
@@ -38,14 +42,21 @@ fi
 if [ -L "$mod" ]; then
   echo "install.sh: $mod is a link, left as it is"
 else
+  # Copied beside the mods first, so the swap is two renames, and the mod that was
+  # installed stays in the app's folder until the new one is in its place.
   mkdir -p "$home/mods"
-  [ ! -e "$mod" ] || mv "$mod" "$fresh/before"
-  if ! mv "$fresh/triage" "$mod"; then
-    rm -rf "$mod"
-    [ ! -e "$fresh/before" ] || mv "$fresh/before" "$mod"
-    echo "install.sh: could not put the mod at $mod; what was there is back" >&2
+  rm -rf "$stage" "$before"
+  cp -R "$fresh/triage" "$stage"
+  [ ! -e "$mod" ] || mv "$mod" "$before"
+  if ! mv "$stage" "$mod"; then
+    if [ ! -e "$before" ] || mv "$before" "$mod"; then
+      echo "install.sh: could not put the mod at $mod; what was there is back" >&2
+    else
+      echo "install.sh: could not put the mod at $mod; the one that was there is at $before" >&2
+    fi
     exit 1
   fi
+  rm -rf "$before"
   echo "install.sh: mod installed at $mod"
 fi
 

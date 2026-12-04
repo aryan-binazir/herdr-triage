@@ -50,7 +50,8 @@ folder.
   again, or mark read, a thread whose agent has changed state since.
 - An agent is asking when it is blocked, unless it was snoozed as it stood: a snooze still
   running whose `triage.at` is not before `since`. Settle is refused while another agent
-  in the tab is asking, and a snooze then writes its labels and leaves the tab.
+  in the tab is asking; a snooze then writes its labels and leaves the tab, a queued
+  settle waits, and undo does not put the tab away again.
 - Settle is refused while the agent is blocked, unread while it is working or blocked.
   Settling a working agent sets `triage.settle` and settles it when its turn ends, unless
   that turn ends blocked; so does settling a snoozed agent mid-turn. Settling reads the

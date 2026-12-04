@@ -497,7 +497,8 @@ the app:
 - **It is by tab.** Two agents split in one tab are put away and brought back together. Going
   to either wakes a snooze, and the tab is not put away again while the other needs you.
   While the other is blocked the tab is not put away at all: settle is refused (`can't
-  settle: another agent in this tab is blocked`) and a snooze waits for it.
+  settle: another agent in this tab is blocked`), and a snooze, a queued settle or an undo
+  that would put it away waits for it.
 - **A blocked agent is not left put away**, in whatever way its tab got there, unless you
   snoozed it as it stood; that one comes back when it asks again. Over MCP, `settle` is
   refused and `snooze` leaves the tab out in the same way.
@@ -533,8 +534,12 @@ toolchain), and is the only part that does:
 
 ```sh
 cargo install --locked --git https://github.com/aryan-binazir/herdr-triage
-claude mcp add --scope user herdr -- herdr-triage mcp --app   # or any client's stdio server entry
+claude mcp add --scope user herdr-app -- herdr-triage mcp --app   # or any client's stdio server entry
 ```
+
+Each entry drives one Herdr, whichever one the calling agent is running in: `mcp` the
+terminal Herdr, `mcp --app` the app. `mcp connect` names the plugin's entry `herdr`, so give
+this one another name, as above, to have both; the tools are named the same in each.
 
 `mcp --app` offers the same eight tools over `hc` and `herdr-app`, with the app open, and reads
 and writes the state above, so the list and the server agree. What changes:
