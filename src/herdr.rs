@@ -46,6 +46,14 @@ pub struct Agent {
     pub tokens: std::collections::BTreeMap<String, String>,
 }
 
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+pub struct Process {
+    #[serde(default)]
+    pub argv: Option<Vec<String>>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentSession {
     #[serde(default)]
@@ -291,6 +299,14 @@ impl Herdr {
 
     pub fn tabs(&mut self) -> io::Result<Vec<Tab>> {
         self.list("tab.list", "tabs")
+    }
+
+    pub fn foreground(&mut self, pane_id: &str) -> io::Result<Vec<Process>> {
+        let mut result = self.call("pane.process_info", &json!({"pane_id": pane_id}))?;
+        let processes: Vec<Process> =
+            serde_json::from_value(result["process_info"]["foreground_processes"].take())
+                .map_err(io::Error::other)?;
+        Ok(processes.into_iter().filter(|p| p.argv.is_some()).collect())
     }
 
     /// The text on an agent's terminal, newest last. [`Reach::ScrollBack`] reads past the screen:

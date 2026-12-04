@@ -284,15 +284,16 @@ fn sync_and_next_do_not_depend_on_tabs() {
         [
             "agent.list",
             "workspace.list",
+            "pane.process_info",
             "pane.report_metadata",
             "agent.view.set"
         ]
     );
     assert_eq!(
-        requests[2]["params"]["tokens"],
+        requests[3]["params"]["tokens"],
         json!({"triage_rank": "1", "triage": null})
     );
-    let view = requests[3]["params"].clone();
+    let view = requests[4]["params"].clone();
     assert_eq!(view["label"], "triage");
     herdr.run(&["next"]);
     let requests = std::mem::take(&mut *herdr.requests.lock().unwrap());
@@ -1407,6 +1408,41 @@ fn the_server_keeps_one_connection_waiting_on_a_herdr_that_accepts_none() {
     assert_eq!(threads(), waiting, "each call left another thread waiting");
     drop(stdin);
     server.wait().unwrap();
+}
+
+#[test]
+fn an_mcp_client_reopens_a_thread_with_the_options_its_agent_was_started_with() {
+    let mut codex = agent("w1:p1", "idle", 3);
+    codex["agent"] = json!("codex");
+    codex["agent_session"] = json!({
+        "source": "herdr:codex", "agent": "codex", "kind": "id", "value": "id-1"
+    });
+    codex["started_as"] = json!([
+        "codex",
+        "-m",
+        "gpt",
+        "--sandbox",
+        "workspace-write",
+        "resume",
+        "id-0",
+        "fix it"
+    ]);
+    let herdr = FakeHerdr::start(vec![codex, agent("w1:p2", "idle", 4)]);
+    let thread = "session:codex:id:id-1";
+    let settled = herdr.mcp_tool(
+        "herdr_organize",
+        &json!({"action": "settle", "thread": thread}),
+    );
+    assert_eq!(settled["thread"]["open"], false, "{settled}");
+
+    herdr.mcp_tool(
+        "herdr_organize",
+        &json!({"action": "reopen", "thread": thread}),
+    );
+    assert_eq!(
+        herdr.take("pane.send_input")[0]["text"],
+        "command codex -m gpt --sandbox workspace-write resume id-1"
+    );
 }
 
 #[test]

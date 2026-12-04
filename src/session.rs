@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use serde_json::{Map, Value};
 
-use crate::herdr::{Agent, Herdr, Tab, Workspace};
+use crate::herdr::{Agent, Herdr, Process, Tab, Workspace};
 use crate::picker::{Item, NewAgent};
 use crate::store::Store;
 use crate::triage::{
@@ -528,7 +528,7 @@ impl Session {
                 }
                 None => Ok(()),
             }
-            .and_then(|()| herdr.run_command(&pane, &shell_command(launch.argv)));
+            .and_then(|()| herdr.run_command(&pane, &shell_command(&state.reopen_command(plan))));
             if let Err(error) = launched {
                 let _ = herdr.close_pane(&pane);
                 return Err(error);
@@ -580,7 +580,16 @@ fn sync_locked<R>(
         Ok(view) => view,
         Err(error) => return (Reconciled::default(), Err(error)),
     };
-    let observed: Vec<Observed> = agents.iter().map(|a| observe(a, &workspaces)).collect();
+    let mut observed: Vec<Observed> = agents.iter().map(|a| observe(a, &workspaces)).collect();
+    for agent in &mut observed {
+        if state.wants_launch_argv(agent, &generation) {
+            agent.launch_argv = launch_argv(held.herdr, agent);
+        }
+    }
+    if held.herdr.server_generation() != generation {
+        let restarted = io::Error::other("herdr restarted while it was being read");
+        return (Reconciled::default(), Err(restarted));
+    }
     let now = held.now();
     let reconciled = state.reconcile(&generation, &observed, now);
     let edited = edit(state, &observed, now);
@@ -661,7 +670,27 @@ fn observe(agent: &Agent, workspaces: &[Workspace]) -> Observed {
                 value: s.value.clone(),
             }),
         },
+        launch_argv: None,
     }
+}
+
+fn launch_argv(herdr: &mut Herdr, agent: &Observed) -> Option<Vec<String>> {
+    let program = agent.thread.agent.as_deref()?;
+    let runs_it = |process: &Process| {
+        let started = process.argv.as_ref().and_then(|argv| argv.first());
+        started.is_some_and(|path| Path::new(path).file_name() == Some(program.as_ref()))
+    };
+    let mut foreground = herdr.foreground(&agent.pane_id).ok()?;
+    foreground.retain(runs_it);
+    foreground.dedup();
+    let [process] = &foreground[..] else {
+        return None;
+    };
+    let elsewhere = process.cwd.is_some() && process.cwd != agent.thread.cwd;
+    let typed_as_is = |word: &String| !word.contains(|c: char| c == '\\' || c.is_control());
+    let options = triage::launch_options(program, process.argv.as_ref()?)
+        .filter(|options| !elsewhere && options.iter().all(typed_as_is));
+    Some(options.unwrap_or_default())
 }
 
 fn publish(herdr: &mut Herdr, agents: &[Agent], rows: &[Row], now: i64) -> io::Result<()> {
@@ -912,8 +941,14 @@ mod tests {
         let read = [list, "workspace.list"];
 
         session.view().unwrap();
-        let first_view = [&read[..], &["tab.list", report, report, report, view_set]].concat();
-        assert_eq!(methods(&fake), first_view);
+        let started_as = "pane.process_info";
+        let first_sight = [started_as, started_as, started_as, report, report, report];
+        let first_view = [&read[..], &["tab.list"], &first_sight[..], &[view_set]].concat();
+        assert_eq!(
+            methods(&fake),
+            first_view,
+            "how each agent was started is read once"
+        );
 
         assert_eq!(session.act(KEY, Action::ToggleSettle).unwrap(), done(KEY));
         let confirm = ["workspace.list", list, "pane.close"];
@@ -1135,6 +1170,117 @@ mod tests {
             1,
             "a pending tab Herdr can no longer focus is launched again"
         );
+    }
+
+    fn started_as(fake: &FakeHerdr, pane: &str, argv: &[&str]) {
+        let mut agents = fake.agents.lock().unwrap();
+        let agent = agents.iter_mut().find(|a| a["pane_id"] == pane).unwrap();
+        agent["started_as"] = json!(argv);
+    }
+
+    fn resumed_with(fake: &FakeHerdr, session: &mut Session, key: &str) -> String {
+        session.act(key, Action::ToggleSettle).unwrap();
+        store(fake)
+            .transact(|state| state.records.get_mut(key).unwrap().live = false)
+            .unwrap();
+        assert_eq!(session.act(key, Action::Reopen).unwrap(), Outcome::Reopened);
+        let sent = fake.take("pane.send_input");
+        sent[0]["text"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn a_reopened_thread_keeps_the_options_its_agent_was_started_with() {
+        let fake = two_resumable_agents();
+        let started = ["/opt/my tools/claude", "--model", "opus", "--effort=high"];
+        started_as(&fake, "w1:p1", &[&started[..], &["fix the login"]].concat());
+        let (mut session, _) = connect(&fake);
+
+        assert_eq!(
+            resumed_with(&fake, &mut session, KEY),
+            "'/opt/my tools/claude' --model opus --effort=high --resume id-w1:p1"
+        );
+        let kept = store(&fake).transact(|state| state.records[KEY].launch_argv.clone());
+        assert_eq!(
+            kept.unwrap().unwrap(),
+            started,
+            "the prompt is never stored"
+        );
+    }
+
+    #[test]
+    fn a_thread_reopens_as_it_always_has_when_its_options_cannot_all_be_kept() {
+        let fake = two_resumable_agents();
+        started_as(
+            &fake,
+            "w1:p1",
+            &["claude", "--model", "opus", "--add-dir", "/a"],
+        );
+        let (mut session, _) = connect(&fake);
+        let resumed = resumed_with(&fake, &mut session, KEY);
+        assert_eq!(resumed, "claude --resume id-w1:p1", "an option not carried");
+
+        let fake = two_resumable_agents();
+        started_as(&fake, "w1:p1", &["vim", "--model", "opus"]);
+        let (mut session, _) = connect(&fake);
+        let resumed = resumed_with(&fake, &mut session, KEY);
+        assert_eq!(
+            resumed, "claude --resume id-w1:p1",
+            "not the agent's process"
+        );
+
+        let fake = two_resumable_agents();
+        started_as(&fake, "w1:p1", &["claude", "--model", "opus"]);
+        fake.agents.lock().unwrap()[0]["foreground"] = json!([["claude", "--model", "sonnet"]]);
+        let (mut session, _) = connect(&fake);
+        let resumed = resumed_with(&fake, &mut session, KEY);
+        assert_eq!(resumed, "claude --resume id-w1:p1", "two it could be");
+
+        let fake = two_resumable_agents();
+        started_as(&fake, "w1:p1", &["claude", "--settings", "s.json"]);
+        fake.agents.lock().unwrap()[0]["started_in"] = json!("/elsewhere");
+        let (mut session, _) = connect(&fake);
+        let resumed = resumed_with(&fake, &mut session, KEY);
+        assert_eq!(resumed, "claude --resume id-w1:p1", "started elsewhere");
+
+        let fake = two_resumable_agents();
+        started_as(&fake, "w1:p1", &["claude", "--settings", r"a\b"]);
+        let (mut session, _) = connect(&fake);
+        let resumed = resumed_with(&fake, &mut session, KEY);
+        assert_eq!(resumed, "claude --resume id-w1:p1", "not typed as is");
+
+        let fake = opencode_and_claude();
+        started_as(&fake, "w1:p1", &["opencode", "--model", "opus"]);
+        let (mut session, _) = connect(&fake);
+        let resumed = resumed_with(&fake, &mut session, "session:opencode:id:ses_original");
+        assert_eq!(
+            resumed, "opencode --session ses_original",
+            "another harness"
+        );
+        let asked = fake.take("pane.process_info");
+        assert_eq!(asked, [json!({"pane_id": "w1:p2"})], "only of the claude");
+    }
+
+    #[test]
+    fn how_an_agent_was_started_is_asked_again_until_herdr_says_and_on_its_next_process() {
+        let fake = two_resumable_agents();
+        started_as(&fake, "w1:p1", &["claude", "--model", "opus"]);
+        fake.fail("pane.process_info");
+        let (mut session, _) = connect(&fake);
+        session.sync().unwrap();
+        assert_eq!(fake.take("pane.process_info").len(), 2);
+        *fake.fail_method.lock().unwrap() = None;
+        session.sync().unwrap();
+        session.sync().unwrap();
+        assert_eq!(fake.take("pane.process_info").len(), 2, "then read once");
+
+        let resumed = resumed_with(&fake, &mut session, KEY);
+        assert_eq!(resumed, "command claude --model opus --resume id-w1:p1");
+        let mut back = resumable_agent("w1:p91", "idle", 1);
+        back["agent_session"]["value"] = json!("id-w1:p1");
+        back["started_as"] = json!(["claude", "--model", "sonnet", "--resume", "id-w1:p1"]);
+        fake.agents.lock().unwrap().push(back);
+        let resumed = resumed_with(&fake, &mut session, KEY);
+        assert_eq!(resumed, "command claude --model sonnet --resume id-w1:p1");
     }
 
     fn reopen_overtaken(

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { arrange, asking, attention, display, follow, holdsTab, needsYou, outcome, plan, restore, resumeArgv, reversal, snapshot, snoozeChoices, upkeep, words } from "../mods/triage/triage.js";
 
 const NOW = new Date(2026, 0, 5, 12, 0).getTime();
@@ -341,18 +342,8 @@ test("a closed thread is settled, snoozed, pinned and marked in the store, and r
 });
 
 test("resuming starts the agent again with the options that still apply, then the session", () => {
-  assert.deepEqual(resumeArgv("claude", ["claude", "--permission-mode", "auto", "fix the login"], "s1"),
-    ["claude", "--permission-mode", "auto", "--resume", "s1"], "not the first prompt again");
-  assert.deepEqual(resumeArgv("claude", ["claude", "--resume", "old", "--model=opus"], "s1"), ["claude", "--model=opus", "--resume", "s1"]);
-  assert.deepEqual(resumeArgv("claude", ["claude", "--", "--dangerously-skip-permissions"], "s1"), ["claude", "--resume", "s1"],
-    "words after -- are a prompt, not options");
-  assert.equal(resumeArgv("claude", ["claude", "--disallowedTools", "Bash"], "s1"), null, "an option it can't carry: no resume");
-  assert.equal(resumeArgv("claude", ["claude", "--add-dir", "a", "b"], "s1"), null, "several values");
-  assert.equal(resumeArgv("claude", ["claude", "--permission-mode"], "s1"), null, "an option missing its value");
-  assert.deepEqual(resumeArgv("codex", ["codex", "--no-daemon", "-c", "a=b", "--sandbox", "workspace-write"], "s2"),
-    ["codex", "--no-daemon", "-c", "a=b", "--sandbox", "workspace-write", "resume", "s2"]);
-  assert.equal(resumeArgv("pi", ["pi"], "s3"), null);
-  assert.equal(resumeArgv("claude", ["claude"], null), null);
+  const cases = JSON.parse(readFileSync(new URL("./resume-argv.json", import.meta.url), "utf8"));
+  for (const { why, kind, argv, session, want } of cases) assert.deepEqual(resumeArgv(kind, argv, session), want, why);
 });
 
 test("between the MCP server's commands, upkeep leaves the thread alone or takes the server's next step", () => {

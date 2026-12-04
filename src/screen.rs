@@ -394,6 +394,40 @@ mod tests {
     }
 
     #[test]
+    fn enter_on_a_closed_thread_reopens_it_with_the_options_its_agent_was_started_with() {
+        let key = "session:claude:id:id-p1";
+        let mut closing = fake_herdr::agent("w1:p1", "idle", 3);
+        closing["agent_session"] = json!({
+            "source": "herdr:claude", "agent": "claude", "kind": "id", "value": "id-p1"
+        });
+        closing["started_as"] = json!(["claude", "--permission-mode", "plan", "fix the login"]);
+        let fake = FakeHerdr::start(vec![closing, fake_herdr::agent("w1:p2", "idle", 4)]);
+        let mut screen = screen_on(&fake);
+        fake.agents
+            .lock()
+            .unwrap()
+            .retain(|a| a["pane_id"] != "w1:p1");
+        Store::at(fake.state_dir())
+            .transact(|state| state.records.get_mut(key).unwrap().live = false)
+            .unwrap();
+        let view = screen.session.view();
+        screen.show(view);
+        for _ in 0..screen.picker.rows().len() {
+            if screen.picker.selected().is_some_and(|i| i.row.key == key) {
+                break;
+            }
+            press(&mut screen, 'j');
+        }
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(screen.key(enter), Some(Leave::Close)));
+        assert_eq!(
+            fake.take("pane.send_input")[0]["text"],
+            "command claude --permission-mode plan --resume id-p1"
+        );
+    }
+
+    #[test]
     fn a_failed_read_says_so_and_a_stuck_one_leaves_the_keys_working() {
         let fake = FakeHerdr::start(vec![
             fake_herdr::agent("w1:p1", "idle", 3),
