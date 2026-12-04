@@ -412,8 +412,6 @@ struct Flight {
     unanswered: AtomicBool,
     /// Set, no answer can reach the client any more: a launch that has not begun does not.
     unheard: AtomicBool,
-    /// The call only waits and changes nothing, so the server ends without it.
-    wait: bool,
 }
 
 /// The tool calls still running, by the JSON of their request ids.
@@ -422,15 +420,12 @@ struct Flights(Mutex<BTreeMap<String, Arc<Flight>>>, AtomicBool);
 
 impl Flights {
     /// None when a call with this id is still running.
-    fn begin(&self, id: &Value, wait: bool) -> Option<Arc<Flight>> {
+    fn begin(&self, id: &Value) -> Option<Arc<Flight>> {
         let mut flights = held(&self.0);
         if flights.contains_key(&id.to_string()) {
             return None;
         }
-        let flight = Arc::new(Flight {
-            wait,
-            ..Flight::default()
-        });
+        let flight = Arc::new(Flight::default());
         flights.insert(id.to_string(), Arc::clone(&flight));
         Some(flight)
     }
@@ -449,16 +444,10 @@ impl Flights {
         ended.is_some_and(|flight| !flight.unanswered.load(Ordering::Relaxed))
     }
 
-    /// Tells every wait to stop and returns the ids of those still running.
-    fn stop_waits(&self) -> Vec<Value> {
-        let flights = held(&self.0);
-        for flight in flights.values() {
+    fn stop_waits(&self) {
+        for flight in held(&self.0).values() {
             flight.stop.store(true, Ordering::Relaxed);
         }
-        let waits = flights.iter().filter(|(_, flight)| flight.wait);
-        waits
-            .filter_map(|(id, _)| serde_json::from_str(id).ok())
-            .collect()
     }
 
     /// The client can no longer be answered: waits end, and no request read from here on is
@@ -481,16 +470,16 @@ type Ran = thread::Result<Result<Value, Failure>>;
 /// What the one thread that writes is told.
 enum Out {
     Say(Value),
-    /// The call with this id has ended and so has the work of its thread.
+    /// The call with this id ran in its turn, on the thread every such call runs on.
     Done(Value, Ran),
-    /// The launch with this id was started on this thread of its own.
+    /// The call with this id was started on this thread of its own.
     Began(Value, JoinHandle<Ran>),
-    /// The launch with this id has its result and its thread is about to end.
+    /// The call with this id has its result and its thread is about to end.
     Ended(Value),
 }
 
-/// Writes each reply whole, and a launch's only once its thread is gone, so that a client with
-/// every answer it asked for sees a server with nothing running.
+/// Writes each reply whole, and the reply of a call on a thread of its own only once that thread
+/// is gone, so that a client with every answer it asked for sees a server with nothing running.
 fn write(mut output: impl Write, said: mpsc::Receiver<Out>, flights: &Flights) -> io::Result<()> {
     let mut failed = None;
     let mut say = |reply: Value| {
@@ -535,6 +524,21 @@ fn write(mut output: impl Write, said: mpsc::Receiver<Out>, flights: &Flights) -
 
 type Work = Box<dyn FnOnce() -> Ran + Send>;
 
+/// Runs `work` on a thread of its own and tells the writer of it.
+fn beside(out: &mpsc::Sender<Out>, id: Value, work: Work) {
+    let (ended, of) = (out.clone(), id.clone());
+    let spawned = thread::Builder::new().spawn(move || {
+        let ran = work();
+        let _ = ended.send(Out::Ended(of));
+        ran
+    });
+    // The writer has gone only if it panicked.
+    let _ = out.send(match spawned {
+        Ok(thread) => Out::Began(id, thread),
+        Err(error) => Out::Done(id, Err(Box::new(error))),
+    });
+}
+
 /// Runs the calls that are no waits one after another, in the order they were read. A launch's
 /// turn is its start: it goes on beside the calls after it.
 fn take_turns(
@@ -543,35 +547,18 @@ fn take_turns(
     flights: &Flights,
 ) {
     for (id, run, work) in turns {
-        // The client stopped listening: what has not started is not begun.
-        if flights.hung_up() {
-            flights.end(&id);
-            continue;
+        match run {
+            // The client stopped listening: what has not started is not begun.
+            _ if flights.hung_up() => drop(flights.end(&id)),
+            Run::Launch(_) | Run::AppLaunch(_) => beside(out, id, work),
+            _ => drop(out.send(Out::Done(id, work()))),
         }
-        // The writer has gone only if it panicked.
-        let _ = out.send(match run {
-            Run::Launch(_) | Run::AppLaunch(_) => {
-                let (ended, launch) = (out.clone(), id.clone());
-                let spawned = thread::Builder::new().spawn(move || {
-                    let ran = work();
-                    let _ = ended.send(Out::Ended(launch));
-                    ran
-                });
-                match spawned {
-                    Ok(thread) => Out::Began(id, thread),
-                    Err(error) => Out::Done(id, Err(Box::new(error))),
-                }
-            }
-            _ => Out::Done(id, work()),
-        });
     }
 }
 
 /// Requests are read and routed in order, and tool calls run one after another in that order,
 /// but for the two that take long: a wait runs beside everything from the moment it is read,
-/// and a launch from its turn on, so neither holds up what is sent after it. A launch is always
-/// finished. A wait changes nothing, so one still running when the client hangs up is answered
-/// `cancelled` and left behind.
+/// and a launch from its turn on, so neither holds up what is sent after it.
 pub fn serve(env: Env, input: impl BufRead, output: impl Write + Send) -> io::Result<()> {
     let mut server = Server {
         env,
@@ -580,12 +567,11 @@ pub fn serve(env: Env, input: impl BufRead, output: impl Write + Send) -> io::Re
         launches_by_request_id: Launches::default(),
     };
     let mut client = mem::take(&mut server.client);
-    let (server, flights) = (Arc::new(server), Arc::new(Flights::default()));
+    let (server, flights) = (Arc::new(server), Flights::default());
     let (out, said) = mpsc::channel();
-    let waits_tell = Arc::new(Mutex::new(Some(out.clone())));
     thread::scope(|scope| {
         let writer = scope.spawn(|| write(output, said, &flights));
-        let (in_turn, turns) = mpsc::channel::<(Value, Run, Work)>();
+        let (in_turn, turns) = mpsc::channel();
         let (told, flying) = (out.clone(), &flights);
         scope.spawn(move || take_turns(turns, &told, flying));
         let say = |reply: Value| drop(out.send(Out::Say(reply)));
@@ -624,42 +610,27 @@ pub fn serve(env: Env, input: impl BufRead, output: impl Write + Send) -> io::Re
                         arguments,
                     } => (id, who, run, arguments),
                 };
-                let wait = matches!(run, Run::Wait(_) | Run::AppWait(_));
-                let Some(flight) = flights.begin(&id, wait) else {
+                let Some(flight) = flights.begin(&id) else {
                     refuse(&id, -32600, "a request with this `id` is still in progress");
                     continue;
                 };
                 let server = Arc::clone(&server);
-                let work = move || {
+                let work: Work = Box::new(move || {
                     let run = || server.call(&who, run, arguments, &flight);
                     panic::catch_unwind(AssertUnwindSafe(run))
-                };
-                if !wait {
-                    let _ = in_turn.send((id, run, Box::new(work)));
-                    continue;
-                }
-                let (tell, waited) = (Arc::clone(&waits_tell), id.clone());
-                let spawned = thread::Builder::new().spawn(move || {
-                    let ran = work();
-                    if let Some(out) = held(&tell).as_ref() {
-                        let _ = out.send(Out::Done(waited, ran));
-                    }
                 });
-                if let Err(error) = spawned {
-                    let _ = out.send(Out::Done(id, Err(Box::new(error))));
+                match run {
+                    Run::Wait(_) | Run::AppWait(_) => beside(&out, id, work),
+                    _ => drop(in_turn.send((id, run, work))),
                 }
             }
             Ok(())
         };
         let read = read();
-        // The client hung up, or its requests can no longer be read. Waits are told to stop and
-        // answered here, as nothing more is heard from them; the writer ends once every other
-        // call already read has finished what it started.
-        let unheard = held(&waits_tell).take();
-        for id in flights.stop_waits() {
-            let _ = out.send(Out::Done(id, Ok(Err(ops::cancelled()))));
-        }
-        drop((unheard, in_turn, out));
+        // The client hung up, or its requests can no longer be read: waits end now, and the
+        // writer ends once every call already read has finished what it started.
+        flights.stop_waits();
+        drop((in_turn, out));
         let written = writer
             .join()
             .unwrap_or_else(|panic| panic::resume_unwind(panic));
@@ -1188,24 +1159,6 @@ mod tests {
             1,
             "the one begun was finished"
         );
-    }
-
-    #[test]
-    fn a_wait_cancelled_while_it_looks_the_thread_up_stops_there() {
-        let rig = rig(vec![resumable("w1:p1", "working", 3)], None);
-        rig.fake.hold("agent.list");
-        let mut wire = Wire::open(rig.server.env);
-        wire.call(1, "herdr_wait", &json!({"thread": "w1:p1"}));
-        until("the lookup reach Herdr", || rig.fake.holding() == 1);
-
-        let hung_up = Instant::now();
-        let last = wire.hang_up();
-        assert!(
-            hung_up.elapsed() < Duration::from_secs(1),
-            "{:?}",
-            hung_up.elapsed()
-        );
-        assert_eq!(last[0]["result"]["isError"], true, "{last:?}");
     }
 
     #[test]

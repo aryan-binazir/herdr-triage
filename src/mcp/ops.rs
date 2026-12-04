@@ -135,11 +135,11 @@ impl<'a> Call<'a> {
         })
     }
 
-    /// For a call that changes nothing: it gives up on Herdr, and ends with `cancelled`, once
-    /// `stop` is set.
+    /// For a wait: what it asks Herdr itself, its waiting, is given up on once `stop` is set,
+    /// and it ends with `cancelled`. Its session is left to finish: looking the threads up also
+    /// lands the triage changes that were due, and those are not cut short.
     pub fn stopped_by(mut self, stop: &Arc<AtomicBool>) -> Self {
         self.herdr.stop = Some(Arc::clone(stop));
-        self.session = self.session.stopped_by(Arc::clone(stop));
         self
     }
 
