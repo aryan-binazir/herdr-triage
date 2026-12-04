@@ -331,13 +331,14 @@ fn starting_tools() -> Vec<Tool> {
             description: "Start a new agent thread in a new Git worktree of a project open in Herdr, or of a local Git checkout given by its path (its own workspace), and give it its first message. Leave out harness, model and effort to use the user's defaults. Returns its `thread` id. Next: herdr_wait, then herdr_read.",
             properties: json!({
                 "title": {"type": "string", "description": "A short name for the work. Names the thread, and the branch unless `branch` is given."},
-                "project": {"type": "string", "description": "A project name from herdr_projects, a workspace id or label, or an absolute path inside the repository; a Git checkout with no workspace open gets one. Left out: the project you are running in, when you run inside Herdr."},
+                "project": {"type": "string", "description": "A project name from herdr_projects, a workspace id, the label of a workspace on the repository's own checkout, or an absolute path inside the repository; a Git checkout with no workspace open gets one. Left out: the project you are running in, when you run inside Herdr."},
                 "message": {"type": "string", "description": "The agent's first prompt. Left out, it starts idle."},
                 "harness": {"type": "string", "enum": HARNESSES},
                 "model": {"type": "string", "description": "A model name the harness accepts."},
                 "effort": {"type": "string", "description": "The harness's reasoning effort, such as low, medium or high."},
                 "branch": {"type": "string", "description": "The new worktree's branch. An existing one is checked out as it is, ignoring `base`."},
                 "base": {"type": "string", "description": "The ref the new branch starts from, such as origin/main."},
+                "label": {"type": "string", "description": "The new workspace's name in Herdr. Left out: the branch's name, without the random suffix of one named after the title."},
                 "request_id": {"type": "string", "description": "Any unique string. Repeat it when retrying a launch whose answer you did not get, so it is not started twice. Remembered only until this server restarts: after that, the same id starts a new launch."},
             }),
             required: &["title"],
@@ -471,7 +472,10 @@ impl<'a> Project<'a> {
     }
 
     fn names(&self) -> Vec<&str> {
-        let labels = self.workspaces.iter().map(|w| w.label.as_str());
+        let named_for_a_branch =
+            |w: &Workspace| w.worktree.as_ref().is_some_and(|c| c.is_linked_worktree);
+        let labels = self.workspaces.iter().filter(|w| !named_for_a_branch(w));
+        let labels = labels.map(|w| w.label.as_str());
         std::iter::once(self.name.as_str()).chain(labels).collect()
     }
 
@@ -541,12 +545,8 @@ fn find_project<'a>(
     }
     let named: Vec<usize> = (0..all.len())
         .filter(|&at| {
-            let project = &all[at];
-            project.name.eq_ignore_ascii_case(query)
-                || project
-                    .workspaces
-                    .iter()
-                    .any(|w| w.label.eq_ignore_ascii_case(query))
+            let names = all[at].names();
+            names.iter().any(|name| name.eq_ignore_ascii_case(query))
         })
         .collect();
     match named[..] {
@@ -657,6 +657,7 @@ pub struct LaunchArgs {
     effort: Option<String>,
     branch: Option<String>,
     base: Option<String>,
+    label: Option<String>,
     pub request_id: Option<String>,
 }
 
@@ -670,6 +671,8 @@ impl LaunchArgs {
         if let Some(message) = &args.message {
             typeable(message)?;
         }
+        let label = args.label.as_deref().map(one_line);
+        args.label = label.filter(|label| !label.is_empty());
         Ok(args)
     }
 }
@@ -707,10 +710,13 @@ pub fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done
         .argv()
         .map_err(|error| Failure::new("invalid_arguments", error))?;
     let suffix = suffix()?;
-    let branch = args.branch.clone().unwrap_or_else(|| {
-        let slug = slug(&args.title, 40);
-        format!("{}{slug}-{suffix}", config.worktree.branch_prefix)
-    });
+    let unsuffixed = format!("{}{}", config.worktree.branch_prefix, slug(&args.title, 40));
+    let named = args.label.as_deref().or(args.branch.as_deref());
+    let label = &one_line(named.unwrap_or(&unsuffixed));
+    let branch = args
+        .branch
+        .clone()
+        .unwrap_or_else(|| format!("{unsuffixed}-{suffix}"));
     let checkout = deadline.saturating_duration_since(Instant::now() + RESERVED_AFTER_CHECKOUT);
     if checkout.is_zero() {
         return Err(out_of_time());
@@ -720,6 +726,7 @@ pub fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done
         config,
         &project,
         &branch,
+        label,
         args.base.as_deref(),
         checkout,
     )
@@ -852,13 +859,14 @@ fn open_worktree(
     config: &Config,
     project: &Project,
     branch: &str,
+    label: &str,
     base: Option<&str>,
     checkout: Duration,
 ) -> Result<Opened, Failure> {
     let mut worktree = json!({
         "branch": branch,
         "base": base.or(config.worktree.base.as_deref()),
-        "label": &project.name,
+        "label": label,
         "focus": false,
     });
     match project.worktree_source() {

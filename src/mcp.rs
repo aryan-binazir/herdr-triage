@@ -658,7 +658,7 @@ mod tests {
             rig.worktrees(),
             [
                 json!({"workspace_id": "w1", "branch": "fix-the-login-bug", "base": null,
-                    "label": "acme-api", "focus": false})
+                    "label": "fix-the-login-bug", "focus": false})
             ]
         );
         let start = &rig.fake.take("agent.start")[0];
@@ -707,10 +707,14 @@ mod tests {
             json!({"project": "w2", "title": "t", "harness": "codex",
                    "model": "gpt-5.2", "effort": "high", "branch": "amb/login"}),
         );
-        let worktree = &rig.worktrees()[0];
+        let worktree = &rig.fake.take("worktree.create")[0];
         assert_eq!(
-            (&worktree["branch"], &worktree["base"]),
-            (&json!("amb/login"), &json!("origin/main"))
+            (&worktree["branch"], &worktree["label"], &worktree["base"]),
+            (
+                &json!("amb/login"),
+                &json!("amb/login"),
+                &json!("origin/main")
+            )
         );
         let start = &rig.fake.take("agent.start")[0];
         assert_eq!(start["kind"], "codex");
@@ -732,7 +736,62 @@ mod tests {
             "herdr_launch",
             json!({"project": "notes", "title": "Tidy up"}),
         );
-        assert_eq!(rig.worktrees()[0]["branch"], "agent/tidy-up");
+        let worktree = &rig.worktrees()[0];
+        assert_eq!(
+            (&worktree["branch"], &worktree["label"]),
+            (&json!("agent/tidy-up"), &json!("agent/tidy-up"))
+        );
+    }
+
+    #[test]
+    fn a_launch_given_a_label_names_its_workspace_that_and_leaves_the_branch_alone() {
+        let mut rig = rig(vec![], None);
+        rig.ok(
+            "herdr_launch",
+            json!({"project": "w2", "title": "Login fix", "label": "BBA-123\u{1b}[31m\nlogin"}),
+        );
+        let asked = &rig.fake.take("worktree.create")[0];
+        let branch = asked["branch"].as_str().unwrap();
+        assert!(branch.starts_with("login-fix-"), "{branch}");
+        assert_eq!(
+            asked["label"], "BBA-123 [31m login",
+            "control characters go"
+        );
+
+        rig.ok(
+            "herdr_launch",
+            json!({"project": "w2", "title": "Login fix", "label": " \n "}),
+        );
+        assert_eq!(
+            rig.worktrees()[0]["label"],
+            "login-fix",
+            "a blank label is none"
+        );
+    }
+
+    #[test]
+    fn a_linked_worktrees_label_names_no_project_and_brings_no_projects_settings() {
+        let mut rig = rig(vec![], None);
+        rig.config("projects: {notes: {harness: claude}}\n");
+        rig.fake.workspaces.lock().unwrap().push(
+            json!({"workspace_id": "w4", "label": "notes", "tab_count": 1, "pane_count": 1,
+                   "worktree": {"repo_key": "/src/acme-api/.git", "repo_name": "acme-api",
+                                "repo_root": "/src/acme-api", "checkout_path": "/wt/notes",
+                                "is_linked_worktree": true}}),
+        );
+        rig.ok("herdr_launch", json!({"project": "notes", "title": "t"}));
+        assert_eq!(rig.worktrees()[0]["workspace_id"], "w3");
+        assert_eq!(rig.fake.take("agent.start")[0]["kind"], "claude");
+
+        rig.ok("herdr_launch", json!({"project": "acme-api", "title": "t"}));
+        assert_eq!(rig.fake.take("agent.start")[0]["kind"], "pi");
+
+        rig.ok(
+            "herdr_launch",
+            json!({"project": "notes", "title": "t", "branch": "amb/x\n"}),
+        );
+        let asked = rig.fake.take("worktree.create");
+        assert_eq!(asked.last().unwrap()["label"], "amb/x");
     }
 
     #[test]
@@ -825,7 +884,7 @@ mod tests {
             rig.worktrees(),
             [
                 json!({"cwd": "/src/other-repo", "branch": "elsewhere", "base": null,
-                    "label": "other-repo", "focus": false})
+                    "label": "elsewhere", "focus": false})
             ]
         );
         assert_eq!(
@@ -864,7 +923,7 @@ mod tests {
         assert_eq!(
             rig.worktrees(),
             [json!({"cwd": "/src/acme-api", "branch": "t", "base": null,
-                    "label": "acme-api", "focus": false})]
+                    "label": "t", "focus": false})]
         );
     }
 

@@ -320,7 +320,7 @@ harnesses:
     # effort: medium                # low, medium, high, xhigh, max, as the model allows
     args: []
 
-# Per project (the repository's name, or the workspace's label): override any of the above.
+# Per project (the repository's name, or its own checkout's workspace label): override any of the above.
 projects: {}
 #  acme-api:
 #    harness: codex
@@ -350,10 +350,11 @@ missing that you turned the server off.
   on a new branch named after the title with a short random
   suffix (or on `branch`), starts the agent in the new workspace and types the message. Nothing
   takes your focus. Herdr decides where worktrees go (`~/.herdr/worktrees/<repository>/<branch>`
-  unless you configured it otherwise), and the new workspace is named after the repository, so the
-  picker shows the thread's title beside its project.
-- **The project** can be a workspace id, a repository name or workspace label of a project open in
-  Herdr, or a path inside a repository (Herdr resolves it with Git); a name two projects answer to
+  unless you configured it otherwise). The new workspace is named after the branch, without the
+  random suffix, or `label` when you pass one.
+- **The project** can be a workspace id, the repository name of a project open in Herdr or the
+  label of a workspace on its own checkout (a linked worktree's label names its branch, not a
+  project), or a path inside a repository (Herdr resolves it with Git); a name two projects answer to
   is refused rather than guessed. A path into a local Git checkout with no workspace open works
   too: Herdr opens a workspace for the checkout alongside the new worktree's. Other tools take
   only projects already open.

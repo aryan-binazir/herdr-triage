@@ -47,7 +47,7 @@
           },
           "project": {
             "type": "string",
-            "description": "A project name from herdr_projects, a workspace id or label, or an absolute path inside the repository; a Git checkout with no workspace open gets one. Left out: the project you are running in, when you run inside Herdr."
+            "description": "A project name from herdr_projects, a workspace id, the label of a workspace on the repository's own checkout, or an absolute path inside the repository; a Git checkout with no workspace open gets one. Left out: the project you are running in, when you run inside Herdr."
           },
           "message": {
             "type": "string",
@@ -77,6 +77,10 @@
           "base": {
             "type": "string",
             "description": "The ref the new branch starts from, such as origin/main."
+          },
+          "label": {
+            "type": "string",
+            "description": "The new workspace's name in Herdr. Left out: the branch's name, without the random suffix of one named after the title."
           },
           "request_id": {
             "type": "string",
