@@ -391,7 +391,7 @@ fn thread_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_wait",
             title: "Wait for an agent",
-            description: "Wait until an open thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn. Pass `threads` in place of `thread` to wait on several: it returns when the first stops, with every one at rest by then under `stopped`, each as a wait on it alone answers, and the ids still going under `working`.",
+            description: "Wait until an open thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn. Pass `threads` in place of `thread` to wait on several: it returns when the first stops, with every one at rest by then under `stopped`, each as a wait on it alone answers (one closed or no longer listed says so in its `next`), and the ids still going under `working`.",
             properties: json!({
                 "thread": thread,
                 "threads": wait_threads(),
@@ -1083,8 +1083,13 @@ impl WaitArgs {
             threads: Option<Vec<String>>,
             timeout_ms: Option<u64>,
         }
-        let args: Args = decode(arguments)?;
         let refused = |why: &str| Err(Failure::new("invalid_arguments", why));
+        if arguments["thread"].is_null() && arguments.get("thread").is_some()
+            || arguments["threads"].is_null() && arguments.get("threads").is_some()
+        {
+            return refused("`thread` and `threads` take an id and a list of ids, not null");
+        }
+        let args: Args = decode(arguments)?;
         let awaited = match (args.thread, args.threads) {
             (Some(thread), None) => Awaited::One(thread),
             (None, Some(threads)) if threads.is_empty() => return refused("`threads` is empty"),
@@ -1139,7 +1144,7 @@ fn at_rest(status: Status) -> bool {
 }
 
 /// Herdr waits on one agent at a time, so several are watched in its one list of them all. A
-/// stop seen there only ends the watch: the answer is read off one view of the session.
+/// stop seen there ends the watch, and one view of the session then says how each thread stands.
 fn wait_for_first(call: &mut Call, ids: &[String], timeout_ms: u64) -> Done {
     let until = Instant::now() + Duration::from_millis(timeout_ms);
     let mut threads = call.threads()?;
@@ -1152,6 +1157,7 @@ fn wait_for_first(call: &mut Call, ids: &[String], timeout_ms: u64) -> Done {
             awaited.push((terminal.to_owned(), row.key.clone()));
         }
     }
+    let mut seen_at_rest: Vec<(String, Status)> = Vec::new();
     loop {
         let expired = Instant::now() >= until;
         let (mut stopped, mut working) = (Vec::new(), Vec::new());
@@ -1165,39 +1171,52 @@ fn wait_for_first(call: &mut Call, ids: &[String], timeout_ms: u64) -> Done {
                     .find(|i| !i.row.live() && i.row.goes_by(key))
             };
             let Some(item) = named.or_else(kept) else {
-                stopped.push(stopped_thread(json!({"thread": key, "open": false}), GONE));
+                // Another pane of its session may answer to the key now.
+                let taken = threads.items.iter().any(|i| i.row.goes_by(key));
+                let id = if taken { terminal } else { key };
+                stopped.push(stopped_thread(json!({"thread": id, "open": false}), GONE));
                 continue;
             };
             let row = &item.row;
-            if row.live() && !at_rest(row.status) {
+            // At work again since the list that showed it at rest: that stop is still told.
+            let seen = seen_at_rest.iter().find(|(seen, _)| seen == terminal);
+            let status = match seen {
+                Some((_, seen)) if row.live() && !at_rest(row.status) => *seen,
+                _ => row.status,
+            };
+            if row.live() && !at_rest(status) {
                 working.push(threads.id(item).to_owned());
                 continue;
             }
             let next = if row.live() {
-                after_wait(false, row.status == Status::Blocked)
+                after_wait(false, status == Status::Blocked)
             } else {
                 CLOSED
             };
             let mut entry = stopped_thread(threads.describe(item), next);
             entry["thread"] = threads.id(item).into();
+            if status != row.status {
+                entry["state"] = serde_json::to_value(status).unwrap_or_default();
+            }
             stopped.push(entry);
         }
         if expired || !stopped.is_empty() {
             return Ok(waited_for_several(&stopped, &working));
         }
-        loop {
+        seen_at_rest.clear();
+        while seen_at_rest.is_empty() {
             let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            thread::sleep(POLL.min(left));
+            if Instant::now() >= until {
                 break;
             }
-            thread::sleep(POLL.min(left));
             let agents = call.herdr.agents().map_err(|error| call.late(error))?;
-            let going = |(terminal, _): &(String, String)| {
-                let agent = agents.iter().find(|a| a.terminal_key() == *terminal);
-                agent.is_some_and(|agent| !at_rest(agent.agent_status))
-            };
-            if !awaited.iter().all(going) {
-                break;
+            for (terminal, _) in &awaited {
+                match agents.iter().find(|a| a.terminal_key() == *terminal) {
+                    Some(agent) if !at_rest(agent.agent_status) => {}
+                    Some(agent) => seen_at_rest.push((terminal.clone(), agent.agent_status)),
+                    None => seen_at_rest.push((terminal.clone(), Status::Unknown)),
+                }
             }
         }
         threads = call.threads()?;

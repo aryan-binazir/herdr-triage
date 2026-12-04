@@ -781,7 +781,7 @@ fn thread_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_wait",
             title: "Wait for an agent",
-            description: "Wait until a thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn. Pass `threads` in place of `thread` to wait on several: it returns when the first stops, with every one at rest by then under `stopped`, each as a wait on it alone answers, and the ids still going under `working`.",
+            description: "Wait until a thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn. Pass `threads` in place of `thread` to wait on several: it returns when the first stops, with every one at rest by then under `stopped`, each as a wait on it alone answers (one no longer listed says so in its `next`), and the ids still going under `working`.",
             properties: json!({
                 "thread": thread,
                 "threads": wait_threads(),
@@ -1360,7 +1360,9 @@ fn wait_for_first(call: &Call, named: Vec<String>, timeout_ms: u64) -> Done {
         let left = until.saturating_duration_since(Instant::now());
         if stopped.is_empty() && !left.is_zero() {
             thread::sleep(WAIT_POLL.min(left));
-            listing = call.listing()?;
+            if Instant::now() < until {
+                listing = call.listing()?;
+            }
             continue;
         }
         let mut entries = Vec::new();
@@ -2873,6 +2875,8 @@ exit 0
         let too_many: Vec<String> = (0..21).map(|n| format!("t{n}")).collect();
         for arguments in [
             json!({"thread": "t1", "threads": ["t2"]}),
+            json!({"thread": null, "threads": ["t2"]}),
+            json!({"thread": "t1", "threads": null}),
             json!({}),
             json!({"threads": []}),
             json!({"threads": too_many}),

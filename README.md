@@ -413,8 +413,8 @@ missing that you turned the server off.
   is yours to answer), and the ids still going under `working`; an id no thread answers to is
   refused before any waiting. A thread whose pane is closed counts as stopped and is told to
   reopen (alone, it is refused as `thread_closed`); one that is no longer listed at all, its pane
-  gone with nothing kept, comes back as just its id with `open: false`. A thread at work again
-  by the time the answer is read is waited on still. Herdr waits on one agent at a time, so the server asks it for its list of agents five
+  gone with nothing kept, comes back as just its id with `open: false`. A stop is told even when
+  the thread is at work again by the time the answer is read. Herdr waits on one agent at a time, so the server asks it for its list of agents five
   times a second, once however many threads are named.
 - A retried launch with the same `request_id` returns the first launch instead of starting a
   second, for as long as the server process lives.

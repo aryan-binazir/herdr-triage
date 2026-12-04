@@ -1492,10 +1492,20 @@ mod tests {
 
         let again = rig.ok("herdr_wait", json!({"threads": [working], "timeout_ms": 5}));
         assert_eq!(again["timed_out"], true, "the one still working: {again}");
+
+        rig.fake.agents.lock().unwrap()[0]["agent_status"] = json!("working");
+        rig.threads();
+        rig.fake.on("agent.list", |agents| {
+            agents.retain(|agent| agent["pane_id"] != "w1:p1");
+        });
+        let waited = rig.ok("herdr_wait", json!({"threads": ["w1:p1", "w1:p2"]}));
+        let (gone, working) = (&waited["stopped"][0], ids(&waited["working"])[0]);
+        assert_eq!(gone["open"], false);
+        assert_ne!(gone["thread"], working, "{waited}");
     }
 
     #[test]
-    fn a_thread_that_takes_up_work_again_before_the_answer_is_read_is_waited_on_still() {
+    fn a_stop_the_poll_saw_is_told_though_the_thread_is_at_work_again_when_read() {
         let mut rig = three_working();
         let one_view = listings_of_one_view(&mut rig);
         let mut listed = 0;
@@ -1509,15 +1519,12 @@ mod tests {
             };
             agents[0]["agent_status"] = json!(status);
         });
-        let waited = rig.ok(
-            "herdr_wait",
-            json!({"threads": ["w1:p1", "w1:p2"], "timeout_ms": 700}),
-        );
-        assert_eq!(
-            (&waited["timed_out"], &waited["stopped"]),
-            (&json!(true), &json!([]))
-        );
-        assert_eq!(ids(&waited["working"]), [key("w1:p1"), key("w1:p2")]);
+        let waited = rig.ok("herdr_wait", json!({"threads": ["w1:p1", "w1:p2"]}));
+        assert_eq!(ids(&waited["stopped"]), [key("w1:p1")]);
+        let stopped = &waited["stopped"][0];
+        assert_eq!(stopped["state"], "blocked");
+        assert!(stopped["next"].as_str().unwrap().contains("ask the user"));
+        assert_eq!(ids(&waited["working"]), [key("w1:p2")]);
     }
 
     #[test]
@@ -1531,6 +1538,8 @@ mod tests {
         let too_many: Vec<String> = (0..21).map(|n| format!("w1:p{n}")).collect();
         for arguments in [
             json!({"thread": "w1:p1", "threads": ["w1:p2"]}),
+            json!({"thread": null, "threads": ["w1:p2"]}),
+            json!({"thread": "w1:p1", "threads": null}),
             json!({}),
             json!({"threads": []}),
             json!({"threads": too_many}),
