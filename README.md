@@ -430,10 +430,12 @@ missing that you turned the server off.
 - **A wait or a launch holds up nothing else**: the other calls are answered in the order they
   were sent while it runs, and its own answer comes when it is done. Launches run one at a
   time. A client that cancels a call (`notifications/cancelled`, as on Esc) ends a wait within
-  a second and gets no answer to it. Anything else it cancels is finished rather than left
-  half done, its answer dropped; a cancelled launch is still there for a retry with the same
-  `request_id`. When the client hangs up, waits end and the server exits once the other calls
-  have finished.
+  a second and gets no answer to it. A wait caught looking its thread up finishes that first,
+  since the lookup also lands the triage changes that were due: with Herdr slow to answer that
+  takes a few seconds more. Anything else it cancels is finished rather than left half done,
+  its answer dropped; a cancelled launch is still there for a retry with the same
+  `request_id`. When the client hangs up, waits end `cancelled` and the server exits once the
+  other calls have finished.
 - A retried launch with the same `request_id` returns the first launch instead of starting a
   second, for as long as the server process lives, and waits for that launch when it is still
   under way.

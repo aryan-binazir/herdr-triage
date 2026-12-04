@@ -178,6 +178,13 @@ impl FakeHerdr {
         self.held.lock().unwrap().len()
     }
 
+    /// Answers what is held and goes on holding `method` instead.
+    #[allow(dead_code, reason = "only the unit tests hold a request open")]
+    pub fn release_to_hold(&self, method: &str) {
+        self.release();
+        self.hold(method);
+    }
+
     #[allow(dead_code, reason = "only the unit tests hold a request open")]
     pub fn release(&self) {
         *self.held_method.lock().unwrap() = None;

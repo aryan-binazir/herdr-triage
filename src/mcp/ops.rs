@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -118,7 +118,32 @@ struct Caller {
 
 impl<'a> Call<'a> {
     pub fn open(env: &'a Env, client: &'a str, config: &'a Config) -> Result<Self, Failure> {
-        let herdr = Herdr::at(&env.socket).map_err(|error| {
+        Self::opened(env, client, config, Herdr::at(&env.socket))
+    }
+
+    /// For a wait: reaching Herdr, what it asks Herdr itself and its waiting are given up on
+    /// once `stop` is set, and it ends with `cancelled`. Its session is left to finish: looking
+    /// the threads up also lands the triage changes that were due, and those are not cut short.
+    pub fn open_unless(
+        env: &'a Env,
+        client: &'a str,
+        config: &'a Config,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<Self, Failure> {
+        let herdr = Herdr::at_unless(&env.socket, stop);
+        if stop.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        Self::opened(env, client, config, herdr)
+    }
+
+    fn opened(
+        env: &'a Env,
+        client: &'a str,
+        config: &'a Config,
+        herdr: io::Result<Herdr>,
+    ) -> Result<Self, Failure> {
+        let herdr = herdr.map_err(|error| {
             let at = env.socket.display();
             Failure::new(
                 "herdr_unavailable",
@@ -133,14 +158,6 @@ impl<'a> Call<'a> {
             session: (env.session)()?.for_tool_caller(env.caller_pane.clone()),
             caller: None,
         })
-    }
-
-    /// For a wait: what it asks Herdr itself, its waiting, is given up on once `stop` is set,
-    /// and it ends with `cancelled`. Its session is left to finish: looking the threads up also
-    /// lands the triage changes that were due, and those are not cut short.
-    pub fn stopped_by(mut self, stop: &Arc<AtomicBool>) -> Self {
-        self.herdr.stop = Some(Arc::clone(stop));
-        self
     }
 
     fn request(

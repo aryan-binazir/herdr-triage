@@ -200,12 +200,21 @@ impl Herdr {
     }
 
     pub fn at(path: &Path) -> io::Result<Self> {
-        connect(path, TIMEOUT, None)?;
+        Self::reached(path, None)
+    }
+
+    /// As `at`, but reaching Herdr and everything asked of it are given up on once `stop` is set.
+    pub fn at_unless(path: &Path, stop: &Arc<AtomicBool>) -> io::Result<Self> {
+        Self::reached(path, Some(Arc::clone(stop)))
+    }
+
+    fn reached(path: &Path, stop: Option<Arc<AtomicBool>>) -> io::Result<Self> {
+        connect(path, TIMEOUT, stop.as_deref())?;
         Ok(Self {
             path: path.to_owned(),
             next_id: 0,
             deadline: None,
-            stop: None,
+            stop,
         })
     }
 

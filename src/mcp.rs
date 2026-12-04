@@ -237,14 +237,14 @@ impl Server {
         let (env, launched) = (&self.env, &self.launches_by_request_id);
         match run {
             Run::Plain(run) => run(&mut Call::open(env, who, &config)?, arguments),
-            Run::Wait(run) => run(
-                &mut Call::open(env, who, &config)?.stopped_by(&flight.stop),
-                arguments,
+            Run::Wait(run) => flight.unless_stopped(
+                Call::open_unless(env, who, &config, &flight.stop)
+                    .and_then(|mut call| run(&mut call, arguments)),
             ),
             Run::App(run) => run(&app::Call::open(env, who, &config)?, arguments),
-            Run::AppWait(run) => run(
-                &app::Call::open(env, who, &config)?.stopped_by(&flight.stop),
-                arguments,
+            Run::AppWait(run) => flight.unless_stopped(
+                app::Call::open(env, who, &config)
+                    .and_then(|call| run(&call.stopped_by(&flight.stop), arguments)),
             ),
             Run::Launch(run) => launch_once(launched, arguments, &flight.unheard, |args| {
                 Call::open(env, who, &config)
@@ -412,6 +412,16 @@ struct Flight {
     unanswered: AtomicBool,
     /// Set, no answer can reach the client any more: a launch that has not begun does not.
     unheard: AtomicBool,
+}
+
+impl Flight {
+    /// A wait told to stop ends `cancelled`, whatever it had come to by the time it noticed.
+    fn unless_stopped(&self, waited: Result<Value, Failure>) -> Result<Value, Failure> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(ops::cancelled());
+        }
+        waited
+    }
 }
 
 /// The tool calls still running, by the JSON of their request ids.
@@ -1006,6 +1016,28 @@ mod tests {
         );
         let ended = |reply: &Value| content(reply)["error"]["code"] == "cancelled";
         assert_eq!((last.len(), last.iter().all(ended)), (2, true), "{last:?}");
+    }
+
+    #[test]
+    fn a_wait_that_comes_to_its_answer_after_the_client_hung_up_ends_cancelled() {
+        let rig = rig(vec![resumable("w1:p1", "idle", 3)], None);
+        rig.fake.hold("agent.wait");
+        let mut wire = Wire::open(rig.server.env);
+        wire.call(1, "herdr_wait", &json!({"thread": "w1:p1"}));
+        until("the wait reaches Herdr", || rig.fake.holding() == 1);
+        rig.fake.release_to_hold("agent.list");
+        until("the wait looks up where its thread stopped", || {
+            rig.fake.holding() == 1
+        });
+
+        let last = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(500));
+                rig.fake.release();
+            });
+            wire.hang_up()
+        });
+        assert_eq!(content(&last[0])["error"]["code"], "cancelled", "{last:?}");
     }
 
     #[test]
