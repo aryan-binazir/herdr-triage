@@ -16,14 +16,22 @@ key=${HERDR_TRIAGE_KEY-alt-a}
 mod=$home/mods/triage
 
 [ -d "$home" ] || { echo "install.sh: no Herdr app folder at $home: start the app once first" >&2; exit 1; }
-# A run that was cut short left the installed mod set aside: it goes back first.
-before=$home/triage.before
-stage=$home/triage.new
-if [ -e "$before" ] && [ ! -e "$mod" ]; then mkdir -p "$home/mods"; mv "$before" "$mod"; fi
-
 here=$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)
 fresh=$(mktemp -d)
-trap 'rm -rf "$fresh" "$stage"' EXIT
+trap 'rm -rf "$fresh"' EXIT
+# One install at a time. This folder is the lock and the one place this run stages in;
+# `before` is where the installed mod waits while the new one goes in.
+work=$home/triage.install
+before=$home/triage.before
+if ! mkdir "$work" 2>/dev/null; then
+  echo "install.sh: another install is running, or one was killed: if none is, remove $work and run this again" >&2
+  exit 1
+fi
+trap 'rm -rf "$fresh" "$work"' EXIT
+trap 'exit 130' HUP INT TERM
+# A run that was cut short left the installed mod set aside: it goes back first.
+if [ -e "$before" ] && [ ! -e "$mod" ] && [ ! -L "$mod" ]; then mkdir -p "$home/mods"; mv "$before" "$mod"; fi
+
 if [ -f "$here/mods/triage/main.js" ]; then
   cp -R "$here/mods/triage" "$fresh/triage"
 else
@@ -41,22 +49,27 @@ fi
 
 if [ -L "$mod" ]; then
   echo "install.sh: $mod is a link, left as it is"
+elif [ -e "$before" ]; then
+  echo "install.sh: $before holds a mod an earlier run set aside, and one is installed too: move or delete $before, then run this again" >&2
+  exit 1
 else
-  # Copied beside the mods first, so the swap is two renames, and the mod that was
-  # installed stays in the app's folder until the new one is in its place.
+  # Staged in the app's folder first, so the swap is two renames, and nothing is deleted
+  # but what this run made.
   mkdir -p "$home/mods"
-  rm -rf "$stage" "$before"
-  cp -R "$fresh/triage" "$stage"
-  [ ! -e "$mod" ] || mv "$mod" "$before"
-  if ! mv "$stage" "$mod"; then
-    if [ ! -e "$before" ] || mv "$before" "$mod"; then
+  cp -R "$fresh/triage" "$work/new"
+  had=
+  [ ! -e "$mod" ] || { mv "$mod" "$before"; had=1; }
+  if ! mv "$work/new" "$mod"; then
+    if [ -z "$had" ]; then
+      echo "install.sh: could not put the mod at $mod" >&2
+    elif mv "$before" "$mod"; then
       echo "install.sh: could not put the mod at $mod; what was there is back" >&2
     else
       echo "install.sh: could not put the mod at $mod; the one that was there is at $before" >&2
     fi
     exit 1
   fi
-  rm -rf "$before"
+  [ -z "$had" ] || rm -rf "$before"
   echo "install.sh: mod installed at $mod"
 fi
 

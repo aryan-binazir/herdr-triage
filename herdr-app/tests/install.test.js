@@ -63,7 +63,7 @@ test("if the new mod cannot be put in place, the one that was there is back", ()
   mkdirSync(join(home, "mods/triage"), { recursive: true });
   writeFileSync(join(home, "mods/triage/main.js"), "// the one that works");
   writeFileSync(join(root, "bin/mv"), `#!/bin/sh
-case "$2" in */mods/triage) case "$1" in ${"$"}{FAIL:-*/triage.new}) echo "mv: refused" >&2; exit 1 ;; esac ;; esac
+case "$2" in */mods/triage) case "$1" in ${"$"}{FAIL:-*/triage.install/new}) echo "mv: refused" >&2; exit 1 ;; esac ;; esac
 exec /usr/bin/mv "$@"
 `);
   chmodSync(join(root, "bin/mv"), 0o755);
@@ -79,6 +79,29 @@ exec /usr/bin/mv "$@"
   const next = run();
   assert.equal(next.status, 1, "the next run puts it back before anything else");
   assert.equal(readFileSync(join(home, "mods/triage/main.js"), "utf8"), "// the one that works");
+});
+
+test("it deletes nothing it did not make: an earlier backup, or another install's work", () => {
+  const { home, run } = rig();
+  mkdirSync(join(home, "mods/triage"), { recursive: true });
+  writeFileSync(join(home, "mods/triage/main.js"), "// installed");
+  mkdirSync(join(home, "triage.before"));
+  writeFileSync(join(home, "triage.before/main.js"), "// set aside earlier");
+  const kept = run();
+  assert.equal(kept.status, 1);
+  assert.match(kept.stderr, /triage\.before/);
+  assert.equal(readFileSync(join(home, "triage.before/main.js"), "utf8"), "// set aside earlier");
+  assert.equal(readFileSync(join(home, "mods/triage/main.js"), "utf8"), "// installed");
+  assert.ok(!existsSync(join(home, "triage.install")), "its own lock is gone");
+
+  const other = rig();
+  mkdirSync(join(other.home, "triage.install/new"), { recursive: true });
+  writeFileSync(join(other.home, "triage.install/new/main.js"), "// another run's");
+  const busy = other.run();
+  assert.equal(busy.status, 1);
+  assert.match(busy.stderr, /another install/);
+  assert.equal(readFileSync(join(other.home, "triage.install/new/main.js"), "utf8"), "// another run's");
+  assert.ok(!existsSync(join(other.home, "mods/triage")));
 });
 
 test("with the app closed it installs the checked mod and says how to finish", () => {

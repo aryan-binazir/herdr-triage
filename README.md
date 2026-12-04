@@ -448,7 +448,8 @@ left as it was (`ctrl-shift-l` switches between them), and so is a layout of you
 has that name. The layout and key steps need `jq`; without it, or to do it by hand, give your
 layout's `agents` block the content `{"mod": "triage"}` and bind a key to `triage.focus` in
 `keys.json`. Run it again to update: a new copy the app cannot load is not installed over the
-one you have.
+one you have, and the one you have waits in `~/.config/herdr-app/triage.before` until the new
+one is in its place (if a run is cut short there, the next run puts it back).
 `HERDR_TRIAGE_KEY=alt-t` picks another key (empty: none), `HERDR_TRIAGE_REF=v0.2.20` a release.
 
 From a checkout, `sh herdr-app/install.sh` installs that copy. Herdr's own agent can also add it
@@ -497,8 +498,8 @@ the app:
 - **It is by tab.** Two agents split in one tab are put away and brought back together. Going
   to either wakes a snooze, and the tab is not put away again while the other needs you.
   While the other is blocked the tab is not put away at all: settle is refused (`can't
-  settle: another agent in this tab is blocked`), and a snooze, a queued settle or an undo
-  that would put it away waits for it.
+  settle: another agent in this tab is blocked`), and a snooze or a queued settle waits for
+  it. An undo then puts back the rest and leaves the tab out.
 - **A blocked agent is not left put away**, in whatever way its tab got there, unless you
   snoozed it as it stood; that one comes back when it asks again. Over MCP, `settle` is
   refused and `snooze` leaves the tab out in the same way.
