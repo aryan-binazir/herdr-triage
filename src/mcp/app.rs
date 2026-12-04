@@ -278,12 +278,16 @@ impl Call<'_> {
         })
     }
 
-    fn holder<'l>(&self, thread: &Thread<'l>) -> Result<Option<&'l str>, Failure> {
+    fn holder<'l>(&self, thread: &Thread<'l>, from: Verb) -> Result<Option<&'l str>, Failure> {
         let Place {
             space,
             tab,
             terminal,
         } = thread.place;
+        let put_away = matches!(from, Verb::Settle | Verb::Snooze);
+        if !put_away || thread.refusal(from, None).is_some() {
+            return Ok(None);
+        }
         for other in &tab.terminals {
             if other.address == terminal.address || other.status.as_deref() != Some("blocked") {
                 continue;
@@ -407,7 +411,14 @@ impl Thread<'_> {
     }
 
     fn status(&self) -> &str {
-        self.place.terminal.status.as_deref().unwrap_or_default()
+        let listed = self.place.terminal.status.as_deref().unwrap_or_default();
+        let busy = |state: &str| matches!(state, "working" | "blocked");
+        match self.got["status"]["state"].as_str() {
+            Some(core) if busy(core) => core,
+            // Only the app knows a finished turn from a seen one: core's `done` is not its.
+            Some("idle" | "done") if busy(listed) => "idle",
+            _ => listed,
+        }
     }
 
     fn unseen(&self) -> bool {
@@ -425,15 +436,19 @@ impl Thread<'_> {
             Verb::MarkUnread => "mark unread",
             _ => return None,
         };
-        let refused = |why: String| Some(Failure::new("refused", why));
-        if matches!(self.status(), "working" | "blocked") {
-            return refused(format!("can't {verb} a {} agent", self.status()));
+        let busy = match self.status() {
+            "working" => Some("agent_working"),
+            "blocked" => Some("agent_blocked"),
+            _ => None,
+        };
+        if let Some(code) = busy {
+            let why = format!("can't {verb} a {} agent", self.status());
+            return Some(Failure::new(code, why));
         }
         let held = held?;
         let id = &self.place.terminal.address;
-        refused(format!(
-            "can't settle {id}: {held}, another agent in its tab, is blocked"
-        ))
+        let why = format!("can't settle {id}: {held}, another agent in its tab, is blocked");
+        Some(Failure::new("refused", why))
     }
 
     fn asking(&self) -> bool {
@@ -785,7 +800,7 @@ fn thread_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_organize",
             title: "Triage a thread",
-            description: "Change a thread's place in the user's triage list. settle / unsettle: done with it, or not after all. snooze / wake: hide it until `until` or for `minutes`. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing. Settling and snoozing put the thread's tab away without closing it: its agent keeps running, and the app brings the tab back when the agent finishes or blocks. Pinning a put-away thread, or marking it unread, brings it back too. Settling a working or blocked agent, or marking one unread, is refused.",
+            description: "Change a thread's place in the user's triage list. settle / unsettle: done with it, or not after all. snooze / wake: hide it until `until` or for `minutes`. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing. Settling and snoozing put the thread's tab away without closing it: its agent keeps running, and the app brings the tab back when the agent finishes or blocks. Pinning a put-away thread, or marking it unread, brings it back too. Settling a working or blocked agent, or marking one unread, is refused with `agent_working` or `agent_blocked`.",
             properties: json!({
                 "action": {"type": "string", "enum": Verb::LISTED},
                 "thread": thread,
@@ -1070,11 +1085,19 @@ fn send(call: &Call, thread: &Thread, message: &str) -> Result<(), Failure> {
     let id = thread.place.terminal.address.as_str();
     let stalled = |said: String| Failure::new("agent_prompt_stalled", said);
     let core = thread.got["status"]["state"].as_str();
-    if thread.status() == "working" || core == Some("working") {
-        return Err(Failure::new(
+    let busy = match thread.status() {
+        "working" => Some((
             "agent_working",
-            format!("{id} is mid-turn: herdr_wait for its turn to end, then send."),
-        ));
+            "is mid-turn: herdr_wait for its turn to end, then send.",
+        )),
+        "blocked" => Some((
+            "agent_blocked",
+            "is waiting on an approval or a question: read it and ask the user.",
+        )),
+        _ => None,
+    };
+    if let Some((code, why)) = busy {
+        return Err(Failure::new(code, format!("{id} {why}")));
     }
     // Core checks again as it types, but its `--if` knows no resting state other than idle.
     let checked: &[&str] = match core {
@@ -1302,7 +1325,11 @@ fn wait_tool(call: &Call, arguments: Value) -> Done {
     let thread = call.find(&listing, &args.thread)?;
     let mut result = thread.describe();
     result["timed_out"] = timed_out.into();
-    result["next"] = after_wait(timed_out, thread.status() == "blocked").into();
+    let (mid_turn, blocked) = match thread.status() {
+        "blocked" => (false, true),
+        state => (timed_out || state == "working", false),
+    };
+    result["next"] = after_wait(mid_turn, blocked).into();
     Ok(result)
 }
 
@@ -1421,10 +1448,7 @@ fn organize_tool(call: &Call, arguments: Value) -> Done {
         }
         label(&cleared)
     };
-    let held = match args.action {
-        Verb::Settle | Verb::Snooze => call.holder(&thread)?,
-        _ => None,
-    };
+    let held = call.holder(&thread, args.action)?;
     if let Some(refusal) = thread.refusal(args.action, held) {
         return Err(refusal);
     }
@@ -2446,18 +2470,34 @@ exit 0
              send."
         );
 
-        let at_a_dialog = json!({"error": {"kind": "blocked", "message": "t2 is blocked",
-            "hint": "typing would answer its dialog; read its screen first (hc read t2), or --force"}});
-        rig.fails("hc send t2", 9, &at_a_dialog.to_string());
+        rig.takes("t2");
         let error = rig.failure("herdr_send", json!({"thread": "t2", "message": "yes"}));
+        assert_eq!(error["code"], "agent_blocked");
+        assert_eq!(
+            error["message"],
+            "t2 is waiting on an approval or a question: read it and ask the user."
+        );
+        assert_eq!(
+            rig.ran().last().unwrap(),
+            "hc get t2 --json",
+            "nothing is typed at a dialog"
+        );
+
+        let at_a_dialog = json!({"error": {"kind": "blocked", "message": "t6 is blocked",
+            "hint": "typing would answer its dialog; read its screen first (hc read t6), or --force"}});
+        rig.fails("hc send t6", 9, &at_a_dialog.to_string());
+        let error = rig.failure("herdr_send", json!({"thread": "t6", "message": "yes"}));
         assert_eq!(error["code"], "agent_blocked");
         let said = error["message"].as_str().unwrap();
         assert!(
-            said.starts_with("t2 is blocked: typing would answer its dialog"),
-            "{said}"
+            said.starts_with("t6 is blocked: typing would answer its dialog"),
+            "a dialog that came up after core was asked: {said}"
         );
         assert!(said.contains("ask the user"), "{said}");
-        assert_eq!(rig.ran().last().unwrap(), "hc send t2 --json -- yes");
+        assert_eq!(
+            rig.ran().last().unwrap(),
+            "hc send t6 --json --if idle -- yes"
+        );
 
         for message in ["  ", "go\u{1b}[201~"] {
             let error = rig.failure("herdr_send", json!({"thread": "t3", "message": message}));
@@ -2789,16 +2829,27 @@ exit 0
     fn an_agent_mid_turn_or_waiting_on_the_user_is_neither_settled_nor_marked_unread() {
         let rig = rig();
         triaged(&rig);
-        for (action, thread, why) in [
-            ("settle", "t4", "can't settle a working agent"),
-            ("settle", "t9", "can't settle a working agent"),
-            ("settle", "t3", "can't settle a blocked agent"),
-            ("mark_unread", "t4", "can't mark unread a working agent"),
-            ("mark_unread", "t3", "can't mark unread a blocked agent"),
+        let (working, blocked) = ("agent_working", "agent_blocked");
+        for (action, thread, code, why) in [
+            ("settle", "t4", working, "can't settle a working agent"),
+            ("settle", "t9", working, "can't settle a working agent"),
+            ("settle", "t3", blocked, "can't settle a blocked agent"),
+            (
+                "mark_unread",
+                "t4",
+                working,
+                "can't mark unread a working agent",
+            ),
+            (
+                "mark_unread",
+                "t3",
+                blocked,
+                "can't mark unread a blocked agent",
+            ),
         ] {
             let arguments = json!({"action": action, "thread": thread});
             let error = rig.failure("herdr_organize", arguments);
-            assert_eq!(error["code"], "refused", "{action} {thread}");
+            assert_eq!(error["code"], code, "{action} {thread}");
             assert_eq!(error["message"], why);
             assert_eq!(
                 rig.ran(),
@@ -2806,6 +2857,245 @@ exit 0
                 "{action} {thread}: nothing changed"
             );
         }
+    }
+
+    fn lagging(rig: &Rig) {
+        let tabs = json!([
+            tab("tb1", "1", false, json!([agent("t1", "idle")])),
+            tab("tb2", "2", false, json!([agent("t2", "idle")])),
+            tab("tb3", "3", false, json!([agent("t3", "working")])),
+            tab("tb4", "4", false, json!([agent("t4", "blocked")])),
+            tab("tb5", "5", false, json!([agent("t5", "done")])),
+            tab("tb6", "6", false, json!([agent("t6", "working")])),
+            tab("tb7", "7", false, json!([agent("t7", "working")])),
+            tab(
+                "tb8",
+                "8",
+                false,
+                json!([agent("t8", "idle"), agent("t9", "blocked")]),
+            ),
+        ]);
+        rig.shows(&json!([space("sp1", "alpha", "/src/alpha", tabs)]));
+        rig.core_has("t8", &json!({}), "working");
+        rig.core_has("t1", &json!({}), "working");
+        rig.core_has("t2", &json!({}), "blocked");
+        rig.core_has("t3", &json!({}), "idle");
+        rig.core_has("t4", &json!({}), "done");
+        rig.core_has("t5", &json!({}), "idle");
+        rig.core_has("t6", &json!({}), "error");
+        let silent = json!({"address": "t7", "cwd": "/src/alpha", "labels": {},
+            "state": "live", "status": null, "status_ms": STATUS_MS, "turn": 2});
+        rig.says("hc get t7", &silent);
+    }
+
+    #[test]
+    fn an_agent_core_says_is_busy_is_busy_whatever_the_apps_listing_shows() {
+        let rig = rig();
+        lagging(&rig);
+        for (action, thread, code, why) in [
+            (
+                "settle",
+                "t1",
+                "agent_working",
+                "can't settle a working agent",
+            ),
+            (
+                "mark_unread",
+                "t1",
+                "agent_working",
+                "can't mark unread a working agent",
+            ),
+            (
+                "settle",
+                "t2",
+                "agent_blocked",
+                "can't settle a blocked agent",
+            ),
+            (
+                "mark_unread",
+                "t2",
+                "agent_blocked",
+                "can't mark unread a blocked agent",
+            ),
+            (
+                "settle",
+                "t7",
+                "agent_working",
+                "can't settle a working agent",
+            ),
+            (
+                "settle",
+                "t8",
+                "agent_working",
+                "can't settle a working agent",
+            ),
+        ] {
+            rig.ran();
+            let arguments = json!({"action": action, "thread": thread});
+            let error = rig.failure("herdr_organize", arguments);
+            assert_eq!(error["code"], code, "{action} {thread}");
+            assert_eq!(error["message"], why);
+            assert_eq!(
+                rig.ran(),
+                ["herdr-app ls".to_owned(), format!("hc get {thread} --json")],
+                "{action} {thread}: core is asked once, of no other agent, and nothing changed"
+            );
+        }
+    }
+
+    #[test]
+    fn reading_and_waiting_tell_the_state_core_says_an_agent_is_in() {
+        let rig = rig();
+        lagging(&rig);
+        rig.ran();
+        rig.says("hc read t1", &json!({"complete": true, "text": "busy"}));
+        assert_eq!(
+            rig.ok("herdr_read", json!({"thread": "t1"}))["state"],
+            "working"
+        );
+        assert_eq!(
+            rig.ran(),
+            [
+                "herdr-app ls",
+                "hc get t1 --json",
+                "hc read t1 --json --lines 100"
+            ]
+        );
+        let waited = json!({"ended": true, "reason": "status", "status": "blocked",
+            "terminal": "t2", "turn": 2});
+        rig.says("hc wait t2", &waited);
+        let out = rig.ok("herdr_wait", json!({"thread": "t2"}));
+        assert_eq!(
+            (&out["state"], &out["timed_out"]),
+            (&json!("blocked"), &json!(false))
+        );
+        assert!(out["next"].as_str().unwrap().contains("ask the user"));
+        assert_eq!(
+            rig.ran().len(),
+            4,
+            "the listing twice, the wait and one get"
+        );
+        let ran_out = json!({"ended": false, "reason": "timeout", "status": "blocked",
+            "terminal": "t2", "turn": 2});
+        rig.says("hc wait t2", &ran_out);
+        let out = rig.ok("herdr_wait", json!({"thread": "t2"}));
+        assert_eq!(out["timed_out"], true);
+        assert!(
+            out["next"].as_str().unwrap().contains("ask the user"),
+            "a wait that ran out on an agent at a dialog says so"
+        );
+        rig.ran();
+        let early = json!({"ended": true, "reason": "status", "status": "idle",
+            "terminal": "t1", "turn": 2});
+        rig.says("hc wait t1", &early);
+        let out = rig.ok("herdr_wait", json!({"thread": "t1"}));
+        assert_eq!(out["state"], "working");
+        assert!(
+            out["next"].as_str().unwrap().contains("herdr_wait again"),
+            "a wait that ended on a stale listing says the turn goes on"
+        );
+    }
+
+    #[test]
+    fn the_list_shows_the_state_core_says_each_agent_is_in() {
+        let rig = rig();
+        lagging(&rig);
+        rig.ran();
+        let states: Vec<(Value, Value)> = rig
+            .threads()
+            .into_iter()
+            .map(|row| (row["thread"].clone(), row["state"].clone()))
+            .collect();
+        let state = |thread: &str| {
+            let row = states.iter().find(|(listed, _)| listed == thread);
+            row.unwrap().1.clone()
+        };
+        assert_eq!(
+            (state("t1"), state("t2")),
+            (json!("working"), json!("blocked"))
+        );
+        assert_eq!(
+            (state("t3"), state("t4")),
+            (json!("idle"), json!("idle")),
+            "a turn core says is over is over, and only the app says whether it was seen"
+        );
+        assert_eq!(
+            (state("t5"), state("t6"), state("t7")),
+            (json!("done"), json!("working"), json!("working")),
+            "at rest in both, a word that is no state, or no word: the listing's"
+        );
+        let asked = rig.ran();
+        assert_eq!(asked.len(), 10, "one get for each agent: {asked:?}");
+    }
+
+    #[test]
+    fn an_agent_core_says_is_at_rest_is_settled_and_sent_to_though_the_listing_lags() {
+        let rig = rig();
+        lagging(&rig);
+        rig.ok(
+            "herdr_organize",
+            json!({"action": "settle", "thread": "t3"}),
+        );
+        assert_eq!(
+            rig.ran(),
+            [
+                "herdr-app ls",
+                "hc get t3 --json",
+                "hc label t3 triage.until= triage.unread= triage.settle=",
+                r#"herdr-app do tab.settle {"id":"tb3"}"#,
+                "herdr-app ls",
+                "hc get t3 --json",
+            ],
+            "core is asked no more than before, and nothing is marked seen"
+        );
+        assert_eq!(
+            rig.organize("settle", "t4", &json!({}))[0],
+            "hc label t4 triage.until= triage.unread= triage.settle=",
+        );
+        let unread = json!({"action": "mark_unread", "thread": "t3"});
+        rig.ok("herdr_organize", unread);
+        assert_eq!(
+            rig.ran(),
+            [
+                "herdr-app ls",
+                "hc get t3 --json",
+                "hc label t3 triage.unread=1",
+                "herdr-app ls",
+                "hc get t3 --json",
+            ]
+        );
+        assert_eq!(
+            rig.organize("settle", "t5", &json!({}))[0],
+            "hc label t5 triage.until= triage.unread= triage.settle= herdr.seen=2",
+            "the app's done is read by a settle, whatever core calls it"
+        );
+
+        rig.takes("t3");
+        rig.ran();
+        rig.ok("herdr_send", json!({"thread": "t3", "message": "go"}));
+        assert_eq!(
+            rig.ran(),
+            [
+                "herdr-app ls",
+                "hc get t3 --json",
+                "hc send t3 --json --if idle -- go"
+            ],
+            "core checks again as it types"
+        );
+    }
+
+    #[test]
+    fn a_snooze_wakes_early_on_a_block_the_listing_has_not_shown_yet() {
+        let rig = rig();
+        let tabs = json!([tab("tb1", "1", false, json!([agent("t1", "idle")]))]);
+        rig.shows(&json!([space("sp1", "alpha", "/src/alpha", tabs)]));
+        rig.core_has("t1", &snoozed(-1), "blocked");
+        let (threads, changed) = kept_up(&rig);
+        assert_eq!(changed, ["hc label t1 triage.until="]);
+        assert_eq!(
+            (&threads[0]["state"], &threads[0]["parked"]),
+            (&json!("blocked"), &json!(null))
+        );
     }
 
     #[test]
