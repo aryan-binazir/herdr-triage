@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
@@ -410,6 +410,7 @@ impl Session {
         change: impl FnOnce(&mut Held, &mut State) -> T,
     ) -> io::Result<Option<(T, Option<io::Error>)>> {
         let store = &self.store;
+        let stop = self.herdr.stop.clone();
         let mut held = Held {
             herdr: &mut self.herdr,
             store,
@@ -420,10 +421,25 @@ impl Session {
             let result = change(&mut held, state);
             (result, newly_pending(before, state.pending_wakes()))
         };
-        let changed = if wait {
-            store.transact(change).map(Some)
-        } else {
-            store.try_transact(change)
+        let changed = match stop {
+            _ if !wait => store.try_transact(change),
+            None => store.transact(change).map(Some),
+            // The store is asked for again and again, not waited on, so that a caller told to
+            // stop does while another holds it.
+            Some(stop) => {
+                let mut change = Some(change);
+                loop {
+                    let tried =
+                        store.try_transact(|state| change.take().map(|change| change(state)))?;
+                    if let Some(changed) = tried.flatten() {
+                        break Ok(Some(changed));
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        break Err(io::ErrorKind::Interrupted.into());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
         }?;
         let Some((result, due)) = changed else {
             return Ok(None);

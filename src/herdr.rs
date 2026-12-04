@@ -200,7 +200,7 @@ impl Herdr {
     }
 
     pub fn at(path: &Path) -> io::Result<Self> {
-        connect(path, TIMEOUT)?;
+        connect(path, TIMEOUT, None)?;
         Ok(Self {
             path: path.to_owned(),
             next_id: 0,
@@ -261,7 +261,7 @@ impl Herdr {
         let id = format!("triage-{}", self.next_id);
         let request = json!({"id": id, "method": method, "params": params});
         // Herdr answers one request per connection, then closes it.
-        let mut stream = connect(&self.path, timeout)?;
+        let mut stream = connect(&self.path, timeout, stop.as_deref())?;
         let until = Instant::now() + timeout;
         // A request that can be stopped looks up from its read this often.
         let patience = match &stop {
@@ -512,32 +512,47 @@ type Connecting = mpsc::Receiver<io::Result<UnixStream>>;
 
 /// A Herdr that stops accepting connections fills its socket's backlog, where `connect` waits for
 /// ever.
-fn connect(path: &Path, within: Duration) -> io::Result<UnixStream> {
+fn connect(path: &Path, within: Duration, stop: Option<&AtomicBool>) -> io::Result<UnixStream> {
     static STILL_CONNECTING: Mutex<Option<(PathBuf, Connecting)>> = Mutex::new(None);
-    let mut still_connecting = STILL_CONNECTING
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    let connecting = match still_connecting.take() {
-        Some((socket, connecting)) if socket == path => connecting,
-        _ => {
-            let (sent, connecting) = mpsc::channel();
-            let path = path.to_owned();
-            std::thread::spawn(move || sent.send(UnixStream::connect(path)));
-            connecting
+    let until = Instant::now() + within;
+    loop {
+        // The one attempt is waited on a little at a time, so that a caller told to stop does,
+        // and callers take turns at it.
+        {
+            let mut still_connecting = STILL_CONNECTING
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let connecting = match still_connecting.take() {
+                Some((socket, connecting)) if socket == path => connecting,
+                _ => {
+                    let (sent, connecting) = mpsc::channel();
+                    let path = path.to_owned();
+                    std::thread::spawn(move || sent.send(UnixStream::connect(path)));
+                    connecting
+                }
+            };
+            let left = until.saturating_duration_since(Instant::now());
+            match connecting.recv_timeout(left.min(STOP_CHECK)) {
+                Ok(connected) => return connected,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    *still_connecting = Some((path.to_owned(), connecting));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other(
+                        "the connection attempt ended without a result",
+                    ));
+                }
+            }
         }
-    };
-    match connecting.recv_timeout(within) {
-        Ok(connected) => connected,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            *still_connecting = Some((path.to_owned(), connecting));
-            Err(io::Error::new(
+        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if Instant::now() >= until {
+            return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("Herdr accepted no connection within {within:?}"),
-            ))
+            ));
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
-            "the connection attempt ended without a result",
-        )),
     }
 }
 

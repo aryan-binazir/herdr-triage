@@ -1446,6 +1446,48 @@ fn an_mcp_client_reopens_a_thread_with_the_options_its_agent_was_started_with() 
 }
 
 #[test]
+fn the_server_ends_at_once_when_its_client_hangs_up_on_a_wait_herdr_never_answers() {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let herdr = FakeHerdr::start(vec![]);
+    let stuck = stuck_socket(&herdr);
+    let mut server = herdr
+        .command(&["mcp"])
+        .env("HERDR_SOCKET_PATH", &stuck.path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    let mut replies = std::io::BufReader::new(server.stdout.take().unwrap()).lines();
+    let wait = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "herdr_wait", "arguments": {"thread": "w1:p1"}}});
+    writeln!(stdin, "{wait}").unwrap();
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"ping"}}"#).unwrap();
+    let pinged: Value = serde_json::from_str(&replies.next().unwrap().unwrap()).unwrap();
+    assert_eq!(pinged["id"], 2, "the wait is stuck connecting to Herdr");
+
+    let hung_up = Instant::now();
+    drop(stdin);
+    let last: Value = serde_json::from_str(&replies.next().unwrap().unwrap()).unwrap();
+    assert_eq!(
+        (
+            &last["id"],
+            &last["result"]["structuredContent"]["error"]["code"]
+        ),
+        (&json!(1), &json!("cancelled"))
+    );
+    assert!(server.wait().unwrap().success());
+    assert!(
+        hung_up.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        hung_up.elapsed()
+    );
+}
+
+#[test]
 fn an_mcp_client_launches_into_a_checkout_no_workspace_has_open() {
     let herdr = FakeHerdr::start(vec![]);
     herdr.worktree_lists.lock().unwrap().insert(

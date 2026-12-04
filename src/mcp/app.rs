@@ -1509,6 +1509,9 @@ fn wait_for_first(call: &Call, named: Vec<String>, timeout_ms: u64) -> Done {
         }
         let left = until.saturating_duration_since(Instant::now());
         thread::sleep(WAIT_POLL.min(left));
+        if call.stop.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
         if Instant::now() < until {
             listing = call.listing()?;
         }
