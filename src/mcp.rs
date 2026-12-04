@@ -1481,6 +1481,46 @@ mod tests {
     }
 
     #[test]
+    fn panes_sharing_a_session_are_told_apart_in_a_wait_on_several() {
+        let mut shared = resumable("w1:p2", "working", 3);
+        shared["agent_session"] = resumable("w1:p1", "working", 3)["agent_session"].clone();
+        let mut rig = rig(vec![resumable("w1:p1", "done", 3), shared], None);
+        let waited = rig.ok("herdr_wait", json!({"threads": ["w1:p1", "w1:p2"]}));
+        assert_eq!(waited["stopped"][0]["pane_id"], "w1:p1");
+        let (stopped, working) = (ids(&waited["stopped"])[0], ids(&waited["working"])[0]);
+        assert_ne!(stopped, working);
+
+        let again = rig.ok("herdr_wait", json!({"threads": [working], "timeout_ms": 5}));
+        assert_eq!(again["timed_out"], true, "the one still working: {again}");
+    }
+
+    #[test]
+    fn a_thread_that_takes_up_work_again_before_the_answer_is_read_is_waited_on_still() {
+        let mut rig = three_working();
+        let one_view = listings_of_one_view(&mut rig);
+        let mut listed = 0;
+        rig.fake.on("agent.list", move |agents| {
+            listed += 1;
+            // Blocked for the poll alone: the view that follows sees it working again.
+            let status = if listed == one_view + 1 {
+                "blocked"
+            } else {
+                "working"
+            };
+            agents[0]["agent_status"] = json!(status);
+        });
+        let waited = rig.ok(
+            "herdr_wait",
+            json!({"threads": ["w1:p1", "w1:p2"], "timeout_ms": 700}),
+        );
+        assert_eq!(
+            (&waited["timed_out"], &waited["stopped"]),
+            (&json!(true), &json!([]))
+        );
+        assert_eq!(ids(&waited["working"]), [key("w1:p1"), key("w1:p2")]);
+    }
+
+    #[test]
     fn a_wait_takes_one_thread_or_a_list_of_known_ones_and_refuses_the_rest_unwaited() {
         let mut rig = three_working();
         let unknown = rig.failure("herdr_wait", json!({"threads": ["w1:p1", "w9:p9"]}));

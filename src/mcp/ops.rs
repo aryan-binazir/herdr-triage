@@ -229,6 +229,15 @@ impl Threads {
             })
     }
 
+    /// Panes can share a session's key: a thread whose key is shared goes by its terminal's.
+    fn id<'t>(&'t self, item: &'t Item) -> &'t str {
+        let sharing = self.items.iter().filter(|i| i.row.key == item.row.key);
+        match sharing.count() {
+            1 => &item.row.key,
+            _ => item.row.first_key(),
+        }
+    }
+
     fn pane(&self, id: &str) -> Result<(&Item, String), Failure> {
         let item = self.find(id)?;
         match item.pane_id.as_deref() {
@@ -1129,62 +1138,70 @@ fn at_rest(status: Status) -> bool {
     matches!(status, Status::Idle | Status::Done | Status::Blocked)
 }
 
-/// Herdr waits on one agent at a time, so several are watched in its one list of them all.
+/// Herdr waits on one agent at a time, so several are watched in its one list of them all. A
+/// stop seen there only ends the watch: the answer is read off one view of the session.
 fn wait_for_first(call: &mut Call, ids: &[String], timeout_ms: u64) -> Done {
     let until = Instant::now() + Duration::from_millis(timeout_ms);
-    let threads = call.threads()?;
+    let mut threads = call.threads()?;
     // The key that names the terminal: a session key changes, and a moved pane takes a new id.
     let mut awaited: Vec<(String, String)> = Vec::new();
-    let mut stopped = Vec::new();
     for id in ids {
         let row = &threads.find(id)?.row;
-        let terminal = row.first_key().to_owned();
-        if awaited.iter().any(|(known, _)| *known == terminal) {
-            continue;
+        let terminal = row.first_key();
+        if !awaited.iter().any(|(known, _)| known == terminal) {
+            awaited.push((terminal.to_owned(), row.key.clone()));
         }
-        if !row.live() || at_rest(row.status) {
-            stopped.push(terminal.clone());
-        }
-        awaited.push((terminal, row.key.clone()));
     }
-    let mut threads = threads;
-    while stopped.is_empty() {
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            let working: Vec<String> = awaited.into_iter().map(|(_, key)| key).collect();
-            return Ok(waited_for_several(&[], &working));
+    loop {
+        let expired = Instant::now() >= until;
+        let (mut stopped, mut working) = (Vec::new(), Vec::new());
+        for (terminal, key) in &awaited {
+            let named = threads.items.iter().find(|i| i.row.first_key() == terminal);
+            // A closed thread is kept under its session's key alone.
+            let kept = || {
+                threads
+                    .items
+                    .iter()
+                    .find(|i| !i.row.live() && i.row.goes_by(key))
+            };
+            let Some(item) = named.or_else(kept) else {
+                stopped.push(stopped_thread(json!({"thread": key, "open": false}), GONE));
+                continue;
+            };
+            let row = &item.row;
+            if row.live() && !at_rest(row.status) {
+                working.push(threads.id(item).to_owned());
+                continue;
+            }
+            let next = if row.live() {
+                after_wait(false, row.status == Status::Blocked)
+            } else {
+                CLOSED
+            };
+            let mut entry = stopped_thread(threads.describe(item), next);
+            entry["thread"] = threads.id(item).into();
+            stopped.push(entry);
         }
-        thread::sleep(POLL.min(left));
-        let agents = call.herdr.agents().map_err(|error| call.late(error))?;
-        for (terminal, _) in &awaited {
-            let agent = agents.iter().find(|a| a.terminal_key() == *terminal);
-            if agent.is_none_or(|agent| at_rest(agent.agent_status)) {
-                stopped.push(terminal.clone());
+        if expired || !stopped.is_empty() {
+            return Ok(waited_for_several(&stopped, &working));
+        }
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            thread::sleep(POLL.min(left));
+            let agents = call.herdr.agents().map_err(|error| call.late(error))?;
+            let going = |(terminal, _): &(String, String)| {
+                let agent = agents.iter().find(|a| a.terminal_key() == *terminal);
+                agent.is_some_and(|agent| !at_rest(agent.agent_status))
+            };
+            if !awaited.iter().all(going) {
+                break;
             }
         }
-        if !stopped.is_empty() {
-            threads = call.threads()?;
-        }
+        threads = call.threads()?;
     }
-    let (mut entries, mut working) = (Vec::new(), Vec::new());
-    for (terminal, key) in awaited {
-        let named = |by: &str| threads.items.iter().find(|i| i.row.first_key() == by);
-        // A closed thread is kept under its session's key alone.
-        let item = named(&terminal).or_else(|| threads.find(&key).ok());
-        if !stopped.contains(&terminal) {
-            working.push(item.map_or(key, |item| item.row.key.clone()));
-            continue;
-        }
-        entries.push(match item {
-            Some(item) if item.row.live() => stopped_thread(
-                threads.describe(item),
-                after_wait(false, item.row.display == Display::Blocked),
-            ),
-            Some(item) => stopped_thread(threads.describe(item), CLOSED),
-            None => stopped_thread(json!({"thread": key, "open": false}), GONE),
-        });
-    }
-    Ok(waited_for_several(&entries, &working))
 }
 
 const CLOSED: &str = "Its pane is closed: herdr_organize with action `reopen` brings it back.";
