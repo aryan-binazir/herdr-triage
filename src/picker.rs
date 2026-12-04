@@ -797,8 +797,6 @@ impl Item {
     }
 }
 
-/// Puts the session's rows in the picker's order: by rank, snoozes by wake time, closed threads
-/// after live ones, then most recent change first.
 pub fn ordered(mut items: Vec<Item>) -> Vec<Item> {
     items.sort_by_key(|item| {
         let wake = match item.row.park {
