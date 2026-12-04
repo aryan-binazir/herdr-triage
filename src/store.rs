@@ -163,7 +163,6 @@ impl Store {
         if version < SCHEMA_VERSION {
             connection.execute_batch(SCHEMA).map_err(broken)?;
             add_missing_columns(&connection).map_err(broken)?;
-            // Options an agent was started with can carry settings meant for its user only.
             fs::set_permissions(
                 self.dir.join("triage.sqlite3"),
                 fs::Permissions::from_mode(0o600),

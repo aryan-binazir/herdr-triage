@@ -301,7 +301,6 @@ impl Herdr {
         self.list("tab.list", "tabs")
     }
 
-    /// The processes in the foreground of a pane whose command line Herdr can read.
     pub fn foreground(&mut self, pane_id: &str) -> io::Result<Vec<Process>> {
         let mut result = self.call("pane.process_info", &json!({"pane_id": pane_id}))?;
         let processes: Vec<Process> =

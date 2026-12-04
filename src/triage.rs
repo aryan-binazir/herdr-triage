@@ -302,8 +302,6 @@ impl Record {
         self.thread.resume_argv().is_some()
     }
 
-    /// The command that resumes the thread's session: with the options its agent was started
-    /// with where they are known and can all be kept, otherwise the bare one.
     fn resume_argv(&self) -> Option<Vec<String>> {
         let bare = self.thread.resume_argv()?;
         Some(match self.launch_argv.as_deref() {
@@ -312,19 +310,16 @@ impl Record {
         })
     }
 
-    /// Whether the options kept were read from the process `agent` is, as far as a sync can
-    /// tell.
     fn launched_as_kept(&self, agent: &Observed, generation: &str) -> bool {
+        let started_again = self.live && agent.seq < self.last_seq;
         self.launch_argv.is_some()
             && self.launch_terminal.as_deref() == Some(agent.terminal_id.as_str())
             && self.missing_since.is_none()
-            // An open thread's change counter going back is its agent started again.
-            && !(self.live && agent.seq < self.last_seq)
+            && !started_again
             && self.generation == generation
             && self.thread.agent == agent.thread.agent
     }
 
-    /// Options read from another process are not this one's.
     fn note_launch(&mut self, agent: &Observed, generation: &str) {
         if agent.launch_argv.is_some() {
             self.launch_argv.clone_from(&agent.launch_argv);
@@ -1171,8 +1166,6 @@ impl State {
         }
     }
 
-    /// Whether to read how `agent` was started: a reopen carries its options over, and its
-    /// thread has none from the process it runs in now.
     pub fn wants_launch_argv(&self, agent: &Observed, generation: &str) -> bool {
         let carried = matches!(agent.thread.agent.as_deref(), Some("claude" | "codex"));
         let record = [Some(&agent.key), agent.pre_session_key.as_ref()]
@@ -1227,7 +1220,6 @@ impl State {
         }
     }
 
-    /// Options read while `agent` was known only by its terminal belong to its thread.
     fn carry_launch(&mut self, agent: &Observed, generation: &str) {
         let provisional = agent.pre_session_key.as_ref();
         let Some(seen) = provisional.and_then(|key| self.records.get(key)) else {
@@ -1267,9 +1259,8 @@ impl State {
         }
     }
 
-    /// The words a planned reopen types into a shell, as the thread's record has them now.
-    /// Options kept from a running agent are all the program received, so a shell alias for
-    /// it must not add its own again.
+    /// The words a planned reopen types into a shell. Options kept from a running agent are
+    /// all the program received, so a shell alias for it must not add its own again.
     pub fn reopen_command(&self, plan: &ReopenPlan) -> Vec<String> {
         let record = self.records.get(&plan.key);
         let Some(argv) = record.and_then(Record::resume_argv) else {
@@ -3954,8 +3945,6 @@ mod tests {
         assert!(state.records.contains_key("a2"));
     }
 
-    /// The app mod's rule (herdr-app/mods/triage/triage.js) runs these same cases. Where the
-    /// mod has no command, a reopen here starts the bare one it always has.
     #[test]
     fn launch_options_are_carried_over_as_the_app_mod_carries_them() {
         #[derive(Deserialize)]

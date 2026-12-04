@@ -341,7 +341,6 @@ test("a closed thread is settled, snoozed, pinned and marked in the store, and r
   assert.deepEqual(restore(pinned, closed({ pinned: true })), keep({ pinned: false, settled: true }), "undo puts it back as it was kept");
 });
 
-// The plugin's Rust rule (src/triage.rs) runs these same cases.
 test("resuming starts the agent again with the options that still apply, then the session", () => {
   const cases = JSON.parse(readFileSync(new URL("./resume-argv.json", import.meta.url), "utf8"));
   for (const { why, kind, argv, session, want } of cases) assert.deepEqual(resumeArgv(kind, argv, session), want, why);

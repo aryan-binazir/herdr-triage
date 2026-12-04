@@ -674,10 +674,6 @@ fn observe(agent: &Agent, workspaces: &[Workspace]) -> Observed {
     }
 }
 
-/// The agent's [`triage::launch_options`], empty when they can't be carried over: a reopen
-/// types them into a shell in the thread's directory, so not ones a shell may read differently
-/// or a process started elsewhere. `None` when Herdr can't say which process is the agent's,
-/// to ask again on the next sync.
 fn launch_argv(herdr: &mut Herdr, agent: &Observed) -> Option<Vec<String>> {
     let program = agent.thread.agent.as_deref()?;
     let runs_it = |process: &Process| {
