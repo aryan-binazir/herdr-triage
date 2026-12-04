@@ -409,7 +409,7 @@ fn thread_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_send",
             title: "Message an agent",
-            description: "Send a message to an open thread's agent, as if typed at its prompt. Any thread can be reached; prefer ones marked `mine`. Refused with `agent_working` mid-turn (herdr_wait first), and with `agent_blocked` while the agent waits on an approval or a question. Next: herdr_wait.",
+            description: "Send a message to an open thread's agent, as if typed at its prompt. Any thread can be reached; prefer ones marked `mine`. Refused with `agent_working` mid-turn (herdr_wait first, or herdr_interrupt to stop the turn), and with `agent_blocked` while the agent waits on an approval or a question. Next: herdr_wait.",
             properties: json!({"thread": thread, "message": {"type": "string"}}),
             required: &["thread", "message"],
             read_only: false,
@@ -443,6 +443,16 @@ fn thread_tools() -> Vec<Tool> {
             read_only: true,
             destructive: false,
             run: Run::Wait(wait_tool),
+        },
+        Tool {
+            name: "herdr_interrupt",
+            title: "Stop an agent's turn",
+            description: "Stop an open thread's agent in the middle of its turn, as the user would from its keyboard (Escape), and wait up to ten seconds for it to stop. What the turn was doing is dropped and cannot be resumed; the agent and its conversation stay, so herdr_send can redirect it. An agent that is not mid-turn is pressed no key. On a blocked Claude Code, Codex or Pi it dismisses the approval or question instead of answering it, which declines it: do that only when the user asks. Refused on your own thread, on a blocked OpenCode or Antigravity, and for an agent with no documented stop key. `interrupted` says whether it stopped in time.",
+            properties: json!({"thread": thread}),
+            required: &["thread"],
+            read_only: false,
+            destructive: true,
+            run: Run::Plain(interrupt_tool),
         },
         Tool {
             name: "herdr_threads",
@@ -1335,6 +1345,128 @@ pub(super) fn after_wait(timed_out: bool, blocked: bool) -> &'static str {
         }
         (false, false) => "herdr_read shows what it did.",
     }
+}
+
+const INTERRUPT_MS: u64 = 10_000;
+/// Two keys in one write reach the agent as one chord: Escape twice would read as Alt+Escape.
+pub(super) const KEY_GAP: Duration = Duration::from_millis(100);
+
+/// What stops a turn from the keyboard, as each agent documents it, under the names Herdr and
+/// the app's core give the agents. opencode arms on the first Escape and stops on the second.
+/// At a prompt, opencode's Escape can minimize it or open a form instead of dismissing it, and
+/// Antigravity documents no key for it.
+pub(super) fn interrupt_keys(
+    harness: &str,
+    blocked: bool,
+) -> Result<&'static [&'static str], Failure> {
+    let unsupported = |why: String| Err(Failure::new("interrupt_unsupported", why));
+    match (harness, blocked) {
+        ("claude" | "claude-code" | "codex" | "pi", _) | ("agy" | "antigravity", false) => {
+            Ok(&["esc"])
+        }
+        ("opencode", false) => Ok(&["esc", "esc"]),
+        ("opencode" | "agy" | "antigravity", true) => unsupported(format!(
+            "`{harness}` documents no key that is sure to dismiss its prompt, so none was \
+             pressed: ask the user to answer it."
+        )),
+        (other, _) => unsupported(format!(
+            "no key is known to stop a `{other}` agent's turn safely, so none was pressed: ask \
+             the user to stop it."
+        )),
+    }
+}
+
+pub(super) fn own_thread() -> Failure {
+    Failure::new(
+        "own_thread",
+        "that is the thread you are running in: interrupting it would stop this call.",
+    )
+}
+
+pub(super) const NOT_MID_TURN: &str =
+    "It is not mid-turn as far as Herdr can tell, so no key was pressed.";
+
+pub(super) fn after_interrupt(interrupted: bool, blocked: bool) -> &'static str {
+    match (interrupted, blocked) {
+        (true, true) => after_wait(false, true),
+        (true, false) => {
+            "Its turn was stopped and what it was doing is dropped: herdr_read shows where it \
+             left off, herdr_send tells it what to do instead."
+        }
+        (false, _) => {
+            "The key was pressed, but it had not stopped when the wait ran out: herdr_read shows \
+             what it is doing. Calling again presses the key again."
+        }
+    }
+}
+
+fn interrupt_tool(call: &mut Call, arguments: Value) -> Done {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        thread: String,
+    }
+    let args: Args = decode(arguments)?;
+    let threads = call.threads()?;
+    let (item, pane) = threads.pane(&args.thread)?;
+    if call.env.caller_pane.is_some() && !threads.caller.starts_with("terminal:") {
+        return Err(Failure::new(
+            "herdr_unavailable",
+            "Herdr did not say which pane you are running in, so no key was pressed: the thread \
+             could have been your own.",
+        ));
+    }
+    let got = call.ask("agent.get", &json!({"target": pane}), QUICK)?;
+    let agent = &got["agent"];
+    let terminal = agent["terminal_id"].as_str().unwrap_or_default();
+    if threads.caller == format!("terminal:{terminal}") {
+        return Err(own_thread());
+    }
+    let status = agent["agent_status"].as_str().unwrap_or("unknown");
+    let blocked = match status {
+        "working" => false,
+        "blocked" => true,
+        _ => {
+            let mut result = threads.describe(item);
+            if matches!(item.row.display, Display::Working | Display::Blocked) {
+                result["state"] = status.into();
+            }
+            result["interrupted"] = false.into();
+            result["next"] = NOT_MID_TURN.into();
+            return Ok(result);
+        }
+    };
+    let keys = interrupt_keys(agent["agent"].as_str().unwrap_or_default(), blocked)?;
+    for (pressed, key) in keys.iter().enumerate() {
+        if pressed > 0 {
+            thread::sleep(KEY_GAP);
+            let now = call.ask("agent.get", &json!({"target": pane}), QUICK)?;
+            if now["agent"]["agent_status"] != "working" {
+                break;
+            }
+        }
+        let params = json!({"target": pane, "keys": [key]});
+        call.ask("agent.send_keys", &params, QUICK)?;
+    }
+    // Escape leaves a dismissed prompt's agent at rest; one still blocked was not stopped.
+    let until: &[&str] = if blocked {
+        &["idle", "done"]
+    } else {
+        &["idle", "done", "blocked"]
+    };
+    let params = json!({"target": pane, "until": until, "timeout_ms": INTERRUPT_MS});
+    let within = Duration::from_millis(INTERRUPT_MS) + MARGIN;
+    let interrupted = match call.request("agent.wait", &params, within)? {
+        Ok(_) => true,
+        Err(refused) if refused.code == "timeout" => false,
+        Err(refused) => return Err(refused.into()),
+    };
+    let threads = call.threads()?;
+    let (item, _) = threads.pane(&pane)?;
+    let mut result = threads.describe(item);
+    result["interrupted"] = interrupted.into();
+    result["next"] = after_interrupt(interrupted, item.row.display == Display::Blocked).into();
+    Ok(result)
 }
 
 pub fn threads_tool(call: &mut Call, arguments: Value) -> Done {

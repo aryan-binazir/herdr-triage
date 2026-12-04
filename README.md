@@ -181,6 +181,7 @@ time. It speaks MCP over stdin and stdout; there is no daemon, port or login. In
 | `herdr_send` | Message an open thread's agent between turns |
 | `herdr_read` | The recent text on a thread's terminal |
 | `herdr_wait` | Wait until a thread's agent stops working, or until the first of several does |
+| `herdr_interrupt` | Stop a thread's agent mid-turn, as you would with Escape, and wait up to ten seconds for it to stop |
 | `herdr_threads` | Threads with their triage state, the caller's own first |
 | `herdr_organize` | Everything the picker does to a thread: settle, unsettle, snooze, wake, reopen, pin, unpin, mark read or unread, rename, undo, forget |
 
@@ -436,6 +437,15 @@ missing that you turned the server off.
   its answer dropped; a cancelled launch is still there for a retry with the same
   `request_id`. When the client hangs up, waits end `cancelled` and the server exits once the
   other calls have finished.
+- **Interrupting** presses the key each agent documents for stopping a turn: Escape for Claude
+  Code, Codex, Pi and Antigravity, and Escape twice for OpenCode, which arms on the first. It
+  waits up to ten seconds and says whether the agent stopped (`interrupted`). What the turn was
+  doing is dropped; the agent and its conversation stay. An agent that is not mid-turn is pressed
+  nothing. On a blocked Claude Code, Codex or Pi the key dismisses the approval or question
+  rather than answering it, which declines it, and the tools tell agents to do that only when
+  you ask. OpenCode and Antigravity document no key that is sure to dismiss theirs, so a blocked
+  one is left alone, as is any agent with no documented stop key. The thread the caller runs in
+  is refused. If you rebound the key in an agent, this presses the default.
 - A retried launch with the same `request_id` returns the first launch instead of starting a
   second, for as long as the server process lives, and waits for that launch when it is still
   under way.
@@ -592,7 +602,7 @@ Each entry drives one Herdr, whichever one the calling agent is running in: `mcp
 terminal Herdr, `mcp --app` the app. `mcp connect` names the plugin's entry `herdr`, so give
 this one another name, as above, to have both; the tools are named the same in each.
 
-`mcp --app` offers the same eight tools over `hc` and `herdr-app`, with the app open, and reads
+`mcp --app` offers the same nine tools over `hc` and `herdr-app`, with the app open, and reads
 and writes the state above, so the list and the server agree. Waits and launches run beside other
 calls, and calls are cancelled, as they are there. What changes:
 
@@ -628,6 +638,9 @@ calls, and calls are cancelled, as they are there. What changes:
   follows waits for that turn. It is `agent_prompt_stalled` if core saw none within its five
   seconds, or if the agent had started a turn of its own as the message was typed. Core
   holds a send while you have an unfinished draft in that terminal, for up to a minute.
+- `herdr_interrupt` presses Escape with core's own `hc interrupt`, which goes in at once, and
+  takes core's word (`hc get`) for whether the agent is mid-turn and when it has stopped; its
+  answer carries the state core gave.
 - Thread rows carry `turn` (the agent's turn count) in place of `state_change_seq`; compare it
   and `changed_at` between calls.
 - A message sent from inside a Herdr terminal arrives marked with the sender
