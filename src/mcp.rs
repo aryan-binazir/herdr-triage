@@ -29,7 +29,9 @@ user sees in their own triage list. herdr_launch starts one in a project, in a n
 then herdr_wait for its turn to end and herdr_read what it did. Reach for \
 threads marked `mine` (the ones you launched) unless the user names another. A thread whose state \
 is `blocked` is waiting on an approval or a question that is the user's to answer: report it, never \
-answer it. Use herdr_organize's `forget` only when the user asks for it.";
+answer it. herdr_interrupt stops a turn that is going wrong; on a blocked thread it dismisses that \
+approval or question, so use it there only when the user asks. Use herdr_organize's `forget` only \
+when the user asks for it.";
 
 const TURNED_OFF: &str = "\
 Starts and drives coding agents in the user's Herdr, but the user has turned it off on this \
@@ -1291,7 +1293,9 @@ mod tests {
             let (with_every, with_required_only) = match name {
                 "herdr_projects" | "herdr_capabilities" => (None, None),
                 "herdr_launch" => (Some("project_not_found"), Some("project_required")),
-                "herdr_send" | "herdr_read" => (Some("thread_not_found"), Some("thread_not_found")),
+                "herdr_send" | "herdr_read" | "herdr_interrupt" => {
+                    (Some("thread_not_found"), Some("thread_not_found"))
+                }
                 "herdr_wait" => (Some("invalid_arguments"), Some("invalid_arguments")),
                 "herdr_threads" => (Some("project_not_found"), None),
                 "herdr_organize" => (Some("thread_not_found"), Some("invalid_arguments")),
@@ -1846,7 +1850,7 @@ mod tests {
         let off_switch_unread = rig.failure("herdr_threads", json!({}));
         assert_eq!(off_switch_unread["code"], "bad_config");
         let listed = rig.request("tools/list", json!({}));
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 9);
     }
 
     #[test]
@@ -1869,7 +1873,7 @@ mod tests {
         let hello = rig.request("initialize", json!({}));
         assert_eq!(hello["result"]["instructions"], INSTRUCTIONS);
         let listed = rig.request("tools/list", json!({}));
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 9);
         assert_eq!(rig.threads().len(), 1);
     }
 
@@ -2006,6 +2010,182 @@ mod tests {
         let error = rig.failure("herdr_send", json!({"thread": "w1:p1", "message": "yes"}));
         assert_eq!(error["code"], "agent_blocked");
         assert!(error["message"].as_str().unwrap().contains("ask the user"));
+    }
+
+    #[test]
+    fn an_interrupt_presses_escape_at_a_working_agent_and_answers_once_its_turn_has_stopped() {
+        let mut rig = rig(vec![resumable("w1:p1", "working", 3)], None);
+        rig.fake.on("agent.send_keys", |agents| {
+            agents[0]["agent_status"] = json!("idle");
+            agents[0]["state_change_seq"] = json!(4);
+        });
+        let stopped = rig.ok("herdr_interrupt", json!({"thread": key("w1:p1")}));
+        assert_eq!(
+            rig.fake.take("agent.send_keys"),
+            [json!({"target": "w1:p1", "keys": ["esc"]})]
+        );
+        assert_eq!(
+            rig.fake.take("agent.wait"),
+            [
+                json!({"target": "w1:p1", "until": ["idle", "done", "blocked"], "timeout_ms": 10_000})
+            ]
+        );
+        assert_eq!(
+            (&stopped["interrupted"], &stopped["thread"]),
+            (&json!(true), &json!(key("w1:p1")))
+        );
+        assert_ne!(stopped["state"], "working");
+        assert!(stopped["next"].as_str().unwrap().contains("herdr_send"));
+    }
+
+    #[test]
+    fn an_agent_at_rest_is_pressed_no_key() {
+        for status in ["idle", "done"] {
+            let mut rig = rig(vec![resumable("w1:p1", status, 3)], None);
+            let rested = rig.ok("herdr_interrupt", json!({"thread": "w1:p1"}));
+            assert_eq!(rested["interrupted"], false, "{status}");
+            assert_eq!(rested["thread"], key("w1:p1"));
+            assert!(rested["state"].is_string());
+            assert!(rested["next"].as_str().unwrap().contains("no key"));
+            assert!(rig.fake.take("agent.send_keys").is_empty(), "{status}");
+            assert!(rig.fake.take("agent.wait").is_empty(), "{status}");
+        }
+    }
+
+    #[test]
+    fn an_interrupt_dismisses_a_blocked_agents_prompt_and_waits_for_it_to_rest() {
+        let mut rig = rig(vec![resumable("w1:p1", "blocked", 3)], None);
+        rig.fake.on("agent.wait", |agents| {
+            agents[0]["agent_status"] = json!("idle");
+            agents[0]["state_change_seq"] = json!(4);
+        });
+        let stopped = rig.ok("herdr_interrupt", json!({"thread": "w1:p1"}));
+        assert_eq!(stopped["interrupted"], true);
+        assert_ne!(stopped["state"], "blocked");
+        assert_eq!(
+            rig.fake.take("agent.send_keys"),
+            [json!({"target": "w1:p1", "keys": ["esc"]})]
+        );
+        assert_eq!(
+            rig.fake.take("agent.wait"),
+            [json!({"target": "w1:p1", "until": ["idle", "done"], "timeout_ms": 10_000})]
+        );
+    }
+
+    #[test]
+    fn an_agent_still_working_when_the_wait_runs_out_is_answered_as_not_interrupted() {
+        let mut rig = rig(vec![resumable("w1:p1", "working", 3)], None);
+        rig.refuse("agent.wait", "timeout");
+        let stuck = rig.ok("herdr_interrupt", json!({"thread": "w1:p1"}));
+        assert_eq!(
+            (&stuck["interrupted"], &stuck["state"]),
+            (&json!(false), &json!("working"))
+        );
+        assert!(stuck["next"].as_str().unwrap().contains("herdr_read"));
+        assert_eq!(rig.fake.take("agent.send_keys").len(), 1, "pressed once");
+    }
+
+    #[test]
+    fn the_callers_own_thread_is_never_interrupted_wherever_herdr_moved_its_pane() {
+        let mut own = resumable("w1:p9", "working", 3);
+        own["terminal_id"] = json!("t-w1:p1");
+        let mut rig = rig(vec![own, resumable("w1:p2", "working", 4)], Some("w1:p1"));
+        let moved = &rig.fake.moved;
+        moved.lock().unwrap().insert("w1:p1".into(), "w1:p9".into());
+        let error = rig.failure("herdr_interrupt", json!({"thread": key("w1:p9")}));
+        assert_eq!(error["code"], "own_thread");
+        assert!(rig.fake.take("agent.send_keys").is_empty());
+
+        rig.ok("herdr_interrupt", json!({"thread": key("w1:p2")}));
+        assert_eq!(rig.fake.take("agent.send_keys")[0]["target"], "w1:p2");
+    }
+
+    #[test]
+    fn each_agent_is_pressed_the_keys_it_documents_and_one_that_documents_none_is_refused() {
+        let pressed = [
+            ("codex", "working", json!(["esc"])),
+            ("pi", "blocked", json!(["esc"])),
+            ("agy", "working", json!(["esc"])),
+        ];
+        for (harness, status, keys) in pressed {
+            let mut agent = resumable("w1:p1", status, 3);
+            agent["agent"] = json!(harness);
+            let mut rig = rig(vec![agent], None);
+            rig.ok("herdr_interrupt", json!({"thread": "w1:p1"}));
+            let sent = rig.fake.take("agent.send_keys");
+            assert_eq!(
+                sent,
+                [json!({"target": "w1:p1", "keys": keys})],
+                "{harness}"
+            );
+        }
+        let unsupported = [
+            ("agy", "blocked"),
+            ("opencode", "blocked"),
+            ("some-other-agent", "working"),
+        ];
+        for (harness, status) in unsupported {
+            let mut agent = resumable("w1:p1", status, 3);
+            agent["agent"] = json!(harness);
+            let mut rig = rig(vec![agent], None);
+            let error = rig.failure("herdr_interrupt", json!({"thread": "w1:p1"}));
+            assert_eq!(error["code"], "interrupt_unsupported", "{harness}");
+            assert!(error["message"].as_str().unwrap().contains("ask the user"));
+            assert!(rig.fake.take("agent.send_keys").is_empty(), "{harness}");
+        }
+    }
+
+    #[test]
+    fn opencode_is_pressed_escape_twice_a_key_at_a_time() {
+        let mut agent = resumable("w1:p1", "working", 3);
+        agent["agent"] = json!("opencode");
+        let mut rig = rig(vec![agent], None);
+        rig.ok("herdr_interrupt", json!({"thread": "w1:p1"}));
+        let once = json!({"target": "w1:p1", "keys": ["esc"]});
+        assert_eq!(rig.fake.take("agent.send_keys"), [once.clone(), once]);
+
+        rig.fake.on("agent.send_keys", |agents| {
+            agents[0]["agent_status"] = json!("blocked");
+        });
+        rig.ok("herdr_interrupt", json!({"thread": "w1:p1"}));
+        let sent = rig.fake.take("agent.send_keys");
+        assert_eq!(sent.len(), 1, "the second is not pressed into a prompt");
+    }
+
+    #[test]
+    fn a_caller_herdr_cannot_place_interrupts_nothing() {
+        let mut rig = rig(vec![resumable("w1:p1", "working", 3)], Some("w1:p1"));
+        rig.fake.fail("pane.get");
+        let error = rig.failure("herdr_interrupt", json!({"thread": "w1:p1"}));
+        assert_eq!(error["code"], "herdr_unavailable");
+        assert!(error["message"].as_str().unwrap().contains("your own"));
+        assert!(rig.fake.take("agent.send_keys").is_empty());
+    }
+
+    #[test]
+    fn an_interrupt_answers_with_what_herdr_says_now_not_what_the_list_held() {
+        let mut rig = rig(vec![resumable("w1:p1", "working", 3)], None);
+        rig.fake.on("agent.view.set", |agents| {
+            agents[0]["agent_status"] = json!("idle");
+        });
+        let rested = rig.ok("herdr_interrupt", json!({"thread": "w1:p1"}));
+        assert_eq!(
+            (&rested["interrupted"], &rested["state"]),
+            (&json!(false), &json!("idle"))
+        );
+        assert!(rig.fake.take("agent.send_keys").is_empty());
+
+        let mut rig = self::rig(vec![resumable("w1:p1", "working", 3)], None);
+        rig.fake.on("agent.wait", |agents| {
+            agents[0]["agent_status"] = json!("blocked");
+            agents[0]["state_change_seq"] = json!(4);
+        });
+        let asked = rig.ok("herdr_interrupt", json!({"thread": "w1:p1"}));
+        assert_eq!(
+            (&asked["interrupted"], &asked["state"]),
+            (&json!(true), &json!("blocked"))
+        );
+        assert!(asked["next"].as_str().unwrap().contains("ask the user"));
     }
 
     #[test]

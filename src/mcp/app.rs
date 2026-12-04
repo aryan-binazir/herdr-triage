@@ -13,11 +13,12 @@ use serde_json::{Value, json};
 use super::Env;
 use super::config::{Config, HARNESSES};
 use super::ops::{
-    Awaited, Done, Failure, GONE, LIST_DEFAULT, LaunchArgs, NEVER_STOPPED, READ_DEFAULT_CHARS,
-    READ_DEFAULT_LINES, READ_MAX_CHARS, READ_MAX_LINES, Run, SENT, Tool, WAIT_DEFAULT_MS,
-    WAIT_MAX_MS, WaitArgs, after_launch, after_wait, cancelled, capabilities, decode, one_line,
-    out_of_time, rfc3339, selection_json, slug, snooze_until, stopped_thread, suffix, typeable,
-    wait_threads, waited_for_several,
+    Awaited, Done, Failure, GONE, KEY_GAP, LIST_DEFAULT, LaunchArgs, NEVER_STOPPED, NOT_MID_TURN,
+    READ_DEFAULT_CHARS, READ_DEFAULT_LINES, READ_MAX_CHARS, READ_MAX_LINES, Run, SENT, Tool,
+    WAIT_DEFAULT_MS, WAIT_MAX_MS, WaitArgs, after_interrupt, after_launch, after_wait, cancelled,
+    capabilities, decode, interrupt_keys, one_line, out_of_time, own_thread, rfc3339,
+    selection_json, slug, snooze_until, stopped_thread, suffix, typeable, wait_threads,
+    waited_for_several,
 };
 use crate::herdr::compact_screen;
 
@@ -26,8 +27,10 @@ Starts and drives coding agents in the user's Herdr app. Each agent is a thread 
 their own triage list. herdr_launch starts one in a project, in a new Git worktree; then \
 herdr_wait for its turn to end and herdr_read what it did. Reach for threads marked `mine` (the \
 ones you launched) unless the user names another. A thread whose state is `blocked` is waiting on \
-an approval or a question that is the user's to answer: report it, never answer it. Settled and \
-snoozed threads are put away, not closed: their agents keep running.";
+an approval or a question that is the user's to answer: report it, never answer it. \
+herdr_interrupt stops a turn that is going wrong; on a blocked thread it dismisses that approval \
+or question, so use it there only when the user asks. Settled and snoozed threads are put away, \
+not closed: their agents keep running.";
 
 pub struct Desktop {
     pub hc: PathBuf,
@@ -42,6 +45,8 @@ pub struct Desktop {
     pub startup: Duration,
     /// How long core gets to type a message and say whether its turn started.
     pub send: Duration,
+    /// How long an interrupted agent gets to stop.
+    pub interrupt: Duration,
 }
 
 impl Desktop {
@@ -63,6 +68,7 @@ impl Desktop {
             // Core holds a message up to 60 s for the person's unfinished draft, then watches 5 s
             // for the turn to start.
             send: Duration::from_secs(70),
+            interrupt: Duration::from_secs(10),
         }
     }
 }
@@ -852,7 +858,7 @@ fn thread_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_send",
             title: "Message an agent",
-            description: "Send a message to a thread's agent, as if typed at its prompt. Any thread can be reached; prefer ones marked `mine`. Refused with `agent_working` mid-turn (herdr_wait first), and with `agent_blocked` while the agent waits on an approval or a question. Next: herdr_wait.",
+            description: "Send a message to a thread's agent, as if typed at its prompt. Any thread can be reached; prefer ones marked `mine`. Refused with `agent_working` mid-turn (herdr_wait first, or herdr_interrupt to stop the turn), and with `agent_blocked` while the agent waits on an approval or a question. Next: herdr_wait.",
             properties: json!({"thread": thread, "message": {"type": "string"}}),
             required: &["thread", "message"],
             read_only: false,
@@ -886,6 +892,16 @@ fn thread_tools() -> Vec<Tool> {
             read_only: true,
             destructive: false,
             run: Run::AppWait(wait_tool),
+        },
+        Tool {
+            name: "herdr_interrupt",
+            title: "Stop an agent's turn",
+            description: "Stop a thread's agent in the middle of its turn, as the user would from its keyboard (Escape), and wait up to ten seconds for it to stop. What the turn was doing is dropped and cannot be resumed; the agent and its conversation stay, so herdr_send can redirect it. An agent that is not mid-turn is pressed no key. On a blocked Claude Code, Codex or Pi it dismisses the approval or question instead of answering it, which declines it: do that only when the user asks. Refused on your own thread, on a blocked OpenCode or Antigravity, and for an agent with no documented stop key. `interrupted` says whether it stopped in time.",
+            properties: json!({"thread": thread}),
+            required: &["thread"],
+            read_only: false,
+            destructive: true,
+            run: Run::App(interrupt_tool),
         },
         Tool {
             name: "herdr_threads",
@@ -1517,6 +1533,131 @@ fn wait_for_first(call: &Call, named: Vec<String>, timeout_ms: u64) -> Done {
     }
 }
 
+/// Takes core's word for a thread's state into its answer, and says whether its program ended.
+fn core_says(got: &Value, answer: &mut Value, state: &mut String) -> bool {
+    let seen = got["status"]["state"].as_str();
+    seen.unwrap_or("unknown").clone_into(state);
+    answer["turn"] = got["turn"].clone();
+    let changed = got["status_ms"].as_i64();
+    answer["changed_at"] = changed.map(|at| rfc3339(at / 1000)).into();
+    got["finished_ms"].is_number()
+}
+
+/// Core's own interrupt presses Escape at an agent without waiting for a person there to stop
+/// typing, as its `keys` would. It can still wait behind other input, and core presses it even
+/// after this has given up.
+fn press_stop_key(call: &Call, id: &str) -> Result<(), Failure> {
+    let asked = Instant::now();
+    let pressed = call.hc(&["interrupt", id, "--json", "--timeout", "0"]);
+    pressed.map(drop).map_err(|failure| {
+        if failure.code != "herdr_unavailable" || asked.elapsed() < call.app.patience {
+            return failure;
+        }
+        let said = failure.message.trim_end_matches('.');
+        Failure::new(
+            "herdr_unavailable",
+            format!(
+                "{said}. Core may still press the key in {id} later: herdr_read it before \
+                 trying again."
+            ),
+        )
+    })
+}
+
+const INTERRUPT_POLL: Duration = Duration::from_millis(200);
+const EXITED: &str = "Its program ended: herdr_threads shows whether the thread is still there.";
+
+/// Core knows an agent's state first, so it alone decides whether a key is pressed and when the
+/// agent has stopped; the app's list can still show a turn that ended or an agent that left.
+fn interrupt_tool(call: &Call, arguments: Value) -> Done {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        thread: String,
+    }
+    let args: Args = decode(arguments)?;
+    let id = args.thread.as_str();
+    let listing = call.listing()?;
+    let thread = call.find(&listing, id)?;
+    if call.app.caller_terminal.as_deref() == Some(id) {
+        return Err(own_thread());
+    }
+    let mut result = thread.describe();
+    let core = &thread.got["status"];
+    let blocked = match core["state"].as_str() {
+        Some("working") => false,
+        Some("blocked") => true,
+        at_rest => {
+            if matches!(thread.status(), "working" | "blocked") {
+                result["state"] = at_rest.unwrap_or("unknown").into();
+            }
+            result["interrupted"] = false.into();
+            result["next"] = NOT_MID_TURN.into();
+            return Ok(result);
+        }
+    };
+    let keys = interrupt_keys(core["app"].as_str().unwrap_or_default(), blocked)?;
+    let escape = |key: &&str| matches!(key.to_ascii_lowercase().as_str(), "esc" | "escape");
+    if let Some(other) = thread.got["stop"].as_str().filter(|key| !escape(key)) {
+        return Err(Failure::new(
+            "interrupt_unsupported",
+            format!(
+                "{id}'s template makes `{other}` its stop key, not the Escape its agent \
+                 documents, so none was pressed: ask the user to stop it."
+            ),
+        ));
+    }
+    let mut state = if blocked { "blocked" } else { "working" }.to_owned();
+    for pressed in 0..keys.len() {
+        if pressed > 0 {
+            thread::sleep(KEY_GAP);
+            let now = call.hc(&["get", id, "--json"])?;
+            if core_says(&now, &mut result, &mut state) || state != "working" {
+                break;
+            }
+        }
+        press_stop_key(call, id)?;
+    }
+    let until = Instant::now() + call.app.interrupt;
+    let (mut next, mut polled) = (None, false);
+    let interrupted = loop {
+        let stopped = match state.as_str() {
+            "working" | "unknown" => false,
+            // Escape leaves a dismissed prompt's agent at rest; one still blocked was not stopped.
+            "blocked" => !blocked,
+            _ => true,
+        };
+        if stopped {
+            break true;
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break false;
+        }
+        if polled {
+            thread::sleep(INTERRUPT_POLL.min(left));
+        }
+        polled = true;
+        let left = until.saturating_duration_since(Instant::now());
+        let exited = match call.hc_within(&["get", id, "--json"], left.min(call.app.patience)) {
+            Ok(got) => core_says(&got, &mut result, &mut state),
+            Err(gone) if gone.code == "not_found" => true,
+            Err(slow) if slow.code == "herdr_unavailable" => false,
+            Err(failure) => return Err(failure),
+        };
+        if exited {
+            "unknown".clone_into(&mut state);
+            next = Some(EXITED);
+            break true;
+        }
+    };
+    let next = next.unwrap_or(after_interrupt(interrupted, state == "blocked"));
+    result["next"] = next.into();
+    result["state"] = state.into();
+    result["interrupted"] = interrupted.into();
+    Ok(result)
+}
+
 pub(super) fn threads_tool(call: &Call, arguments: Value) -> Done {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -1794,6 +1935,7 @@ exit 0
         patience: Duration,
         startup: Duration,
         send: Duration,
+        interrupt: Duration,
     }
 
     fn rig() -> Rig {
@@ -1816,6 +1958,7 @@ exit 0
             patience: Duration::from_secs(30),
             startup: Duration::from_secs(5),
             send: Duration::from_secs(30),
+            interrupt: Duration::from_secs(5),
         }
     }
 
@@ -1852,6 +1995,7 @@ exit 0
                     patience: self.patience,
                     startup: self.startup,
                     send: self.send,
+                    interrupt: self.interrupt,
                 }),
             }
         }
@@ -2016,7 +2160,7 @@ exit 0
     }
 
     #[test]
-    fn a_client_is_told_it_drives_the_app_and_offered_the_same_eight_tools() {
+    fn a_client_is_told_it_drives_the_app_and_offered_the_same_nine_tools() {
         let rig = rig();
         let hello = rig.request("initialize", json!({}));
         let instructions = hello["instructions"].as_str().unwrap();
@@ -2040,6 +2184,7 @@ exit 0
                 "herdr_send",
                 "herdr_read",
                 "herdr_wait",
+                "herdr_interrupt",
                 "herdr_threads",
                 "herdr_organize"
             ]
@@ -2606,6 +2751,182 @@ exit 0
             tab("tb3", "3", false, json!([agent("t3", "idle")])),
         ]);
         rig.shows(&json!([space("sp1", "alpha", "/src/alpha", tabs)]));
+    }
+
+    fn core_reports(rig: &Rig, terminal: &str, app: &str, at_first: &[&str], then: &str) {
+        let got = |state: &str| {
+            json!({"address": terminal, "cwd": "/src/alpha", "labels": {}, "state": "live",
+                "status": {"app": app, "state": state}, "status_ms": STATUS_MS, "turn": 2})
+        };
+        let command = format!("hc get {terminal}");
+        rig.says(&command, &got(then));
+        if let Some(first) = at_first.first() {
+            assert!(at_first.iter().all(|state| state == first));
+            let times = u32::try_from(at_first.len()).unwrap();
+            rig.says_at_first(&command, times, &got(first));
+        }
+    }
+
+    fn core_reports_at_first(rig: &Rig, terminal: &str, app: &str, state: &str) {
+        let got = json!({"address": terminal, "cwd": "/src/alpha", "labels": {}, "state": "live",
+            "status": {"app": app, "state": state}, "status_ms": STATUS_MS, "turn": 2});
+        rig.says_at_first(&format!("hc get {terminal}"), 1, &got);
+    }
+
+    fn pressed(rig: &Rig) -> Vec<String> {
+        let keys = |ran: &String| ran.starts_with("hc interrupt ") || ran.starts_with("hc keys ");
+        rig.ran().into_iter().filter(keys).collect()
+    }
+
+    #[test]
+    fn an_interrupt_presses_escape_at_a_working_agent_and_answers_once_core_says_it_stopped() {
+        let rig = rig();
+        three_agents(&rig);
+        core_reports(&rig, "t1", "claude-code", &["working", "working"], "idle");
+        let stopped = rig.ok("herdr_interrupt", json!({"thread": "t1"}));
+        assert_eq!(
+            rig.ran(),
+            [
+                "herdr-app ls",
+                "hc get t1 --json",
+                "hc interrupt t1 --json --timeout 0",
+                "hc get t1 --json",
+                "hc get t1 --json",
+            ],
+            "core is asked until it says the turn is over, and the app is not asked again"
+        );
+        assert_eq!(
+            (
+                &stopped["interrupted"],
+                &stopped["thread"],
+                &stopped["state"]
+            ),
+            (&json!(true), &json!("t1"), &json!("idle")),
+            "the state is core's, whatever the app's list still shows"
+        );
+        assert!(stopped["next"].as_str().unwrap().contains("herdr_send"));
+    }
+
+    #[test]
+    fn an_agent_core_does_not_say_is_mid_turn_is_pressed_no_key_whatever_the_list_shows() {
+        let rig = rig();
+        three_agents(&rig);
+        core_reports(&rig, "t1", "claude-code", &[], "idle");
+        let gone = json!({"address": "t2", "cwd": "/src/alpha", "labels": {}, "state": "live",
+            "status": null, "status_ms": STATUS_MS, "turn": 2});
+        rig.says("hc get t2", &gone);
+        for (thread, state) in [("t1", "idle"), ("t2", "unknown"), ("t3", "idle")] {
+            let rested = rig.ok("herdr_interrupt", json!({"thread": thread}));
+            assert_eq!(
+                (&rested["interrupted"], &rested["state"]),
+                (&json!(false), &json!(state)),
+                "{thread}"
+            );
+            assert!(rested["next"].as_str().unwrap().contains("no key"));
+            assert_eq!(
+                rig.ran(),
+                ["herdr-app ls".to_owned(), format!("hc get {thread} --json")]
+            );
+        }
+    }
+
+    #[test]
+    fn a_prompt_that_stays_up_after_the_key_is_answered_as_not_interrupted() {
+        let mut rig = rig();
+        rig.interrupt = Duration::from_millis(300);
+        three_agents(&rig);
+        let stuck = rig.ok("herdr_interrupt", json!({"thread": "t2"}));
+        assert_eq!(
+            (&stuck["interrupted"], &stuck["state"]),
+            (&json!(false), &json!("blocked"))
+        );
+        assert!(stuck["next"].as_str().unwrap().contains("herdr_read"));
+        assert_eq!(
+            pressed(&rig),
+            ["hc interrupt t2 --json --timeout 0"],
+            "pressed once"
+        );
+    }
+
+    #[test]
+    fn a_dismissed_prompt_counts_as_interrupted_only_once_the_agent_rests() {
+        let rig = rig();
+        three_agents(&rig);
+        core_reports(&rig, "t2", "codex", &["blocked", "blocked"], "idle");
+        let stopped = rig.ok("herdr_interrupt", json!({"thread": "t2"}));
+        assert_eq!(stopped["interrupted"], true);
+        assert_eq!(pressed(&rig), ["hc interrupt t2 --json --timeout 0"]);
+
+        core_reports(&rig, "t1", "opencode", &["working"], "blocked");
+        let asked = rig.ok("herdr_interrupt", json!({"thread": "t1"}));
+        assert_eq!(
+            (&asked["interrupted"], &asked["state"]),
+            (&json!(true), &json!("blocked")),
+            "it left its turn for a prompt"
+        );
+        assert!(asked["next"].as_str().unwrap().contains("ask the user"));
+        assert_eq!(
+            pressed(&rig),
+            ["hc interrupt t1 --json --timeout 0"],
+            "the second Escape is not pressed into the prompt"
+        );
+    }
+
+    #[test]
+    fn opencode_is_pressed_escape_twice_while_core_says_it_still_works() {
+        let rig = rig();
+        three_agents(&rig);
+        core_reports(&rig, "t1", "opencode", &["working", "working"], "idle");
+        let stopped = rig.ok("herdr_interrupt", json!({"thread": "t1"}));
+        assert_eq!(stopped["interrupted"], true);
+        assert_eq!(
+            rig.ran()[2..],
+            [
+                "hc interrupt t1 --json --timeout 0",
+                "hc get t1 --json",
+                "hc interrupt t1 --json --timeout 0",
+                "hc get t1 --json",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_callers_own_terminal_and_an_agent_with_no_documented_key_are_pressed_nothing() {
+        let mut rig = rig();
+        rig.caller_terminal = Some("t1");
+        three_agents(&rig);
+        let error = rig.failure("herdr_interrupt", json!({"thread": "t1"}));
+        assert_eq!(error["code"], "own_thread");
+
+        for harness in ["antigravity", "opencode"] {
+            core_reports(&rig, "t2", harness, &[], "blocked");
+            let error = rig.failure("herdr_interrupt", json!({"thread": "t2"}));
+            assert_eq!(error["code"], "interrupt_unsupported", "{harness}");
+        }
+        assert!(pressed(&rig).is_empty());
+
+        let mut remapped = json!({"address": "t2", "cwd": "/src/alpha", "labels": {},
+            "state": "live", "status": {"app": "codex", "state": "blocked"}, "stop": "ctrl+c",
+            "status_ms": STATUS_MS, "turn": 2});
+        rig.says("hc get t2", &remapped);
+        let error = rig.failure("herdr_interrupt", json!({"thread": "t2"}));
+        assert_eq!(error["code"], "interrupt_unsupported");
+        assert!(error["message"].as_str().unwrap().contains("ctrl+c"));
+        assert!(pressed(&rig).is_empty());
+
+        remapped["stop"] = json!("Escape");
+        remapped["finished_ms"] = json!(STATUS_MS);
+        remapped["status"] = json!(null);
+        rig.says("hc get t2", &remapped);
+        core_reports_at_first(&rig, "t2", "codex", "working");
+        let ended = rig.ok("herdr_interrupt", json!({"thread": "t2"}));
+        assert_eq!(ended["interrupted"], true);
+        assert!(ended["next"].as_str().unwrap().contains("program ended"));
+        assert_eq!(pressed(&rig).len(), 1);
+
+        core_reports(&rig, "t2", "antigravity", &["working"], "idle");
+        rig.ok("herdr_interrupt", json!({"thread": "t2"}));
+        assert_eq!(pressed(&rig), ["hc interrupt t2 --json --timeout 0"]);
     }
 
     #[test]
