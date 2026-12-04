@@ -262,11 +262,12 @@ edit your files.
 A program that polls, rather than a model, can read the same thread rows without an MCP session:
 
 ```sh
-"$server" threads --json [--mine] [--include-settled] [--limit N]   # $server: see "Connect a client"
+"$server" threads --json [--app] [--mine] [--include-settled] [--limit N]   # $server: see "Connect a client"
 ```
 
 It prints `herdr_threads`'s answer as one line of JSON, `{"threads": [...], "more": N}`, and the
-flags are its arguments (50 rows by default; `more` counts the rest). Like the server, it follows
+flags are its arguments (50 rows by default; `more` counts the rest; `--app` reads the
+[Herdr app](#herdr-app) instead). Like the server, it follows
 `HERDR_SOCKET_PATH`, `HERDR_PANE_ID` (`--mine` then means threads launched from that pane), the
 plugin state directory and the off switch above. When it cannot answer, it prints nothing on
 stdout, says why on stderr (`herdr_unavailable: can't reach Herdr at <socket>: ...` when Herdr is
@@ -440,12 +441,13 @@ and switches to it, and binds `alt-a` to focus the list if that key is free. You
 left as it was (`ctrl-shift-l` switches between them). The layout and key steps need `jq`;
 without it, or to do it by hand, give your layout's `agents` block the content
 `{"mod": "triage"}` and bind a key to `triage.focus` in `keys.json`. Run it again to update.
-`HERDR_TRIAGE_KEY=alt-t` picks another key (empty: none), `HERDR_TRIAGE_REF=v0.2.19` a release.
+`HERDR_TRIAGE_KEY=alt-t` picks another key (empty: none), `HERDR_TRIAGE_REF=v0.2.20` a release.
 
 From a checkout, `sh herdr-app/install.sh` installs that copy. Herdr's own agent can also add it
 from [`herdr-app/`](herdr-app), which has the `RECIPE.md` it reads.
 
-The mod writes labels with `hc label` and runs app commands; it reaches no network.
+The mod writes labels with `hc label` and runs app commands (`n` starts the agent you pick); it
+reaches no network.
 
 ### Keys
 
@@ -455,38 +457,50 @@ The mod writes labels with `hc label` and runs app commands; it reaches no netwo
 |---|---|
 | `j` / `k`, arrows | Move. `g` / `G` jump to the first and last row |
 | `enter` | Go to the thread, or fold the section under the cursor |
-| `s` | Settle, or take a settle back |
-| `z` | Snooze: `1`–`5` pick 1h, 3h, today 18:00, tomorrow 09:00 or Mon 09:00. On a snoozed thread: wake |
-| `u` | Mark unread, or read |
+| `s` | Settle, or take a settle back. On a working agent: settle it when its turn ends (`s` again calls it off) |
+| `z` | Snooze: `1`–`5` pick 1h, 3h, today 18:00, tomorrow 09:00 or next Mon 09:00. On a snoozed thread: wake |
+| `u` | Mark a done, unread or woke thread read; any other, unread |
 | `p` | Pin, or unpin |
 | `r` | Rename the thread's tab |
+| `n` | New agent where the thread lives: `1`–`4` start claude, codex, opencode or pi in a new tab; `w` opens the app's new-worktree dialog |
+| `U` | Undo the last settle, snooze, wake, unread or pin, once (the list names it: `U undo settle “docs”`) |
 | `esc` / `q` | Back to the terminal you were in |
 
 <img src="docs/app-snooze.png" alt="The snooze choices at the top of the list after pressing z" width="320">
 
+The mod also has a `triage.next` command, which goes to the thread that needs you most: blocked
+first, then done, unread or woke, never a parked one or the one you are on. Bind a key to it in
+`keys.json` (`"alt-w": "triage.next"`).
+
 ### How it differs from the terminal plugin
 
-- **Settle and snooze put the thread's tab away** with the app's own `tab.settle`; nothing is
-  closed and nothing has to be resumed. The agent keeps running, and the app brings the tab back
-  by itself when the agent finishes or blocks. A snoozed thread that comes back, early or on
-  time, is marked *woke* until you look at it; when its time comes you also get a
-  `Woke: <thread>` notification. The shipped tab bar still lists a settled tab; `tab.next` and
-  `tab.prev` skip it.
-- **It is by tab.** Two agents split in one tab are put away and brought back together.
-- **Settle is refused while an agent is blocked**, as in the plugin; snooze works in any state.
-  Settling unpins, and pinning or marking unread brings a put-away thread back.
-- **No closed threads and no undo:** the app keeps no record of an agent after
-  its terminal ends.
+The [triage rules](#triage-rules) are the plugin's: the order, what `s`, `z`, `u`, `p` and `U` do
+in each state, what is refused (`can't settle a blocked agent`), where the cursor goes after a
+settle or snooze, the snooze times and when `today 18:00` is crossed out. What differs comes from
+the app:
 
-The state is the app's own where it has one, and two labels on the terminal for the rest, so other
+- **Settle and snooze put the thread's tab away** with the app's own `tab.settle`; nothing is
+  closed and nothing has to be resumed, so there are no closed threads, no reopening and no
+  `D`. The agent keeps running. The shipped tab bar still lists a settled tab; `tab.next` and
+  `tab.prev` skip it.
+- **The app brings a put-away tab back** by itself when its agent finishes or blocks. For a
+  settled thread that is the rule anyway. A snoozed one wakes early only if it blocked or you
+  went to it: one that just finished is put away again, within five seconds.
+- **It is by tab.** Two agents split in one tab are put away and brought back together.
+- **No search, row digits or preview**: the list is the sidebar, with the terminals beside it.
+- **Undo** does not cover a rename; the app's own rename prompt does that one.
+
+The state is the app's own where it has one, and labels on the terminal for the rest, so other
 programs can read and change it (`hc get t7 --json`, `hc label t7 triage.unread=1`):
 
 | State | Where it is kept |
 |---|---|
-| Settled | The tab is settled (`settled` in `herdr-app ls`; `tab.settle` / `tab.unsettle`) |
-| Snoozed | A settled tab, and the label `triage.until`: when it ends, in ms since the epoch |
-| Woke | `triage.until` on a thread that is not snoozed |
-| Unread | The label `triage.unread=1` |
+| Settled | The tab is settled (`settled` in `herdr-app ls`; `tab.settle` / `tab.unsettle`), with no `triage.until` |
+| Snoozed | The label `triage.until`, a time still ahead, in ms since the epoch. The mod keeps its tab settled |
+| Woke | A `triage.until` that has passed |
+| Unread | The label `triage.unread`: `1` marked, `2` marked and you have been elsewhere since (coming back reads it) |
+| Settles when done | The label `triage.settle=1` |
+| Read | The app's `herdr.seen`: the agent's turn you have seen. A later turn that finished shows as done |
 | Pinned | The app's pin (`terminal.pin`, label `herdr.pinned`) |
 
 ### MCP server
@@ -499,18 +513,25 @@ cargo install --locked --git https://github.com/aryan-binazir/herdr-triage
 claude mcp add --scope user herdr -- herdr-triage mcp --app   # or any client's stdio server entry
 ```
 
-`mcp --app` offers the same eight tools over `hc` and `herdr-app`, with the app open. What
-changes:
+`mcp --app` offers the same eight tools over `hc` and `herdr-app`, with the app open, and reads
+and writes the state above, so the list and the server agree. What changes:
 
 - A thread's id is its terminal (`t7`).
 - `herdr_launch` makes the worktree itself, under the app's `worktrees.directory`, and opens it
-  as a new space. Its first message reaches the agent as a command-line argument, so it can't
-  start with `-`; send such a message with `herdr_send` once the agent is up. A client started
-  outside a Herdr terminal has to pass `project`, and a space on another machine takes no launch.
-- `herdr_organize` has no `reopen`, `undo` or `forget`, and its `rename` names the tab.
+  as a new space named by `label` (left out: the branch). It then waits up to 40 seconds for the
+  agent to come up and types the first message, as `herdr_send` would. An agent that comes up
+  at a dialog is not sent it (`ready: false`); one that never comes up fails the launch with
+  what its terminal shows, and the worktree stays. A client started outside a Herdr terminal
+  has to pass `project`, and a space on another machine takes no launch.
+- `herdr_organize` has no `reopen`, `undo` or `forget`, and its `rename` names the tab. As in
+  the plugin, it refuses to settle a working or blocked agent and to mark one unread.
+- Thread rows carry `turn` (the agent's turn count) in place of `state_change_seq`; compare it
+  and `changed_at` between calls.
 - A message sent from inside a Herdr terminal arrives marked with the sender
   (`<hc from="t3">…</hc>`): that is the app's doing.
+- `mcp connect` writes the plugin's entry only; add `--app` to a client's entry by hand, as above.
 
+The [feed](#a-feed-for-a-watcher) takes the same switch: `herdr-triage threads --json --app`.
 `mcp.yaml` and its `enabled` switch are the same file.
 
 ## Configuration

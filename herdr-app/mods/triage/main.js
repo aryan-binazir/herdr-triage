@@ -1,7 +1,8 @@
 // Triage for the Herdr app: the agents list as the threads that need you, then Working,
 // Snoozed and Settled (agents.js draws it, triage.js holds the rules). It takes the
 // keyboard on its "focus" command: bind a key to `triage.focus`, or move onto it with
-// the pane keys. sidebar.js keeps it usable in the shipped sidebar's narrow rail.
+// the pane keys. Its "next" command (`triage.next`) goes to the next thread that needs
+// you. sidebar.js keeps it usable in the shipped sidebar's narrow rail.
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
@@ -17,7 +18,9 @@ export default class Triage extends View {
     this.pressed = 0;
     cx.spawn(async (cx) => {
       for (;;) {
-        if (await nextCommand() === "focus") {
+        const command = await nextCommand();
+        if (command === "next") this.agents.next();
+        if (command === "focus") {
           this.handle.focus();
           // A popup that sent the command gives the keyboard back to the terminal as it
           // closes, so take it again, unless a key has been pressed here meanwhile.
@@ -30,8 +33,9 @@ export default class Triage extends View {
         cx.notify();
       }
     });
-    // Nothing tells a mod that it lost the keyboard (a click on a terminal), so look.
-    cx.timer.every(500, (cx) => { if (this.keyboard) cx.notify(); });
+    // Nothing tells a mod that it lost the keyboard (a click on a terminal), so look; and
+    // look again at a thread a key has just changed, once the app shows the change.
+    cx.timer.every(500, (cx) => { if (this.keyboard || this.agents.busy.size) cx.notify(); });
   }
 
   key(e, cx) {
@@ -60,7 +64,7 @@ export default class Triage extends View {
       .when(!narrow, el => el.child(h_flex().h(30).flex_none().px(8).mx(8).mt(6).gap(6).items_center()
         .text_size(11.5).font_medium().text_color(keyboard ? t.accent : t.dim).child("Agents")
         .when(count > 0, el => el.child(div().text_color(t.dim).opacity(0.8).child(String(count))))
-        .when(keyboard, el => el.child(div().flex_1().min_w(0).truncate().font_normal().text_color(t.dim).child("j k ⏎ s z u p r esc")))))
+        .when(keyboard, el => el.child(div().flex_1().min_w(0).truncate().font_normal().text_color(t.dim).child("j k ⏎ s z u p r n U esc")))))
       .when(!narrow && rows.length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
         .child("Agents show up here once they report their status.")))
       .child(v_flex().id("triage-list").flex_1().min_h(0).px(narrow ? 0 : 8).track_scroll(this.scroll)

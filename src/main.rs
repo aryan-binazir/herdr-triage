@@ -58,7 +58,7 @@ fn main() -> ExitCode {
             None => Err(io::Error::other("wake-at needs a unix time")),
         },
         _ => Err(io::Error::other(
-            "usage: herdr-triage <open|sync|startup|next|threads --json|mcp [connect|--app]|wake-at TIME>",
+            "usage: herdr-triage <open|sync|startup|next|threads --json [--app]|mcp [connect|--app]|wake-at TIME>",
         )),
     };
     match result {

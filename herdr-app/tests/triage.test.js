@@ -1,20 +1,28 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { arrange, follow, plan, snoozeChoices } from "../mods/triage/triage.js";
+import { arrange, attention, display, follow, needsYou, plan, restore, snoozeChoices, upkeep, words } from "../mods/triage/triage.js";
 
-const NOW = Date.UTC(2026, 0, 5, 12, 0);
+const NOW = new Date(2026, 0, 5, 12, 0).getTime(); // a Monday, noon
 const HOUR = 3600000;
 const thread = (address, more = {}) => ({
-  address, tab: `tab-${address}`, status: "idle", pinned: false, settled: false, until: null, unread: false, changed: 0, ...more,
+  address, tab: `tab-${address}`, pane: `pane-${address}`, status: "idle", pinned: false, settled: false, until: null,
+  unread: 0, queued: false, changed: 0, turn: 3, ...more,
 });
 const addresses = list => list.map(t => t.address);
+
+const settle = ["run", "tab.settle", { id: "tab-t1" }];
+const unsettle = ["run", "tab.unsettle", { id: "tab-t1" }];
+const label = (...pairs) => ["label", "t1", ...pairs];
+const unpin = ["run", "terminal.pin", { terminal: "t1", pinned: false }];
+const steps = (verb, more, until) => plan(verb, thread("t1", more), NOW, until).steps;
+const refused = (verb, more) => plan(verb, thread("t1", more), NOW).refused;
 
 test("threads that need you sit on top, the rest under Working, Snoozed and Settled", () => {
   const sections = arrange([
     thread("busy", { status: "working" }),
-    thread("asks", { status: "blocked" }),
-    thread("finished", { status: "done" }),
-    thread("waiting"),
+    thread("asks", { status: "blocked", changed: 3 }),
+    thread("finished", { status: "done", changed: 2 }),
+    thread("waiting", { changed: 1 }),
     thread("put-away", { settled: true }),
     thread("later", { settled: true, until: NOW + HOUR }),
   ], NOW);
@@ -24,107 +32,185 @@ test("threads that need you sit on top, the rest under Working, Snoozed and Sett
   assert.deepEqual(addresses(sections.settled), ["put-away"]);
 });
 
-test("a snooze that ran out, or that the app ended early, comes back on top", () => {
-  const sections = arrange([
-    thread("ran-out", { settled: true, until: NOW - 1 }),
-    thread("brought-back", { status: "done", until: NOW + HOUR }),
-    thread("still-out", { settled: true, until: NOW + HOUR }),
-  ], NOW);
-  assert.deepEqual(addresses(sections.top).sort(), ["brought-back", "ran-out"]);
-  assert.deepEqual(addresses(sections.snoozed), ["still-out"]);
-});
-
-test("on top: pinned, then woke, unread, the most urgent, the most recent", () => {
+test("on top: pinned first, then the most recent change, whatever the state", () => {
   const sections = arrange([
     thread("idle-old", { changed: 1 }),
-    thread("idle-new", { changed: 2 }),
-    thread("blocked", { status: "blocked" }),
-    thread("unread", { status: "working", unread: true }),
-    thread("woke", { until: NOW - 1 }),
-    thread("pinned", { status: "working", pinned: true }),
+    thread("blocked", { status: "blocked", changed: 2 }),
+    thread("unread", { unread: 1, changed: 3 }),
+    thread("idle-new", { changed: 4 }),
+    thread("pinned-busy", { status: "working", pinned: true, changed: 0 }),
   ], NOW);
-  assert.deepEqual(addresses(sections.top), ["pinned", "woke", "unread", "blocked", "idle-new", "idle-old"]);
+  assert.deepEqual(addresses(sections.top), ["pinned-busy", "idle-new", "unread", "blocked", "idle-old"]);
+  assert.deepEqual(sections.working, []);
 });
 
-test("snoozed threads list the soonest to wake first", () => {
+test("a snooze holds until its time, whether or not the app has brought the tab back", () => {
   const sections = arrange([
-    thread("tomorrow", { settled: true, until: NOW + 24 * HOUR }),
-    thread("soon", { settled: true, until: NOW + HOUR }),
+    thread("ran-out", { settled: true, until: NOW - 1 }),
+    thread("finished-early", { status: "done", until: NOW + 2 * HOUR }),
+    thread("still-out", { settled: true, until: NOW + HOUR }),
+    thread("pinned-out", { settled: true, pinned: true, until: NOW + 3 * HOUR }),
   ], NOW);
-  assert.deepEqual(addresses(sections.snoozed), ["soon", "tomorrow"]);
+  assert.deepEqual(addresses(sections.top), ["ran-out"]);
+  assert.deepEqual(addresses(sections.snoozed), ["still-out", "finished-early", "pinned-out"]);
 });
 
-const settle = ["run", "tab.settle", { id: "tab-t1" }];
-const unsettle = ["run", "tab.unsettle", { id: "tab-t1" }];
-const label = (...pairs) => ["label", "t1", ...pairs];
-
-test("settle puts the thread's tab away and clears what marked it", () => {
-  assert.deepEqual(plan("settle", thread("t1", { unread: true }), NOW).steps,
-    [label("triage.until=", "triage.unread="), settle]);
+test("a thread shows as blocked or working first, then woke, unread, done, idle", () => {
+  const shown = more => display(thread("t1", more), NOW);
+  assert.equal(shown({ status: "blocked", unread: 1 }), "blocked");
+  assert.equal(shown({ status: "working", unread: 1 }), "working");
+  assert.equal(shown({ status: "done", until: NOW - 1 }), "woke");
+  assert.equal(shown({ status: "done", unread: 2 }), "unread");
+  assert.equal(shown({ status: "done" }), "done");
+  assert.equal(shown({}), "idle");
 });
 
-test("settle and pin exclude each other", () => {
-  assert.deepEqual(plan("settle", thread("t1", { pinned: true }), NOW).steps,
-    [["run", "terminal.pin", { terminal: "t1", pinned: false }], label("triage.until=", "triage.unread="), settle]);
-  assert.deepEqual(plan("pin", thread("t1", { settled: true }), NOW).steps,
+test("the second line names the park, counts a snooze down and says a settle is queued", () => {
+  const said = more => words(thread("t1", more), NOW);
+  assert.deepEqual(said({ settled: true, changed: NOW - 1000 }), { word: "settled", aside: "<1m" });
+  assert.deepEqual(said({ settled: true, until: NOW + 45 * 60000 }), { word: "snoozed", aside: "45m" });
+  assert.deepEqual(said({ settled: true, until: NOW + 45 * 60000 + 1000 }), { word: "snoozed", aside: "46m" });
+  assert.deepEqual(said({ settled: true, until: NOW + 26 * HOUR }), { word: "snoozed", aside: "1d" });
+  assert.deepEqual(said({ status: "working", queued: true, changed: NOW - 3 * 60000 }),
+    { word: "working · settles when done", aside: "3m" });
+  assert.deepEqual(said({ status: "done", unread: 1, changed: NOW - 2 * HOUR }), { word: "unread", aside: "2h" });
+});
+
+test("settle marks the thread read, unpins it and puts its tab away", () => {
+  assert.deepEqual(steps("settle"), [label("triage.until=", "triage.unread=", "triage.settle="), settle]);
+  assert.deepEqual(steps("settle", { status: "done", pinned: true, unread: 1 }),
+    [unpin, label("triage.until=", "triage.unread=", "triage.settle=", "herdr.seen=3"), settle]);
+});
+
+test("settling a working agent waits for its turn to end, and s again calls it off", () => {
+  assert.deepEqual(steps("settle", { status: "working" }), [label("triage.settle=1")]);
+  assert.deepEqual(steps("settle", { status: "working", queued: true }), [label("triage.settle=")]);
+  const turn = more => upkeep(thread("t1", { queued: true, ...more }), NOW, {});
+  assert.equal(turn({ status: "working" }), null);
+  assert.deepEqual(turn({ status: "done", pinned: true }).steps,
+    [unpin, label("triage.until=", "triage.unread=", "triage.settle=", "herdr.seen=3"), settle]);
+  assert.deepEqual(turn({ status: "blocked" }).steps, [label("triage.settle=")]);
+});
+
+test("settle and unread are refused while an agent is busy, in the plugin's words", () => {
+  assert.equal(refused("settle", { status: "blocked" }), "can't settle a blocked agent");
+  assert.equal(refused("unread", { status: "blocked" }), "can't mark unread a blocked agent");
+  assert.equal(refused("unread", { status: "working" }), "can't mark unread a working agent");
+  assert.deepEqual(steps("settle", { status: "blocked" }), []);
+  assert.equal(refused("snooze", { status: "blocked" }), undefined);
+});
+
+test("s takes a settle back, and turns a snooze into a settle", () => {
+  assert.deepEqual(steps("settle", { settled: true }), [unsettle]);
+  assert.deepEqual(steps("settle", { settled: true, until: NOW + HOUR }),
+    [label("triage.until=", "triage.unread=", "triage.settle=")]);
+});
+
+test("snooze puts the tab away until a time, in any state, and z on a snoozed thread wakes it", () => {
+  assert.deepEqual(steps("snooze", { status: "blocked" }, NOW + HOUR),
+    [settle, label(`triage.until=${NOW + HOUR}`, "triage.unread=", "triage.settle=")]);
+  assert.deepEqual(steps("snooze", { settled: true }, NOW + HOUR),
+    [label(`triage.until=${NOW + HOUR}`, "triage.unread=", "triage.settle=")]);
+  assert.deepEqual(steps("snooze", { settled: true, until: NOW + HOUR }), [unsettle, label("triage.until=")]);
+  assert.deepEqual(steps("snooze", {}), []);
+});
+
+test("a snoozed thread wakes early only when it blocks or you go to it", () => {
+  const tended = (more, view = {}) => upkeep(thread("t1", { until: NOW + HOUR, ...more }), NOW, view)?.steps;
+  assert.equal(tended({ settled: true }), undefined);
+  assert.deepEqual(tended({ status: "done" }), [settle], "it finished, the app brought its tab back: the snooze stands");
+  assert.deepEqual(tended({ status: "done" }, { on: "t1", was: "t1" }), [settle], "you were on it all along");
+  assert.deepEqual(tended({ status: "blocked" }), [label("triage.until=")]);
+  assert.deepEqual(tended({}, { on: "t1", was: "t2" }), [label("triage.until=")]);
+  assert.equal(tended({ settled: true, status: "blocked" }), undefined, "snoozed while it was blocked");
+});
+
+test("a snooze that comes due brings the tab back marked woke, until you look at it", () => {
+  const due = thread("t1", { settled: true, until: NOW - 1 });
+  assert.deepEqual(upkeep(due, NOW, {}), { steps: [unsettle], woke: true });
+  const back = thread("t1", { until: NOW - 1 });
+  assert.equal(upkeep(back, NOW, { on: "t2" }), null);
+  assert.deepEqual(upkeep(back, NOW, { on: "t1" }).steps, [label("triage.until=")]);
+  assert.equal(display(back, NOW), "woke");
+});
+
+test("u marks a finished or unread thread read, and any other at rest unread", () => {
+  assert.deepEqual(steps("unread", { status: "done" }), [label("herdr.seen=3")]);
+  assert.deepEqual(steps("unread", { status: "done", turn: undefined }), [], "nothing to tell the app it has seen");
+  assert.deepEqual(steps("unread", { unread: 2 }), [label("triage.unread=")]);
+  assert.deepEqual(steps("unread", { until: NOW - 1 }), [label("triage.until=")]);
+  assert.deepEqual(steps("unread"), [label("triage.unread=1")]);
+  assert.deepEqual(steps("unread", { settled: true }), [label("triage.unread=1"), unsettle]);
+});
+
+test("unread lasts until the agent's next turn, or until you leave and come back", () => {
+  const tended = (more, view) => upkeep(thread("t1", more), NOW, view)?.steps;
+  assert.deepEqual(tended({ unread: 1, status: "working" }, {}), [label("triage.unread=")]);
+  assert.equal(tended({ unread: 1 }, { on: "t1" }), undefined, "marked while you are on it");
+  assert.equal(tended({ unread: 1 }, {}), undefined, "the list has the keyboard");
+  assert.deepEqual(tended({ unread: 1 }, { on: "t2" }), [label("triage.unread=2")]);
+  assert.equal(tended({ unread: 2 }, { on: "t2" }), undefined);
+  assert.deepEqual(tended({ unread: 2 }, { on: "t1" }), [label("triage.unread=")]);
+});
+
+test("pin and settle exclude each other", () => {
+  assert.deepEqual(steps("pin"), [["run", "terminal.pin", { terminal: "t1", pinned: true }]]);
+  assert.deepEqual(steps("pin", { pinned: true }), [unpin]);
+  assert.deepEqual(steps("pin", { settled: true, until: NOW + HOUR }),
     [["run", "terminal.pin", { terminal: "t1", pinned: true }], unsettle, label("triage.until=")]);
 });
 
-test("an agent waiting on you can't be settled, and can be snoozed", () => {
-  const blocked = thread("t1", { status: "blocked" });
-  assert.deepEqual(plan("settle", blocked, NOW), { steps: [], refused: "It is waiting on you: answer it, or snooze it." });
-  assert.deepEqual(plan("snooze", blocked, NOW, NOW + HOUR).steps, [settle, label(`triage.until=${NOW + HOUR}`, "triage.unread=")]);
-});
-
-test("the same key takes a settle or a snooze back", () => {
-  assert.deepEqual(plan("settle", thread("t1", { settled: true }), NOW).steps, [unsettle, label("triage.until=")]);
-  assert.deepEqual(plan("snooze", thread("t1", { settled: true, until: NOW + HOUR }), NOW).steps, [unsettle, label("triage.until=")]);
-});
-
-test("unread marks a thread until it is opened, and brings back one that was put away", () => {
-  assert.deepEqual(plan("unread", thread("t1"), NOW).steps, [label("triage.unread=1")]);
-  assert.deepEqual(plan("unread", thread("t1", { unread: true }), NOW).steps, [label("triage.unread=")]);
-  assert.deepEqual(plan("unread", thread("t1", { settled: true }), NOW).steps, [label("triage.unread=1"), unsettle, label("triage.until=")]);
-});
-
-test("opening a thread goes to its pane and clears woke and unread", () => {
+test("going to a thread reads it and ends its snooze", () => {
   const focus = ["run", "pane.focus", { pane: "pane-t1" }];
-  assert.deepEqual(plan("open", thread("t1", { pane: "pane-t1" }), NOW).steps, [focus]);
-  assert.deepEqual(plan("open", thread("t1", { pane: "pane-t1", until: NOW - 1, unread: true }), NOW).steps,
-    [label("triage.until=", "triage.unread="), focus]);
+  assert.deepEqual(steps("open"), [focus]);
+  assert.deepEqual(steps("open", { unread: 1, until: NOW - 1 }), [label("triage.until=", "triage.unread="), focus]);
+  assert.deepEqual(steps("open", { status: "working", queued: true }), [focus], "a queued settle stays queued");
 });
 
-const local = (...at) => new Date(...at).getTime();
-
-test("snooze offers an hour, three, this evening, tomorrow morning and Monday morning", () => {
-  assert.deepEqual(snoozeChoices(local(2026, 0, 5, 10, 0)), [
-    ["1h", local(2026, 0, 5, 11, 0)],
-    ["3h", local(2026, 0, 5, 13, 0)],
-    ["today 18:00", local(2026, 0, 5, 18, 0)],
-    ["tomorrow 09:00", local(2026, 0, 6, 9, 0)],
-    ["Mon 09:00", local(2026, 0, 12, 9, 0)],
-  ]);
+test("the five snooze times keep their digits, and this evening is crossed out from 17:30", () => {
+  const texts = at => snoozeChoices(at).map(([text, , offered]) => `${text}${offered ? "" : " (no)"}`);
+  assert.deepEqual(texts(NOW), ["1h", "3h", "today 18:00", "tomorrow 09:00", "next Mon 09:00"]);
+  const [, , evening, morning, monday] = snoozeChoices(NOW);
+  assert.equal(evening[1], new Date(2026, 0, 5, 18, 0).getTime());
+  assert.equal(morning[1], new Date(2026, 0, 6, 9, 0).getTime());
+  assert.equal(monday[1], new Date(2026, 0, 12, 9, 0).getTime());
+  assert.deepEqual(texts(new Date(2026, 0, 5, 17, 30).getTime())[2], "today 18:00");
+  assert.deepEqual(texts(new Date(2026, 0, 5, 17, 31).getTime())[2], "today 18:00 (no)");
+  assert.equal(snoozeChoices(new Date(2026, 0, 11, 20, 0).getTime())[4][1], new Date(2026, 0, 12, 9, 0).getTime());
 });
 
-test("in the evening there is no 'today' left to snooze to", () => {
-  assert.deepEqual(snoozeChoices(local(2026, 0, 9, 19, 30)).map(([text]) => text), ["1h", "3h", "tomorrow 09:00", "Mon 09:00"]);
-  assert.equal(snoozeChoices(local(2026, 0, 9, 19, 30)).at(-1)[1], local(2026, 0, 12, 9, 0));
+test("what needs you: blocked first, then finished, unread or woke, never a parked thread", () => {
+  const rows = [
+    thread("idle"),
+    thread("finished", { status: "done" }),
+    thread("busy", { status: "working" }),
+    thread("asks", { status: "blocked" }),
+    thread("unread", { unread: 1 }),
+    thread("parked-done", { status: "done", until: NOW + HOUR }),
+  ];
+  assert.deepEqual(rows.map(row => attention(row, NOW)), [null, 1, null, 0, 1, null]);
+  assert.equal(needsYou(rows, NOW).address, "asks");
+  assert.equal(needsYou(rows, NOW, "asks").address, "finished");
+  assert.equal(needsYou(rows, NOW, "unread").address, "asks", "it goes round");
+  assert.equal(needsYou(rows, NOW, "idle").address, "asks");
+  assert.equal(needsYou([thread("asks", { status: "blocked" })], NOW, "asks"), null, "only the one you are on");
+  assert.equal(needsYou([thread("idle")], NOW), null);
 });
 
-test("the cursor stays on its row, and takes the next one when its row leaves the list", () => {
-  assert.equal(follow(["a", "b", "c"], ["c", "a", "b"], "b"), "b");
-  assert.equal(follow(["a", "b", "c"], ["a", "c"], "b"), "c");
-  assert.equal(follow(["a", "b"], ["a"], "b"), "a");
-  assert.equal(follow([], ["a", "b"], null), "a");
-  assert.equal(follow(["a"], [], "a"), null);
+test("the cursor stays on its row, and takes the row in its place when that row goes", () => {
+  const before = ["thread-a", "thread-b", "section-working", "thread-c"];
+  assert.equal(follow(before, before, "thread-b"), "thread-b");
+  assert.equal(follow(before, ["thread-a", "section-working", "thread-c"], "thread-b"), "thread-a");
+  assert.equal(follow(before, ["thread-b", "section-working", "thread-c"], "thread-a"), "thread-b");
+  assert.equal(follow(before, [], "thread-a"), null);
 });
 
-test("a snooze that ran out brings its tab back and stays marked until the thread is looked at", () => {
-  assert.deepEqual(plan("wake", thread("t1", { settled: true, until: NOW - 1 }), NOW).steps, [unsettle]);
-  assert.deepEqual(plan("seen", thread("t1", { until: NOW - 1 }), NOW).steps, [label("triage.until=")]);
-});
-
-test("when the last thread above a heading leaves, the cursor takes the thread before it, not the heading", () => {
-  assert.equal(follow(["thread-a", "thread-b", "section-working", "thread-c"], ["thread-a", "section-working", "thread-c"], "thread-b"), "thread-a");
-  assert.equal(follow(["thread-a", "section-working", "thread-c"], ["section-working", "thread-c"], "thread-a"), "section-working");
+test("undo puts a thread back as it was, once, and does not park it again after new work", () => {
+  const was = { address: "t1", settled: false, until: null, unread: 1, queued: false, pinned: true, at: 5 };
+  assert.deepEqual(restore(was, thread("t1", { settled: true })),
+    [["run", "terminal.pin", { terminal: "t1", pinned: true }], label("triage.until=", "triage.unread=1", "triage.settle="), unsettle]);
+  const parked = { address: "t1", settled: true, until: NOW + HOUR, unread: 0, queued: false, pinned: false, at: 5 };
+  assert.deepEqual(restore(parked, thread("t1", { changed: 5 })),
+    [label(`triage.until=${NOW + HOUR}`, "triage.unread=", "triage.settle="), settle]);
+  assert.deepEqual(restore(parked, thread("t1", { changed: 6 })), [label("triage.until=", "triage.unread=", "triage.settle=")]);
 });

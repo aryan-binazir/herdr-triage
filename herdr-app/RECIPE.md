@@ -4,10 +4,11 @@ A keyboard-driven agents list for the Herdr app, after the `herdr-triage` plugin
 Herdr terminal: the threads that need you on top with no heading, then **Working**,
 **Snoozed** and **Settled**.
 
-Before adding it, tell the person: it runs `hc label` (to keep when a snooze ends and the
-unread mark on the terminal) and app commands (`tab.settle`, `tab.unsettle`,
-`terminal.pin`, `tab.rename`, `pane.focus`); it reaches no network and reads no files
-outside its folder.
+Before adding it, tell the person: it runs `hc label` (to keep when a snooze ends, the
+unread mark and a queued settle on the terminal) and app commands (`tab.settle`,
+`tab.unsettle`, `terminal.pin`, `tab.rename`, `tab.new`, `pane.focus`); `n` starts the
+agent program the person picks. It reaches no network and reads no files outside its
+folder.
 
 ## Install
 
@@ -16,6 +17,7 @@ outside its folder.
    one with `layout.clone`), give the block with `"id": "agents"` the content
    `{"mod": "triage"}`.
 3. Merge `keys.json`: `alt-a` runs `triage.focus`. Ask before replacing a key they use.
+   Offer a key for `triage.next` too.
 4. `herdr-app check mods/triage`, then `layout.switch` to that layout.
 
 `install.sh` does the four steps for a person at a shell (it needs `jq` for 2 and 3).
@@ -25,22 +27,35 @@ outside its folder.
 - A sidebar mod with `"focusable": true`. Its `focus` command takes the keyboard; `esc` or
   `q` gives it back to the last pane (`pane.focus`: `pane.go` does not leave a panel).
 - A thread is an agent from `agents()`. Its state is the app's own where the app has one:
-  settled is its tab's `settled` (`tab.settle`), pinned is `terminal.pin`. Two labels on
-  the terminal hold the rest: `triage.until` (ms since the epoch, when a snooze ends) and
-  `triage.unread` (`1`).
-- Sections: snoozed is a settled tab whose `triage.until` is ahead; woke is a
-  `triage.until` on a thread that is not snoozed (it ran out, or the app brought the tab
-  back because the agent finished or blocked); settled is any other settled tab; working
-  is a working agent that is not pinned, unread or woke; everything else is on top,
-  ordered pinned, woke, unread, blocked, done, idle, then most recently changed.
+  its tab's `settled` (`tab.settle`), its pin (`terminal.pin`), and `herdr.seen`, the turn
+  the person has seen (`turn` in `terminals()`). Labels on the terminal hold the rest:
+  `triage.until` (ms since the epoch, when a snooze ends), `triage.unread` (`1` marked,
+  `2` marked and the person has been elsewhere since) and `triage.settle` (`1`: settle
+  when its turn ends).
+- Sections: snoozed is a `triage.until` still ahead, whatever its tab; settled is a
+  settled tab with no `triage.until`; working is a working agent that is not pinned;
+  everything else is on top, pinned first, then most recently changed. Snoozed threads
+  are ordered by the soonest to wake. A `triage.until` that has passed shows as woke.
 - Keys: `j`/`k` (and arrows) move, `g`/`G` jump to the ends, `enter` opens the thread or
   folds the section, `s` settles or takes it back, `z` asks for a snooze (digits choose:
-  1h, 3h, today 18:00, tomorrow 09:00, Mon 09:00) or wakes, `u` unread, `p` pin, `r`
-  rename the tab.
-- Settle is refused while the agent is blocked. Settling unpins; pinning or marking unread
-  brings a put-away thread back. Opening a thread clears woke and unread.
-- Every 30 seconds, on a timer and not only when drawing, bring back the tab of a snooze
-  that ran out and post a `Woke: <name>` notification. Looking at a woke thread clears it.
+  1h, 3h, today 18:00, tomorrow 09:00, next Mon 09:00; today 18:00 is crossed out from
+  half an hour before it) or wakes, `u` reads a done, unread or woke thread and marks any
+  other unread, `p` pins, `r` renames the tab, `n` asks which agent to start in a new tab
+  of the thread's space (`w`: the app's worktree dialog), `U` undoes the last change once.
+- Settle is refused while the agent is blocked, unread while it is working or blocked.
+  Settling a working agent sets `triage.settle` and settles it when its turn ends, unless
+  that turn ends blocked. Settling reads the thread (`herdr.seen=<turn>` for a done one)
+  and unpins it; pinning or marking unread brings a put-away thread back. Opening a
+  thread clears woke and unread. After a settle or snooze the cursor moves to the thread
+  that needs the person most: blocked, then done, unread or woke.
+- Upkeep, every 5 seconds on a timer and not only when drawing (a window off screen does
+  not draw): bring back the tab of a snooze that ran out and post a `Woke: <name>`
+  notification; settle again the tab of a snoozed agent the app brought back because it
+  finished, but end the snooze if it blocked or the person went to it; carry out a queued
+  settle; move `triage.unread` from `1` to `2` once the person is on another agent, and
+  clear it when they return or the agent starts a turn.
+- A `next` command goes to the thread that needs the person most, skipping parked
+  threads and the one they are on.
 - Rows are two lines, as the shipped Agents list draws them: where it is (space, tab),
   then the agent, its state in the status color, and `woke` or `unread`. Snoozed rows show
   the time they come back; pinned rows a pin.

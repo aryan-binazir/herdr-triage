@@ -65,15 +65,15 @@ impl Store {
     }
 
     pub fn transact<T>(&self, change: impl FnOnce(&mut State) -> T) -> io::Result<T> {
-        let lock = self.lock_file()?;
-        lock.lock()?;
+        let lock = Held(self.lock_file()?);
+        lock.0.lock()?;
         self.change_locked(change)
     }
 
     /// Like [`Store::transact`], but returns `None` at once if another process holds the store.
     pub fn try_transact<T>(&self, change: impl FnOnce(&mut State) -> T) -> io::Result<Option<T>> {
-        let lock = self.lock_file()?;
-        match lock.try_lock() {
+        let lock = Held(self.lock_file()?);
+        match lock.0.try_lock() {
             Ok(()) => self.change_locked(change).map(Some),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(error)) => Err(error),
@@ -209,6 +209,16 @@ impl WakeLock {
     /// held until dropped: sleepers that opened the file before the removal stay shut out.
     pub fn unlink(&self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// The store's lock file, for as long as a transaction has it.
+struct Held(fs::File);
+
+/// As for a [`WakeLock`]: closing alone may not release it.
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
@@ -1019,6 +1029,18 @@ mod tests {
         let inherited = lock.file.try_clone().unwrap();
         drop(lock);
         assert!(store.try_wake_lock(100).unwrap().is_some());
+        drop(inherited);
+    }
+
+    #[test]
+    fn a_finished_transaction_frees_the_store_even_while_a_spawning_child_shares_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().to_owned());
+        let held = Held(store.lock_file().unwrap());
+        held.0.lock().unwrap();
+        let inherited = held.0.try_clone().unwrap();
+        drop(held);
+        assert_eq!(store.try_transact(|_| ()).unwrap(), Some(()));
         drop(inherited);
     }
 

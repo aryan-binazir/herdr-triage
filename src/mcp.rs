@@ -118,13 +118,24 @@ fn switched_off_in(settings: Option<&Path>) -> String {
 }
 
 const FEED_USAGE: &str =
-    "usage: herdr-triage threads --json [--mine] [--include-settled] [--limit N]";
+    "usage: herdr-triage threads --json [--app] [--mine] [--include-settled] [--limit N]";
 
+/// The triage list for a watcher: Herdr's, or with `--app` the Herdr app's.
 pub fn threads_feed(flags: &[String]) -> io::Result<()> {
+    let app = flags.iter().any(|flag| flag == "--app");
     let arguments = feed_arguments(flags).ok_or_else(|| io::Error::other(FEED_USAGE))?;
-    let env = Env::of_process();
-    let listed = enabled_config(&env)
-        .and_then(|config| ops::threads_tool(&mut Call::open(&env, "cli", &config)?, arguments));
+    let env = if app {
+        Env::of_app()
+    } else {
+        Env::of_process()
+    };
+    let listed = enabled_config(&env).and_then(|config| {
+        if app {
+            app::threads_tool(&app::Call::open(&env, "cli", &config)?, arguments)
+        } else {
+            ops::threads_tool(&mut Call::open(&env, "cli", &config)?, arguments)
+        }
+    });
     match listed {
         Ok(listed) => writeln!(io::stdout().lock(), "{listed}"),
         Err(failure) => Err(io::Error::other(format!(
@@ -141,6 +152,7 @@ fn feed_arguments(flags: &[String]) -> Option<Value> {
     while let Some(flag) = flags.next() {
         match flag.as_str() {
             "--json" => json = true,
+            "--app" => {}
             "--mine" => arguments["mine"] = json!(true),
             "--include-settled" => arguments["include_settled"] = json!(true),
             "--limit" => arguments["limit"] = json!(flags.next()?.parse::<u64>().ok()?),
