@@ -463,7 +463,7 @@ reaches no network.
 | `p` | Pin, or unpin |
 | `r` | Rename the thread's tab |
 | `n` | New agent where the thread lives: `1`–`4` start claude, codex, opencode or pi in a new tab; `w` opens the app's new-worktree dialog |
-| `U` | Undo the last settle, snooze, wake, unread or pin, once (the list names it: `U undo settle “docs”`) |
+| `U` | Undo the last settle, snooze, wake, unread or pin, once (the header names it: `U undo settle “docs”`) |
 | `esc` / `q` | Back to the terminal you were in |
 
 <img src="docs/app-snooze.png" alt="The snooze choices at the top of the list after pressing z" width="320">
@@ -487,6 +487,9 @@ the app:
   settled thread that is the rule anyway. A snoozed one wakes early only if it blocked or you
   went to it: one that just finished is put away again, within five seconds.
 - **It is by tab.** Two agents split in one tab are put away and brought back together.
+- **Putting away the tab on screen shows the next one**, and the app gives that terminal the
+  keyboard. The list takes it back within 20 ms, so `s` `s` `s` down a list works; `esc` or
+  `enter` right after still leaves.
 - **No search, row digits or preview**: the list is the sidebar, with the terminals beside it.
 - **Undo** does not cover a rename; the app's own rename prompt does that one.
 

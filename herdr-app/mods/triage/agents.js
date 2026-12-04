@@ -86,6 +86,8 @@ export class AgentList {
     this.persist = persist;
     // Threads a key or the upkeep is changing: left alone until the app shows the result.
     this.busy = new Map();
+    // Until when the list keeps the keyboard through what its own key set off.
+    this.holding = 0;
     this.on = null;
     this.undo = null;
     this.parked = null;
@@ -167,11 +169,14 @@ export class AgentList {
   }
 
   // Runs steps one after the other. The thread is left alone meanwhile, and for a moment
-  // after: the app learns of a label a little after it is written.
-  async carry(thread, steps) {
+  // after: the app learns of a label a little after it is written. `held`: a key in the
+  // list asked for them, so the list keeps the keyboard. Putting away the tab on screen
+  // shows another, and the app gives that one's terminal the keyboard a moment later.
+  async carry(thread, steps, held = false) {
     this.busy.set(thread.address, Date.now() + 60000);
     try {
       for (const [kind, ...step] of steps) {
+        if (held) this.holding = Date.now() + 600;
         if (kind === "run") run(...step);
         else await hc([kind, ...step]);
       }
@@ -189,11 +194,12 @@ export class AgentList {
     if (verb !== "open") {
       const a = thread.agent;
       const { address, settled, until: was, unread, queued, pinned } = thread;
-      this.undo = { address, settled, until: was, unread, queued, pinned, at: thread.changed, verb, name: a.space_name || a.tab_name };
+      this.undo = { address, settled, until: was, unread, queued, pinned, at: thread.changed, verb, name: a.tab_name || a.space_name };
     }
     // After a park the cursor moves on to the thread that needs you most.
     if (verb === "settle" || (verb === "snooze" && until != null)) this.parked = { address: thread.address, until: now + 3000 };
-    return this.carry(thread, steps);
+    if (verb === "open") this.holding = 0;
+    return this.carry(thread, steps, verb !== "open");
   }
 
   // U: takes the last triage change back, once.
@@ -202,7 +208,7 @@ export class AgentList {
     this.undo = null;
     const thread = was && this.threads(agents(), terminals()).find(thread => thread.address === was.address);
     if (!thread) return notify({ title: "nothing to undo", level: "warning", timeout: 4000 });
-    this.carry(thread, restore(was, thread));
+    this.carry(thread, restore(was, thread), true);
   }
 
   // Goes to the next thread that needs you: blocked first, then finished, unread or woke.
@@ -225,6 +231,7 @@ export class AgentList {
   cancel() {
     const open = Boolean(this.prompt);
     this.prompt = null;
+    if (!open) this.holding = 0;
     return open;
   }
 
@@ -442,8 +449,6 @@ export class AgentList {
       if (isOpen) rowsOf(members);
     }
     const line = () => h_flex().flex_none().h(24).px(8).gap(8);
-    if (keyboard && this.undo && !this.prompt) out.push(line().mt(4).text_size(11.5).text_color(t.dim)
-      .child(div().min_w(0).truncate().child(`U undo ${this.undo.verb} “${this.undo.name}”`)));
     if (!this.prompt) return out;
     this.cursorRow = 0;
     const { kind, thread: asked_of, choices: times } = this.prompt;

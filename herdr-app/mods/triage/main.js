@@ -36,6 +36,12 @@ export default class Triage extends View {
     // Nothing tells a mod that it lost the keyboard (a click on a terminal), so look; and
     // look again at a thread a key has just changed, once the app shows the change.
     cx.timer.every(500, (cx) => { if (this.keyboard || this.agents.busy.size) cx.notify(); });
+    // A key here that put the shown tab away keeps the keyboard here (agents.js, carry).
+    cx.timer.every(20, (cx) => {
+      if (Date.now() >= this.agents.holding || this.handle.is_focused()) return;
+      this.handle.focus();
+      cx.notify();
+    });
   }
 
   key(e, cx) {
@@ -55,16 +61,18 @@ export default class Triage extends View {
     const keyboard = this.keyboard = this.handle.is_focused();
     const rows = this.agents.rows(t, narrow, keyboard);
     // Keep the cursor's row in view as it moves.
-    const cursor = keyboard ? this.agents.cursor : null;
+    const cursor = keyboard ? `${this.agents.cursor} ${this.agents.cursorRow}` : null;
     if (cursor !== this.scrolledTo && this.agents.cursorRow !== null) this.scroll.scroll_to_item(this.agents.cursorRow);
     this.scrolledTo = cursor;
+    const undo = this.agents.undo;
+    const hint = undo ? `U undo ${undo.verb} “${undo.name}”` : "j k ⏎ s z u p r n U esc";
     const count = agents().length;
     return v_flex().id("triage-panel").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
       .size_full().min_h(0).text_size(13)
       .when(!narrow, el => el.child(h_flex().h(30).flex_none().px(8).mx(8).mt(6).gap(6).items_center()
         .text_size(11.5).font_medium().text_color(keyboard ? t.accent : t.dim).child("Agents")
         .when(count > 0, el => el.child(div().text_color(t.dim).opacity(0.8).child(String(count))))
-        .when(keyboard, el => el.child(div().flex_1().min_w(0).truncate().font_normal().text_color(t.dim).child("j k ⏎ s z u p r n U esc")))))
+        .when(keyboard, el => el.child(div().flex_1().min_w(0).truncate().font_normal().text_color(t.dim).child(hint)))))
       .when(!narrow && rows.length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
         .child("Agents show up here once they report their status.")))
       .child(v_flex().id("triage-list").flex_1().min_h(0).px(narrow ? 0 : 8).track_scroll(this.scroll)

@@ -54,6 +54,9 @@ folder.
   finished, but end the snooze if it blocked or the person went to it; carry out a queued
   settle; move `triage.unread` from `1` to `2` once the person is on another agent, and
   clear it when they return or the agent starts a turn.
+- Putting away the tab on screen makes the app show another and give its terminal the
+  keyboard. For 600 ms after a key's step, a 20 ms timer focuses the list again if it lost
+  the keyboard; leaving (`esc`, `q`) or opening a thread ends that at once.
 - A `next` command goes to the thread that needs the person most, skipping parked
   threads and the one they are on.
 - Rows are two lines, as the shipped Agents list draws them: where it is (space, tab),
