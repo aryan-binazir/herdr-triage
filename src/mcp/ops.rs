@@ -229,10 +229,9 @@ impl Threads {
             })
     }
 
-    /// Panes can share a session's key: a thread whose key is shared goes by its terminal's.
     fn id<'t>(&'t self, item: &'t Item) -> &'t str {
-        let sharing = self.items.iter().filter(|i| i.row.key == item.row.key);
-        match sharing.count() {
+        let panes_sharing_session_key = self.items.iter().filter(|i| i.row.key == item.row.key);
+        match panes_sharing_session_key.count() {
             1 => &item.row.key,
             _ => item.row.first_key(),
         }
@@ -1143,12 +1142,10 @@ fn at_rest(status: Status) -> bool {
     matches!(status, Status::Idle | Status::Done | Status::Blocked)
 }
 
-/// Herdr waits on one agent at a time, so several are watched in its one list of them all. A
-/// stop seen there ends the watch, and one view of the session then says how each thread stands.
+/// Herdr waits on one agent at a time, so several are watched in its one list of them all.
 fn wait_for_first(call: &mut Call, ids: &[String], timeout_ms: u64) -> Done {
     let until = Instant::now() + Duration::from_millis(timeout_ms);
     let mut threads = call.threads()?;
-    // The key that names the terminal: a session key changes, and a moved pane takes a new id.
     let mut awaited: Vec<(String, String)> = Vec::new();
     for id in ids {
         let row = &threads.find(id)?.row;
@@ -1161,27 +1158,34 @@ fn wait_for_first(call: &mut Call, ids: &[String], timeout_ms: u64) -> Done {
     loop {
         let expired = Instant::now() >= until;
         let (mut stopped, mut working) = (Vec::new(), Vec::new());
-        for (terminal, key) in &awaited {
+        for (terminal, session_key) in &awaited {
             let named = threads.items.iter().find(|i| i.row.first_key() == terminal);
-            // A closed thread is kept under its session's key alone.
-            let kept = || {
+            let closed_under_session_key = || {
                 threads
                     .items
                     .iter()
-                    .find(|i| !i.row.live() && i.row.goes_by(key))
+                    .find(|i| !i.row.live() && i.row.goes_by(session_key))
             };
-            let Some(item) = named.or_else(kept) else {
-                // Another pane of its session may answer to the key now.
-                let taken = threads.items.iter().any(|i| i.row.goes_by(key));
-                let id = if taken { terminal } else { key };
+            let Some(item) = named.or_else(closed_under_session_key) else {
+                let session_key_names_another_pane =
+                    threads.items.iter().any(|i| i.row.goes_by(session_key))
+                        || awaited
+                            .iter()
+                            .filter(|(_, other)| other == session_key)
+                            .count()
+                            > 1;
+                let id = if session_key_names_another_pane {
+                    terminal
+                } else {
+                    session_key
+                };
                 stopped.push(stopped_thread(json!({"thread": id, "open": false}), GONE));
                 continue;
             };
             let row = &item.row;
-            // At work again since the list that showed it at rest: that stop is still told.
-            let seen = seen_at_rest.iter().find(|(seen, _)| seen == terminal);
-            let status = match seen {
-                Some((_, seen)) if row.live() && !at_rest(row.status) => *seen,
+            let stop_the_poll_saw = seen_at_rest.iter().find(|(seen, _)| seen == terminal);
+            let status = match stop_the_poll_saw {
+                Some((_, stop)) if row.live() && !at_rest(row.status) => *stop,
                 _ => row.status,
             };
             if row.live() && !at_rest(status) {

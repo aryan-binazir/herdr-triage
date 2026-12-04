@@ -1340,7 +1340,6 @@ fn wait_tool(call: &Call, arguments: Value) -> Done {
 
 const WAIT_POLL: Duration = Duration::from_millis(250);
 
-/// `hc wait` watches one terminal, so several are watched in the app's one listing of them all.
 fn wait_for_first(call: &Call, named: Vec<String>, timeout_ms: u64) -> Done {
     let until = Instant::now() + Duration::from_millis(timeout_ms);
     let mut listing = call.listing()?;

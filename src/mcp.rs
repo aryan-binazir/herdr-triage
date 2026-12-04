@@ -561,7 +561,6 @@ mod tests {
                 "herdr_projects" | "herdr_capabilities" => (None, None),
                 "herdr_launch" => (Some("project_not_found"), Some("project_required")),
                 "herdr_send" | "herdr_read" => (Some("thread_not_found"), Some("thread_not_found")),
-                // It takes `thread` or `threads`, never both and never neither.
                 "herdr_wait" => (Some("invalid_arguments"), Some("invalid_arguments")),
                 "herdr_threads" => (Some("project_not_found"), None),
                 "herdr_organize" => (Some("thread_not_found"), Some("invalid_arguments")),
@@ -1505,18 +1504,27 @@ mod tests {
     }
 
     #[test]
+    fn panes_sharing_a_session_that_both_go_away_are_told_apart_too() {
+        let mut shared = resumable("w1:p2", "working", 3);
+        shared["agent_session"] = resumable("w1:p1", "working", 3)["agent_session"].clone();
+        let mut rig = rig(vec![resumable("w1:p1", "working", 3), shared], None);
+        rig.threads();
+        rig.fake.on("agent.list", Vec::clear);
+        let waited = rig.ok("herdr_wait", json!({"threads": ["w1:p1", "w1:p2"]}));
+        let gone = ids(&waited["stopped"]);
+        assert_eq!(gone.len(), 2, "{waited}");
+        assert_ne!(gone[0], gone[1], "{waited}");
+    }
+
+    #[test]
     fn a_stop_the_poll_saw_is_told_though_the_thread_is_at_work_again_when_read() {
         let mut rig = three_working();
         let one_view = listings_of_one_view(&mut rig);
         let mut listed = 0;
         rig.fake.on("agent.list", move |agents| {
             listed += 1;
-            // Blocked for the poll alone: the view that follows sees it working again.
-            let status = if listed == one_view + 1 {
-                "blocked"
-            } else {
-                "working"
-            };
+            let the_poll_alone = listed == one_view + 1;
+            let status = if the_poll_alone { "blocked" } else { "working" };
             agents[0]["agent_status"] = json!(status);
         });
         let waited = rig.ok("herdr_wait", json!({"threads": ["w1:p1", "w1:p2"]}));
