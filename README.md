@@ -472,7 +472,7 @@ reaches no network.
 | `p` | Pin, or unpin |
 | `r` | Rename the thread's tab |
 | `n` | New agent where the thread's agent is working (with no thread under the cursor: in the space on screen): `1`–`4` start claude, codex, opencode or pi in a new tab. `w` first starts it in a new worktree: the app's dialog asks for the branch |
-| `U` | Undo the last settle, snooze, wake, unread or pin, once (the header names it: `U undo settle “docs”`). It puts back what that key changed and leaves what has changed since; a settle that closed the agent is undone by reopening it |
+| `U` | Undo the last settle, snooze, wake, unread or pin, once (the header shows `U undo` while there is one). It puts back what that key changed and leaves what has changed since; a settle that closed the agent is undone by reopening it |
 | `D` | Forget a closed thread (asks `y`) |
 | `esc` / `q` | Back to the terminal you were in |
 

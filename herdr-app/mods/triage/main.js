@@ -70,7 +70,7 @@ export default class Triage extends View {
     if (cursor !== this.scrolledTo && this.agents.cursorRow !== null) this.scroll.scroll_to_item(this.agents.cursorRow);
     this.scrolledTo = cursor;
     const undo = this.agents.undo;
-    const hint = undo ? `U undo ${undo.verb} “${undo.name}”` : "j k ⏎ s z u p r n U D esc";
+    const hint = undo ? "U undo" : "j k ⏎ s z u p r n U D esc";
     const count = agents().length;
     return v_flex().id("triage-panel").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
       .size_full().min_h(0).text_size(13)

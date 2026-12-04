@@ -364,7 +364,7 @@ export class AgentList {
     // A reopened agent is a new terminal: there is nothing of the key's left to take back.
     const final = verb === "open" || verb === "close" || verb === "forget" || steps.some(([kind]) => kind === "reopen");
     const undo = final ? null : { address: thread.address, before: snapshot(thread), after: outcome(thread, steps),
-      at: thread.changed, verb: verb === "settle-open" ? "settle" : verb, name, shelved: null };
+      at: thread.changed, shelved: null };
     const prior = this.undo;
     if (undo) this.undo = undo;
     else if (verb === "open") this.leave();
