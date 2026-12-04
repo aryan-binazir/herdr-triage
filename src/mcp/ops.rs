@@ -338,7 +338,7 @@ fn starting_tools() -> Vec<Tool> {
                 "effort": {"type": "string", "description": "The harness's reasoning effort, such as low, medium or high."},
                 "branch": {"type": "string", "description": "The new worktree's branch. An existing one is checked out as it is, ignoring `base`."},
                 "base": {"type": "string", "description": "The ref the new branch starts from, such as origin/main."},
-                "label": {"type": "string", "description": "The new workspace's name in Herdr. Left out: the branch's name."},
+                "label": {"type": "string", "description": "The new workspace's name in Herdr. Left out: the branch's name, without the random suffix of one named after the title."},
                 "request_id": {"type": "string", "description": "Any unique string. Repeat it when retrying a launch whose answer you did not get, so it is not started twice. Remembered only until this server restarts: after that, the same id starts a new launch."},
             }),
             required: &["title"],
@@ -672,6 +672,8 @@ impl LaunchArgs {
         if let Some(message) = &args.message {
             typeable(message)?;
         }
+        let label = args.label.as_deref().map(one_line);
+        args.label = label.filter(|label| !label.is_empty());
         Ok(args)
     }
 }

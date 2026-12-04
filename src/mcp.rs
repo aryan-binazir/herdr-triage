@@ -707,7 +707,7 @@ mod tests {
             json!({"project": "w2", "title": "t", "harness": "codex",
                    "model": "gpt-5.2", "effort": "high", "branch": "amb/login"}),
         );
-        let worktree = &rig.worktrees()[0];
+        let worktree = &rig.fake.take("worktree.create")[0];
         assert_eq!(
             (&worktree["branch"], &worktree["label"], &worktree["base"]),
             (
@@ -748,13 +748,24 @@ mod tests {
         let mut rig = rig(vec![], None);
         rig.ok(
             "herdr_launch",
-            json!({"project": "w2", "title": "Login fix", "branch": "amb/login",
-                   "label": "BBA-123 login"}),
+            json!({"project": "w2", "title": "Login fix", "label": "BBA-123\u{1b}[31m\nlogin"}),
         );
-        let worktree = &rig.worktrees()[0];
+        let asked = &rig.fake.take("worktree.create")[0];
+        let branch = asked["branch"].as_str().unwrap();
+        assert!(branch.starts_with("login-fix-"), "{branch}");
         assert_eq!(
-            (&worktree["branch"], &worktree["label"]),
-            (&json!("amb/login"), &json!("BBA-123 login"))
+            asked["label"], "BBA-123 [31m login",
+            "control characters go"
+        );
+
+        rig.ok(
+            "herdr_launch",
+            json!({"project": "w2", "title": "Login fix", "label": " \n "}),
+        );
+        assert_eq!(
+            rig.worktrees()[0]["label"],
+            "login-fix",
+            "a blank label is none"
         );
     }
 

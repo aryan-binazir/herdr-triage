@@ -80,7 +80,7 @@
           },
           "label": {
             "type": "string",
-            "description": "The new workspace's name in Herdr. Left out: the branch's name."
+            "description": "The new workspace's name in Herdr. Left out: the branch's name, without the random suffix of one named after the title."
           },
           "request_id": {
             "type": "string",
