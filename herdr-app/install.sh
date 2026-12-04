@@ -23,41 +23,55 @@ trap 'rm -rf "$fresh"' EXIT
 if [ -f "$here/mods/triage/main.js" ]; then
   cp -R "$here/mods/triage" "$fresh/triage"
 else
+  mkdir "$fresh/src"
   curl -fsSL "https://github.com/aryan-binazir/herdr-triage/archive/$ref.tar.gz" \
-    | tar -xz -C "$fresh" --strip-components=3 --wildcards '*/herdr-app/mods/triage'
+    | tar -xz -C "$fresh/src" --strip-components=1
+  [ ! -d "$fresh/src/herdr-app/mods/triage" ] || mv "$fresh/src/herdr-app/mods/triage" "$fresh/triage"
 fi
 [ -f "$fresh/triage/main.js" ] || { echo "install.sh: could not fetch the mod" >&2; exit 1; }
+
+shown=
+if command -v jq >/dev/null; then shown=$(herdr-app status 2>/dev/null | jq -r '.layout // empty') || shown=; fi
+
 if [ -L "$mod" ]; then
   echo "install.sh: $mod is a link, left as it is"
 else
   mkdir -p "$home/mods"
-  rm -rf "$mod"
+  [ ! -e "$mod" ] || mv "$mod" "$fresh/before"
   mv "$fresh/triage" "$mod"
+  # The open app says whether it can load it; if not, the mod that was there comes back.
+  if [ -n "$shown" ] && ! herdr-app check "$mod" >/dev/null 2>&1; then
+    rm -rf "$mod"
+    [ ! -e "$fresh/before" ] || mv "$fresh/before" "$mod"
+    echo "install.sh: the app could not load the new mod, so nothing was changed" >&2
+    exit 1
+  fi
   echo "install.sh: mod installed at $mod"
 fi
 
 show="install.sh: to show it, put {\"mod\": \"triage\"} where your layout has its agents block, and bind a key to \"triage.focus\" in $home/keys.json"
 command -v jq >/dev/null || { echo "$show (jq would let this script do it)"; exit 0; }
-shown=$(herdr-app status 2>/dev/null | jq -r '.layout // empty') || shown=
 [ -n "$shown" ] || { echo "install.sh: the Herdr app is not open; open it and run this again to finish"; exit 0; }
-herdr-app check "$mod" >/dev/null 2>&1 || { echo "install.sh: the app could not load the mod: run herdr-app check $mod" >&2; exit 1; }
 
-# The layout: a copy of the shown one, with the mod in place of its Agents list.
+# The layout: a copy of the shown one, with the mod in place of its Agents list. A layout
+# that already has the copy's name is used only if it shows the mod: it may be yours.
+agents='.. | objects | select(.id? == "agents" and .type? == "block")'
+copy=$shown-triage
+file=$home/layouts/$copy.json
 if grep -qs '"mod": *"triage"' "$home/layouts/$shown.json"; then
   echo "install.sh: layout $shown already shows it"
+elif grep -qs '"mod": *"triage"' "$file"; then
+  herdr-app do layout.switch "{\"name\":\"$copy\"}" >/dev/null
+  echo "install.sh: layout $copy shows it"
+elif [ -e "$file" ] || ! jq -e "[$agents] | length == 1" "$home/layouts/$shown.json" >/dev/null 2>&1; then
+  echo "$show"
 else
-  copy=$shown-triage
-  [ -e "$home/layouts/$copy.json" ] || herdr-app do layout.clone "{\"name\":\"$shown\",\"as\":\"$copy\"}" >/dev/null
-  file=$home/layouts/$copy.json
+  herdr-app do layout.clone "{\"name\":\"$shown\",\"as\":\"$copy\"}" >/dev/null
   for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$file" ] && break; sleep 0.3; done
-  if jq -e '[.. | objects | select(.id? == "agents" and .type? == "block")] | length == 1' "$file" >/dev/null; then
-    jq '(.. | objects | select(.id? == "agents" and .type? == "block") | .content) = {"mod": "triage"}' "$file" > "$fresh/layout"
-    cat "$fresh/layout" > "$file"
-    herdr-app do layout.switch "{\"name\":\"$copy\"}" >/dev/null
-    echo "install.sh: layout $copy shows it (ctrl-shift-l switches layouts; $shown is as it was)"
-  else
-    echo "$show"
-  fi
+  jq "($agents | .content) = {\"mod\": \"triage\"}" "$file" > "$fresh/layout"
+  cat "$fresh/layout" > "$file"
+  herdr-app do layout.switch "{\"name\":\"$copy\"}" >/dev/null
+  echo "install.sh: layout $copy shows it (ctrl-shift-l switches layouts; $shown is as it was)"
 fi
 
 # The key, unless one is already set or this one is taken. Written in place: the file may be a link.

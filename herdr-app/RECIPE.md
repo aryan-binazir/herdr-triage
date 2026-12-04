@@ -26,7 +26,8 @@ folder.
 
 - A sidebar mod with `"focusable": true`. Its `focus` command takes the keyboard; `esc` or
   `q` gives it back to the last pane (`pane.focus`: `pane.go` does not leave a panel).
-- A thread is an agent from `agents()`. Its state is the app's own where the app has one:
+- A thread is an agent from `agents()` (a helper attached under another has a row, and a
+  turn in `next`, only when pinned); `since` is when it last changed. Its state is the app's own where the app has one:
   its tab's `settled` (`tab.settle`), its pin (`terminal.pin`), and `herdr.seen`, the turn
   the person has seen (`turn` in `terminals()`). Labels on the terminal hold the rest:
   `triage.until` (ms since the epoch, when a snooze ends), `triage.unread` (`1` marked,
@@ -41,22 +42,35 @@ folder.
   1h, 3h, today 18:00, tomorrow 09:00, next Mon 09:00; today 18:00 is crossed out from
   half an hour before it) or wakes, `u` reads a done, unread or woke thread and marks any
   other unread, `p` pins, `r` renames the tab, `n` asks which agent to start in a new tab
-  of the thread's space (`w`: the app's worktree dialog), `U` undoes the last change once.
+  where the thread's agent is working (its terminal's `cwd`; with no thread, the space on
+  screen), and `w` before the digit opens the app's `worktree` dialog with that agent as
+  `argv`. A prompt stays open on any other key. `U` undoes the last change once: it puts
+  back each thing the key changed that still stands as the key left it, and does not park
+  again, or mark read, a thread whose agent has changed state since.
 - Settle is refused while the agent is blocked, unread while it is working or blocked.
   Settling a working agent sets `triage.settle` and settles it when its turn ends, unless
-  that turn ends blocked. Settling reads the thread (`herdr.seen=<turn>` for a done one)
-  and unpins it; pinning or marking unread brings a put-away thread back. Opening a
-  thread clears woke and unread. After a settle or snooze the cursor moves to the thread
+  that turn ends blocked; so does settling a snoozed agent mid-turn. Settling reads the
+  thread (`herdr.seen=<turn>` for a done one) and unpins it; a snooze reads it too.
+  Pinning brings a put-away thread back pinned and calls a queued settle off; marking
+  unread brings one back. `u` on a thread unseen in any way clears every mark at once.
+  Opening a thread clears woke and unread, unless it is the agent the person is on. After a settle or snooze the cursor moves to the thread
   that needs the person most: blocked, then done, unread or woke.
 - Upkeep, every 5 seconds on a timer and not only when drawing (a window off screen does
   not draw): bring back the tab of a snooze that ran out and post a `Woke: <name>`
-  notification; settle again the tab of a snoozed agent the app brought back because it
-  finished, but end the snooze if it blocked or the person went to it; carry out a queued
+  notification (once per snooze seen running); settle again the tab of a snoozed agent
+  the app brought back because it finished, but end the snooze if it blocked or the person
+  went to its tab, and leave the tab out while another agent in it needs the person; carry out a queued
   settle; move `triage.unread` from `1` to `2` once the person is on another agent, and
   clear it when they return or the agent starts a turn.
+- One thread's changes run in the order asked, each `hc` checked: a refusal is shown and
+  stops the rest. The app shows a change a moment after it is made, so for 1.5 seconds a
+  changed thread is taken to be in the state the change leaves it in; a second key on it
+  then plans from that.
 - Putting away the tab on screen makes the app show another and give its terminal the
   keyboard. For 600 ms after a key's step, a 20 ms timer focuses the list again if it lost
-  the keyboard; leaving (`esc`, `q`) or opening a thread ends that at once.
+  the keyboard; leaving (`esc`, `q`) or opening a thread ends that at once, also for
+  a change still landing. In the sidebar's narrow rail there are no rows: `focus` widens
+  it first.
 - A `next` command goes to the thread that needs the person most, skipping parked
   threads and the one they are on.
 - Rows are two lines, as the shipped Agents list draws them: where it is (space, tab),

@@ -1,0 +1,105 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const APP = join(dirname(fileURLToPath(import.meta.url)), "..");
+const AGENTS = { id: "agents", type: "block", content: { mod: "agents" } };
+
+// An app folder showing layout `main`, and a stand-in herdr-app that clones and switches
+// layouts as the real one does and writes down what it was asked.
+function rig({ layout = { children: [AGENTS] }, check = 0 } = {}) {
+  const root = mkdtempSync(join(tmpdir(), "triage-install-"));
+  const home = join(root, "herdr-app");
+  mkdirSync(join(home, "layouts"), { recursive: true });
+  mkdirSync(join(root, "bin"));
+  writeFileSync(join(home, "layouts/main.json"), JSON.stringify(layout));
+  writeFileSync(join(home, "keys.json"), JSON.stringify({ global: {} }));
+  writeFileSync(join(root, "bin/herdr-app"), `#!/bin/sh
+echo "$*" >> "${root}/asked"
+case "$1 $2" in
+  "status "*) echo '{"layout":"main"}' ;;
+  "check "*) exit ${check} ;;
+  "do layout.clone") cp "${home}/layouts/main.json" "${home}/layouts/main-triage.json" ;;
+esac
+`);
+  chmodSync(join(root, "bin/herdr-app"), 0o755);
+  const run = (script = join(APP, "install.sh"), env = {}) => spawnSync("sh", [script], {
+    encoding: "utf8", env: { ...process.env, HERDR_APP_HOME: home, PATH: `${join(root, "bin")}:${process.env.PATH}`, ...env },
+  });
+  const asked = () => existsSync(join(root, "asked")) ? readFileSync(join(root, "asked"), "utf8") : "";
+  const read = file => JSON.parse(readFileSync(join(home, file), "utf8"));
+  return { root, home, run, asked, read };
+}
+
+test("installs the mod, a copy of the shown layout with it in place of the Agents list, and the key", () => {
+  const { home, run, asked, read } = rig();
+  const done = run();
+  assert.equal(done.status, 0, done.stderr);
+  assert.ok(existsSync(join(home, "mods/triage/main.js")));
+  assert.deepEqual(read("layouts/main-triage.json").children[0].content, { mod: "triage" });
+  assert.deepEqual(read("layouts/main.json").children[0].content, { mod: "agents" });
+  assert.match(asked(), /do layout\.switch \{"name":"main-triage"\}/);
+  assert.equal(read("keys.json").global["alt-a"], "triage.focus");
+});
+
+test("a mod the app cannot load is not installed over the one that works", () => {
+  const { home, run } = rig({ check: 1 });
+  mkdirSync(join(home, "mods/triage"), { recursive: true });
+  writeFileSync(join(home, "mods/triage/main.js"), "// the one that works");
+  const done = run();
+  assert.equal(done.status, 1);
+  assert.equal(readFileSync(join(home, "mods/triage/main.js"), "utf8"), "// the one that works");
+});
+
+test("a layout of your own that has the copy's name is left as it is", () => {
+  const { home, run, asked, read } = rig();
+  const own = { children: [AGENTS], mine: true };
+  writeFileSync(join(home, "layouts/main-triage.json"), JSON.stringify(own));
+  const done = run();
+  assert.equal(done.status, 0, done.stderr);
+  assert.deepEqual(read("layouts/main-triage.json"), own);
+  assert.doesNotMatch(asked(), /layout\.(clone|switch)/);
+  assert.match(done.stdout, /put \{"mod": "triage"\}/);
+});
+
+test("running it again switches to the copy it made", () => {
+  const { run, asked } = rig();
+  run();
+  const again = run();
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(asked().match(/layout\.clone/g).length, 1);
+  assert.equal(asked().match(/layout\.switch/g).length, 2);
+});
+
+test("a layout with no Agents block is not copied or switched away from", () => {
+  const { home, run, asked } = rig({ layout: { children: [{ id: "tabs", type: "block" }] } });
+  const done = run();
+  assert.equal(done.status, 0, done.stderr);
+  assert.ok(!existsSync(join(home, "layouts/main-triage.json")));
+  assert.doesNotMatch(asked(), /layout\./);
+  assert.match(done.stdout, /put \{"mod": "triage"\}/);
+});
+
+test("piped from GitHub, it takes the mod out of the archive with a tar that knows no --wildcards", () => {
+  const { root, home, run } = rig();
+  const archive = join(root, "archive");
+  cpSync(join(APP, "mods"), join(archive, "herdr-triage-main/herdr-app/mods"), { recursive: true });
+  execFileSync("tar", ["-czf", join(root, "main.tar.gz"), "-C", archive, "herdr-triage-main"]);
+  const real = execFileSync("sh", ["-c", "command -v tar"], { encoding: "utf8" }).trim();
+  writeFileSync(join(root, "bin/curl"), `#!/bin/sh\ncat "${root}/main.tar.gz"\n`);
+  writeFileSync(join(root, "bin/tar"), `#!/bin/sh
+for arg in "$@"; do [ "$arg" = --wildcards ] && { echo "tar: Option --wildcards is not supported" >&2; exit 1; }; done
+exec ${real} "$@"
+`);
+  chmodSync(join(root, "bin/curl"), 0o755);
+  chmodSync(join(root, "bin/tar"), 0o755);
+  // As `curl … | sh` runs it: the script is not beside a checkout.
+  cpSync(join(APP, "install.sh"), join(root, "install.sh"));
+  const done = run(join(root, "install.sh"));
+  assert.equal(done.status, 0, done.stderr);
+  assert.ok(existsSync(join(home, "mods/triage/triage.js")));
+});

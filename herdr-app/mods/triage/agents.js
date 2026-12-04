@@ -3,7 +3,7 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, hc, run, notify, openOverlay, setAgentOrder, layoutOptions } from "herdr";
-import { arrange, display, follow, needsYou, plan, restore, snoozeChoices, snoozed, upkeep, words } from "./triage.js";
+import { arrange, display, follow, needsYou, outcome, plan, restore, snapshot, snoozeChoices, snoozed, upkeep, woke, words } from "./triage.js";
 
 // Triage, after the terminal plugin: threads that need you sit on top with no heading,
 // then Working, Snoozed and Settled. The rules are in triage.js; this file draws them
@@ -81,25 +81,41 @@ function helperChoices() {
 }
 const saveHelperChoices = choices => localStorage.setItem("helpers.folded", JSON.stringify(choices));
 
+// The agents with a row of their own: a helper attached under another has one only when pinned.
+function leads(list, all) {
+  const nested = new Set(all.filter(k => k.parent && k.state === "live").map(k => k.address));
+  return list.filter(a => a.pinned || !nested.has(a.address));
+}
+
+// Why core refused: it answers in JSON on stderr.
+function said(done) {
+  try { return JSON.parse(done.stderr).error.message; }
+  catch { return (done.stderr || done.stdout || "").trim() || "herdr-core refused"; }
+}
+
 export class AgentList {
   constructor(cx, persist) {
     this.persist = persist;
-    // Threads a key or the upkeep is changing: left alone until the app shows the result.
+    // Threads a key or the upkeep is changing, and until when: the app shows a change a
+    // little after it is made, so meanwhile a thread is taken as `expected`, the state the
+    // change leaves it in. `flights` keeps one thread's changes in the order they were asked.
     this.busy = new Map();
-    // Until when the list keeps the keyboard through what its own key set off.
+    this.expected = new Map();
+    this.flights = new Map();
+    // Until when the list keeps the keyboard through what its own key set off, and how
+    // many times you have left it: a change still landing does not take the keyboard back.
     this.holding = 0;
+    this.left = 0;
     // Set by the panel: whether the list has the keyboard.
     this.keyboard = () => false;
-    this.on = null;
+    this.wasTab = null;
+    this.asleep = new Set();
     this.undo = null;
     this.parked = null;
     this.items = [];
     this.keys = [];
     this.cursor = null;
     this.prompt = null;
-    try { this.changed = JSON.parse(localStorage.getItem("agents.changed") ?? "{}"); }
-    catch { this.changed = {}; }
-    if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
     try { this.closed = new Set(JSON.parse(localStorage.getItem("triage.closed") ?? '["snoozed","settled"]')); }
     catch { this.closed = new Set(["snoozed", "settled"]); }
 
@@ -108,112 +124,118 @@ export class AgentList {
     if (persist) cx.timer.every(5000, cx => { this.tend(this.elsewhere()); cx.notify(); });
   }
 
-  track(list, now) {
-    let dirty = false;
-    for (const a of list) {
-      const status = a.status === "done" ? "idle" : a.status;
-      const previous = this.changed[a.address];
-      if ((previous?.s ?? previous?.status) === status) continue;
-      this.changed[a.address] = { s: status, at: now };
-      dirty = true;
-    }
-    if (!dirty) return;
-    const addresses = new Set(list.map(a => a.address));
-    for (const [address, entry] of Object.entries(this.changed)) {
-      if (!addresses.has(address) && now - entry.at > 30 * 86400000) {
-        delete this.changed[address];
-      }
-    }
-    // A fold outlives its agent only as long as the agent's age record does.
-    if (this.persist) {
-      const choices = helperChoices();
-      const stale = Object.keys(choices).filter(a => !addresses.has(a) && !(a in this.changed));
-      if (stale.length) { for (const a of stale) delete choices[a]; saveHelperChoices(choices); }
-    }
-    if (this.persist) localStorage.setItem("agents.changed", JSON.stringify(this.changed));
-  }
-
-
-
   // The agents as triage.js takes them.
-  threads(list, all) {
+  threads(all = terminals(), list = leads(agents(), all)) {
     const known = new Map(all.map(k => [k.address, k]));
     const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
+    const now = Date.now();
     return list.map(a => {
-      const own = known.get(a.address)?.labels ?? {};
-      return { address: a.address, tab: a.tab, pane: a.pane, status: a.status, turn: known.get(a.address)?.turn, pinned: a.pinned,
+      const terminal = known.get(a.address);
+      const own = terminal?.labels ?? {};
+      return { address: a.address, tab: a.tab, pane: a.pane, status: a.status, turn: terminal?.turn, pinned: a.pinned,
         settled: Boolean(tabs.get(a.tab)?.settled), until: Number(own["triage.until"]) || null,
         unread: own["triage.unread"] ? Number(own["triage.unread"]) || 1 : 0, queued: Boolean(own["triage.settle"]),
-        changed: this.changed[a.address]?.at ?? 0, agent: a };
+        seen: Number(own["herdr.seen"]) || null, changed: a.since ?? 0, cwd: terminal?.cwd, agent: a,
+        ...(this.busy.get(a.address) > now ? this.expected.get(a.address) : null) };
     });
   }
 
-  ordered(threads = this.threads(agents(), terminals())) {
+  ordered(threads = this.threads()) {
     const sections = arrange(threads, Date.now());
     return [...sections.top, ...sections.working, ...sections.snoozed, ...sections.settled];
   }
 
-  // Keeps each thread's state true with no key pressed: a snooze that came due, a settle
-  // that waited for a turn to end, an unread you have read. `on` is the thread whose
-  // terminal holds the keyboard; null while this list does, or the window is not drawn.
-  // The agent whose terminal has the keyboard; none while the list has it.
+  // Where the keyboard is, as focused() gives it; null while the list has it.
   elsewhere() {
-    return this.keyboard() ? null : focused()?.agent ?? null;
+    return this.keyboard() ? null : focused();
   }
 
-  tend(on, threads = this.threads(agents(), terminals())) {
+  // Keeps each thread's state true with no key pressed: a snooze that came due, a settle
+  // that waited for a turn to end, an unread you have read.
+  tend(at, threads = this.threads()) {
     const now = Date.now();
-    for (const [address, until] of this.busy) if (until <= now) this.busy.delete(address);
+    for (const [address, until] of this.busy) {
+      if (until > now) continue;
+      this.busy.delete(address);
+      this.expected.delete(address);
+    }
+    const tab = at?.tab ?? null;
     for (const thread of threads) {
-      if (this.busy.has(thread.address)) continue;
-      const due = upkeep(thread, now, { on, was: this.on });
-      if (!due) continue;
       const a = thread.agent;
-      if (due.woke) notify({ title: `Woke: ${a.space_name || a.tab_name}`, action: { name: "pane.focus", args: { pane: thread.pane } } });
-      this.carry(thread, due.steps);
-    }
-    if (on) this.on = on;
-  }
-
-  // Runs steps one after the other. The thread is left alone meanwhile, and for a moment
-  // after: the app learns of a label a little after it is written. `held`: a key in the
-  // list asked for them, so the list keeps the keyboard. Putting away the tab on screen
-  // shows another, and the app gives that one's terminal the keyboard a moment later.
-  async carry(thread, steps, held = false) {
-    this.busy.set(thread.address, Date.now() + 60000);
-    try {
-      for (const [kind, ...step] of steps) {
-        if (held) this.holding = Date.now() + 600;
-        if (kind === "run") run(...step);
-        else await hc([kind, ...step]);
+      if (snoozed(thread, now)) this.asleep.add(thread.address);
+      else if (this.asleep.delete(thread.address) && woke(thread, now)) {
+        notify({ title: `Woke: ${a.space_name || a.tab_name}`, action: { name: "pane.focus", args: { pane: thread.pane } } });
       }
-    } finally {
-      this.busy.set(thread.address, Date.now() + 1500);
+      if (this.busy.has(thread.address)) continue;
+      const awake = threads.some(other => other !== thread && other.tab === thread.tab && !snoozed(other, now)
+        && (other.status === "blocked" || other.status === "done" || other.unread || woke(other, now)));
+      const due = upkeep(thread, now, { on: at?.agent ?? null, tab, wasTab: this.wasTab, awake });
+      if (due) this.carry(thread, due.steps);
+    }
+    if (tab) this.wasTab = tab;
+    if (!this.persist) return;
+    const choices = helperChoices();
+    const here = new Set(agents().map(a => a.address));
+    const stale = here.size ? Object.keys(choices).filter(address => !here.has(address)) : [];
+    if (stale.length) { for (const address of stale) delete choices[address]; saveHelperChoices(choices); }
+  }
+
+  // Runs steps one after the other, after any still running for the same thread, and
+  // answers with why core refused one, if it did. `held`: a key in the list asked for
+  // them, so the list keeps the keyboard. Putting away the tab on screen shows another,
+  // and the app gives that one's terminal the keyboard a moment later.
+  async carry(thread, steps, held = false) {
+    const { address } = thread;
+    const left = this.left;
+    const earlier = this.flights.get(address);
+    const flight = (async () => {
+      await earlier;
+      try {
+        for (const [kind, ...step] of steps) {
+          if (held && left === this.left) this.holding = Date.now() + 600;
+          if (kind === "run") { run(...step); continue; }
+          const done = await hc([kind, ...step]);
+          if (done.code !== 0) return said(done);
+        }
+        return null;
+      } catch (error) { return String(error?.message ?? error); }
+    })();
+    this.flights.set(address, flight);
+    this.busy.set(address, Date.now() + 60000);
+    this.expected.set(address, outcome(thread, steps));
+    const failed = await flight;
+    if (this.flights.get(address) === flight) {
+      this.flights.delete(address);
+      this.busy.set(address, Date.now() + 1500);
+    }
+    if (failed) {
+      this.expected.delete(address);
+      notify({ title: failed, level: "warning", timeout: 6000 });
     }
   }
 
-  // Runs what a key asks for (triage.js plans it), remembering how the thread stood for undo.
+  // Runs what a key asks for (triage.js plans it), remembering what it changed for undo.
   act(verb, thread, until) {
     const now = Date.now();
-    const { steps, refused } = plan(verb, thread, now, until);
+    const { steps, refused } = plan(verb, thread, now, { until, on: focused()?.agent });
     if (refused) return notify({ title: refused, level: "warning", timeout: 4000 });
     if (!steps.length) return;
-    if (verb !== "open") {
+    if (verb === "open") this.leave();
+    else {
       const a = thread.agent;
-      const { address, settled, until: was, unread, queued, pinned } = thread;
-      this.undo = { address, settled, until: was, unread, queued, pinned, at: thread.changed, verb, name: a.tab_name || a.space_name };
+      this.undo = { address: thread.address, before: snapshot(thread), after: outcome(thread, steps), at: thread.changed,
+        verb, name: a.tab_name || a.space_name };
     }
     // After a park the cursor moves on to the thread that needs you most.
     if (verb === "settle" || (verb === "snooze" && until != null)) this.parked = { address: thread.address, until: now + 3000 };
-    if (verb === "open") this.holding = 0;
-    return this.carry(thread, steps, verb !== "open");
+    this.carry(thread, steps, verb !== "open");
   }
 
   // U: takes the last triage change back, once.
   takeBack() {
     const was = this.undo;
     this.undo = null;
-    const thread = was && this.threads(agents(), terminals()).find(thread => thread.address === was.address);
+    const thread = was && this.threads().find(thread => thread.address === was.address);
     if (!thread) return notify({ title: "nothing to undo", level: "warning", timeout: 4000 });
     this.carry(thread, restore(was, thread), true);
   }
@@ -222,6 +244,12 @@ export class AgentList {
   next() {
     const thread = needsYou(this.ordered(), Date.now(), focused()?.agent);
     if (thread) this.act("open", thread);
+  }
+
+  // The keyboard goes elsewhere, and stays there.
+  leave() {
+    this.left++;
+    this.holding = 0;
   }
 
   toggleSection(id) {
@@ -234,31 +262,45 @@ export class AgentList {
     if (this.keys.length) this.cursor = this.keys[(Math.max(at, 0) + (at < 0 ? 0 : by) + this.keys.length) % this.keys.length];
   }
 
-  // Closes an open prompt. False when there was none.
+  // Closes an open prompt. False when there was none: the keyboard leaves the list.
   cancel() {
     const open = Boolean(this.prompt);
     this.prompt = null;
-    if (!open) this.holding = 0;
+    if (!open) this.leave();
     return open;
   }
 
-  // A prompt's answer: a snooze time by its digit, or what to start.
+  // n: a new agent beside the thread under the cursor, or in the space on screen.
+  askNew(thread) {
+    const at = focused();
+    const space = spaces().find(space => space.id === (thread?.agent.space ?? at?.space));
+    if (!space) return;
+    this.prompt = { kind: "new", space: space.id, name: space.name, folder: (thread ? thread.cwd : at?.cwd) ?? space.folder, worktree: false };
+  }
+
+  // A prompt's answer: a snooze time by its digit, or what to start. Any other key leaves it open.
   answer(e) {
-    const { kind, thread, choices } = this.prompt;
-    this.prompt = null;
-    if (kind === "snooze") {
-      const choice = choices[Number(e.keystroke) - 1];
+    const prompt = this.prompt;
+    const digit = Number(e.keystroke) - 1;
+    if (prompt.kind === "snooze") {
+      const now = Date.now();
+      const choice = snoozeChoices(prompt.shown, now)[digit];
       if (!choice) return;
+      this.prompt = null;
       const [text, at, offered] = choice;
-      if (!offered || at <= Date.now()) notify({ title: `${text} has passed`, level: "warning", timeout: 4000 });
-      else this.act("snooze", thread, at);
+      const refused = !offered ? "is under 30 minutes away" : at <= now ? "has passed" : null;
+      if (refused) return notify({ title: `${text} ${refused}`, level: "warning", timeout: 4000 });
+      const thread = this.threads().find(thread => thread.address === prompt.address);
+      if (thread) this.act("snooze", thread, at);
       return;
     }
-    const a = thread.agent;
-    const name = HARNESSES[Number(e.keystroke) - 1];
-    const folder = spaces().find(space => space.id === a.space)?.folder;
-    if (name) run("tab.new", { space: a.space, ...(folder ? { folder } : {}), argv: [name] });
-    else if (e.keystroke === "w") openOverlay({ mod: "worktree", kind: "dialog", width: 440, height: 260, props: { space: a.space, action: "new" } });
+    if (e.keystroke === "w") prompt.worktree = !prompt.worktree;
+    const name = HARNESSES[digit];
+    if (!name) return;
+    this.prompt = null;
+    // The app's own dialog asks for the branch, then starts the agent in the new checkout.
+    if (prompt.worktree) openOverlay({ mod: "worktree", kind: "dialog", width: 440, height: 260, props: { space: prompt.space, action: "new", argv: [name] } });
+    else run("tab.new", { space: prompt.space, ...(prompt.folder ? { folder: prompt.folder } : {}), argv: [name] });
   }
 
   // The panel's keys while it holds the keyboard.
@@ -272,6 +314,7 @@ export class AgentList {
       case "g": this.cursor = this.keys[0] ?? null; return;
       case "shift-g": this.cursor = this.keys.at(-1) ?? null; return;
       case "shift-u": return this.takeBack();
+      case "n": return this.askNew(thread);
       case "enter":
         if (item?.section) this.toggleSection(item.section);
         else if (thread) this.act("open", thread);
@@ -282,12 +325,11 @@ export class AgentList {
       case "s": this.act("settle", thread); return;
       case "z":
         if (snoozed(thread, Date.now())) this.act("snooze", thread);
-        else this.prompt = { kind: "snooze", thread, choices: snoozeChoices(Date.now()) };
+        else this.prompt = { kind: "snooze", address: thread.address, shown: Date.now() };
         return;
       case "u": this.act("unread", thread); return;
       case "p": this.act("pin", thread); return;
       case "r": run("tab.rename", { id: thread.tab }); return;
-      case "n": this.prompt = { kind: "new", thread }; return;
     }
   }
 
@@ -385,12 +427,9 @@ export class AgentList {
         return [{ terminal: k, status, lines: [...lead, last ? "└" : "├"] }, ...tree(k.address, [...lead, last ? "" : "│"])];
       });
     };
-    const nested = new Set([...families.values()].flatMap(ks => ks.map(k => k.address)));
-    const list = everyAgent.filter(a => rail || a.pinned || !nested.has(a.address));
     const now = Date.now();
-    this.track(list, now);
     this.titles = labelsFor(everyAgent);
-    const threads = this.threads(list, all);
+    const threads = this.threads(all, rail ? everyAgent : leads(everyAgent, all));
 
     if (this.persist) this.tend(this.elsewhere(), threads);
 
@@ -458,13 +497,13 @@ export class AgentList {
     const line = () => h_flex().flex_none().h(24).px(8).gap(8);
     if (!this.prompt) return out;
     this.cursorRow = 0;
-    const { kind, thread: asked_of, choices: times } = this.prompt;
+    const { kind, shown: asked_at, name: where, worktree } = this.prompt;
     const pick = (digit, text, offered = true) => line().text_size(12.5)
       .child(div().w(12).text_color(offered ? t.accent : t.dim).font_semibold().child(digit))
       .child(div().text_color(offered ? t.foreground : t.dim).when(!offered, el => el.line_through()).child(text));
     const asked = text => line().text_size(11.5).text_color(t.muted).child(div().min_w(0).truncate().child(text));
-    if (kind === "snooze") return [asked("Snooze until"), ...times.map(([text, , offered], i) => pick(String(i + 1), text, offered)), ...out];
-    return [asked(`New agent in ${asked_of.agent.space_name}`), ...HARNESSES.map((name, i) => pick(String(i + 1), name)),
-      pick("w", "in a new worktree"), ...out];
+    if (kind === "snooze") return [asked("Snooze until"), ...snoozeChoices(asked_at).map(([text, , offered], i) => pick(String(i + 1), text, offered)), ...out];
+    return [asked(`New agent in ${worktree ? "a new worktree of " : ""}${where}`), ...HARNESSES.map((name, i) => pick(String(i + 1), name)),
+      pick("w", worktree ? "in the space itself" : "in a new worktree"), ...out];
   }
 }

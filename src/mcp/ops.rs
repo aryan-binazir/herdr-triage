@@ -20,7 +20,7 @@ pub const LAUNCH_BUDGET: Duration = Duration::from_secs(240);
 const RESERVED_AFTER_CHECKOUT: Duration = Duration::from_secs(60);
 const START_TIMEOUT: Duration = Duration::from_secs(40);
 const POLL: Duration = Duration::from_millis(200);
-const TURN_START_MS: u64 = 10_000;
+pub(super) const TURN_START_MS: u64 = 10_000;
 pub(super) const WAIT_DEFAULT_MS: u64 = 30_000;
 pub(super) const WAIT_MAX_MS: u64 = 50_000;
 pub(super) const READ_DEFAULT_LINES: u64 = 100;
@@ -29,7 +29,7 @@ pub(super) const READ_DEFAULT_CHARS: usize = 12_000;
 pub(super) const READ_MAX_CHARS: usize = 60_000;
 pub(super) const LIST_DEFAULT: usize = 50;
 const QUICK: Duration = Duration::from_secs(10);
-const MARGIN: Duration = Duration::from_secs(10);
+pub(super) const MARGIN: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Failure {

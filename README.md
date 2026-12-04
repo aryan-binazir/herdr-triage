@@ -284,6 +284,11 @@ Every thread row, here and in the tools, carries two fields to compare between p
   hooks look on every status change and every call looks too, so it trails the change by moments
   when the plugin runs in that Herdr session, and by up to a poll when it does not.
 
+With `--app` the rows are the app's: a thread's id is its terminal, `turn` stands in for
+`state_change_seq`, and `--mine` goes by `HC_TERMINAL_ID`, which the app sets in its terminals.
+The socket path, pane id and state directory above are the plugin's and play no part; a closed
+app is `herdr_unavailable` just the same.
+
 A poll is a snapshot: states an agent passes through between two polls are not seen, only where
 it ended up. A thread's id changes once, when its agent reports its session, and a settled thread
 drops out unless `--include-settled` is given. A Herdr that stops answering fails the call within
@@ -438,9 +443,11 @@ curl -fsSL https://raw.githubusercontent.com/aryan-binazir/herdr-triage/main/her
 That copies [`herdr-app/mods/triage`](herdr-app/mods/triage) into `~/.config/herdr-app/mods/`,
 makes a copy of the layout you are on (`<name>-triage`) with the list in place of the Agents list
 and switches to it, and binds `alt-a` to focus the list if that key is free. Your own layout is
-left as it was (`ctrl-shift-l` switches between them). The layout and key steps need `jq`;
-without it, or to do it by hand, give your layout's `agents` block the content
-`{"mod": "triage"}` and bind a key to `triage.focus` in `keys.json`. Run it again to update.
+left as it was (`ctrl-shift-l` switches between them), and so is a layout of yours that already
+has that name. The layout and key steps need `jq`; without it, or to do it by hand, give your
+layout's `agents` block the content `{"mod": "triage"}` and bind a key to `triage.focus` in
+`keys.json`. Run it again to update: a new copy the app cannot load is not installed over the
+one you have.
 `HERDR_TRIAGE_KEY=alt-t` picks another key (empty: none), `HERDR_TRIAGE_REF=v0.2.20` a release.
 
 From a checkout, `sh herdr-app/install.sh` installs that copy. Herdr's own agent can also add it
@@ -462,8 +469,8 @@ reaches no network.
 | `u` | Mark a done, unread or woke thread read; any other, unread |
 | `p` | Pin, or unpin |
 | `r` | Rename the thread's tab |
-| `n` | New agent where the thread lives: `1`–`4` start claude, codex, opencode or pi in a new tab; `w` opens the app's new-worktree dialog |
-| `U` | Undo the last settle, snooze, wake, unread or pin, once (the header names it: `U undo settle “docs”`) |
+| `n` | New agent where the thread's agent is working (with no thread under the cursor: in the space on screen): `1`–`4` start claude, codex, opencode or pi in a new tab. `w` first starts it in a new worktree: the app's dialog asks for the branch |
+| `U` | Undo the last settle, snooze, wake, unread or pin, once (the header names it: `U undo settle “docs”`). It puts back what that key changed and leaves what has changed since |
 | `esc` / `q` | Back to the terminal you were in |
 
 <img src="docs/app-snooze.png" alt="The snooze choices at the top of the list after pressing z" width="320">
@@ -486,7 +493,12 @@ the app:
 - **The app brings a put-away tab back** by itself when its agent finishes or blocks. For a
   settled thread that is the rule anyway. A snoozed one wakes early only if it blocked or you
   went to it: one that just finished is put away again, within five seconds.
-- **It is by tab.** Two agents split in one tab are put away and brought back together.
+- **It is by tab.** Two agents split in one tab are put away and brought back together. Going
+  to either wakes a snooze, and the tab is not put away again while the other needs you.
+- **The list keeps it true.** Waking a snooze on time, putting a finished snoozed agent away
+  again, landing a queued settle and reading an unread you came back to are the mod's doing,
+  every five seconds while a layout with the list is open. The MCP server brings back a tab
+  whose snooze has run out whenever it lists threads; the rest waits for the list.
 - **Putting away the tab on screen shows the next one**, and the app gives that terminal the
   keyboard. The list takes it back within 20 ms, so `s` `s` `s` down a list works; `esc` or
   `enter` right after still leaves.
@@ -523,11 +535,15 @@ and writes the state above, so the list and the server agree. What changes:
 - `herdr_launch` makes the worktree itself, under the app's `worktrees.directory`, and opens it
   as a new space named by `label` (left out: the branch). It then waits up to 40 seconds for the
   agent to come up and types the first message, as `herdr_send` would. An agent that comes up
-  at a dialog is not sent it (`ready: false`); one that never comes up fails the launch with
-  what its terminal shows, and the worktree stays. A client started outside a Herdr terminal
+  at a dialog is not sent it (`ready: false`), nor is one still in a turn of its own after
+  those 40 seconds (`ready: true, sent: false`); one that never comes up fails the launch
+  with what its terminal shows, and the worktree stays. A client started outside a Herdr terminal
   has to pass `project`, and a space on another machine takes no launch.
 - `herdr_organize` has no `reopen`, `undo` or `forget`, and its `rename` names the tab. As in
-  the plugin, it refuses to settle a working or blocked agent and to mark one unread.
+  the plugin, it refuses to settle a working or blocked agent and to mark one unread, and an
+  action already in effect changes nothing.
+- `herdr_send` answers once the agent's turn is seen to start, within 10 seconds, so a
+  `herdr_wait` that follows waits for that turn; `agent_prompt_stalled` if none is seen.
 - Thread rows carry `turn` (the agent's turn count) in place of `state_change_seq`; compare it
   and `changed_at` between calls.
 - A message sent from inside a Herdr terminal arrives marked with the sender
@@ -567,7 +583,7 @@ first agent event or the first time you open the picker.
 
 ```sh
 mise install    # pinned Rust and lefthook
-make check      # fmt, clippy, tests (the app mod's rules run on Node: `node --test herdr-app/tests/`)
+make check      # fmt, clippy, tests (the app mod's and its installer's run on Node 20 or newer: `node --test herdr-app/tests/`)
 make bench      # release performance table + target/bench/latest.json (under 2 min after build)
 ```
 

@@ -22,6 +22,8 @@ export default class Triage extends View {
         const command = await nextCommand();
         if (command === "next") this.agents.next();
         if (command === "focus") {
+          // The narrow rail has no rows for the keys to act on.
+          if (this.narrow) toggleSidebar();
           this.handle.focus();
           // A popup that sent the command gives the keyboard back to the terminal as it
           // closes, so take it again, unless a key has been pressed here meanwhile.
@@ -48,7 +50,7 @@ export default class Triage extends View {
   key(e, cx) {
     cx.stop_propagation();
     this.pressed++;
-    const leaving = e.keystroke === "escape" || e.keystroke === "q";
+    const leaving = e.keystroke === "escape" || e.keystroke === "q" || this.narrow;
     if (!leaving) this.agents.key(e);
     // Moving right does not leave a panel; focusing the last pane does.
     else if (!this.agents.cancel() && focused()?.pane) run("pane.focus", { pane: focused().pane });
@@ -58,7 +60,7 @@ export default class Triage extends View {
   render() {
     const t = theme();
     const sidebar = findNode(layout(), SIDEBAR.id);
-    const narrow = Boolean(sidebar) && !expanded(sidebar.size?.px ?? DEFAULT_SIDEBAR_WIDTH);
+    const narrow = this.narrow = Boolean(sidebar) && !expanded(sidebar.size?.px ?? DEFAULT_SIDEBAR_WIDTH);
     const keyboard = this.keyboard = this.handle.is_focused();
     const rows = this.agents.rows(t, narrow, keyboard);
     // Keep the cursor's row in view as it moves.
