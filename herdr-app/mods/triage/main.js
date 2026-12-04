@@ -1,9 +1,3 @@
-// Triage for the Herdr app: the agents list as the threads that need you, then Working,
-// Snoozed and Settled (agents.js draws it, triage.js holds the rules). It takes the
-// keyboard on its "focus" command: bind a key to `triage.focus`, or move onto it with
-// the pane keys. Its "next" command (`triage.next`) goes to the next thread that needs
-// you. sidebar.js keeps it usable in the shipped sidebar's narrow rail.
-
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { agents, checking, focused, layout, nextCommand, run, theme } from "herdr";
@@ -22,12 +16,10 @@ export default class Triage extends View {
         const command = await nextCommand();
         if (command === "next") this.agents.next();
         if (command === "focus") {
-          // The narrow rail has no rows for the keys to act on.
           if (this.narrow) toggleSidebar();
           this.handle.focus();
-          // A popup that sent the command gives the keyboard back to the terminal as it
-          // closes, so take it again, unless a key has been pressed here meanwhile.
           const pressed = this.pressed;
+          // A popup that sent the command gives the keyboard back to the terminal as it closes.
           cx.timer.after(150, (cx) => {
             if (pressed === this.pressed) this.handle.focus();
             cx.notify();
@@ -36,10 +28,9 @@ export default class Triage extends View {
         cx.notify();
       }
     });
-    // Nothing tells a mod that it lost the keyboard (a click on a terminal), so look; and
-    // look again at a thread a key has just changed, once the app shows the change.
+    // Nothing tells a mod that it lost the keyboard (a click on a terminal), so look.
     cx.timer.every(500, (cx) => { if (this.keyboard || this.agents.busy.size) cx.notify(); });
-    // A key here that put the shown tab away keeps the keyboard here (agents.js, carry).
+    // When the tab on screen is put away, the app gives the next tab's terminal the keyboard.
     cx.timer.every(20, (cx) => {
       if (Date.now() >= this.agents.holding || this.handle.is_focused()) return;
       this.handle.focus();
@@ -52,7 +43,6 @@ export default class Triage extends View {
     this.pressed++;
     const leaving = e.keystroke === "escape" || e.keystroke === "q" || this.narrow;
     if (!leaving) this.agents.key(e);
-    // Moving right does not leave a panel; focusing the last pane does.
     else if (!this.agents.cancel() && focused()?.pane) run("pane.focus", { pane: focused().pane });
     cx.notify();
   }
@@ -63,7 +53,6 @@ export default class Triage extends View {
     const narrow = this.narrow = Boolean(sidebar) && !expanded(sidebar.size?.px ?? DEFAULT_SIDEBAR_WIDTH);
     const keyboard = this.keyboard = this.handle.is_focused();
     const rows = this.agents.rows(t, narrow, keyboard);
-    // Keep the cursor's row in view as it moves.
     const cursor = keyboard ? `${this.agents.cursor} ${this.agents.cursorRow}` : null;
     if (cursor !== this.scrolledTo && this.agents.cursorRow !== null) this.scroll.scroll_to_item(this.agents.cursorRow);
     this.scrolledTo = cursor;

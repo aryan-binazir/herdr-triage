@@ -212,7 +212,6 @@ impl WakeLock {
     }
 }
 
-/// The store's lock file, for as long as a transaction has it.
 struct Held(fs::File);
 
 /// As for a [`WakeLock`]: closing alone may not release it.

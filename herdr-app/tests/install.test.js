@@ -9,8 +9,6 @@ import { fileURLToPath } from "node:url";
 const APP = join(dirname(fileURLToPath(import.meta.url)), "..");
 const AGENTS = { id: "agents", type: "block", content: { mod: "agents" } };
 
-// An app folder showing layout `main`, and a stand-in herdr-app that clones and switches
-// layouts as the real one does and writes down what it was asked.
 function rig({ layout = { children: [AGENTS] }, check = 0, open = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), "triage-install-"));
   const home = join(root, "herdr-app");
@@ -154,7 +152,6 @@ exec ${real} "$@"
 `);
   chmodSync(join(root, "bin/curl"), 0o755);
   chmodSync(join(root, "bin/tar"), 0o755);
-  // As `curl … | sh` runs it: the script is not beside a checkout.
   cpSync(join(APP, "install.sh"), join(root, "install.sh"));
   const done = run(join(root, "install.sh"));
   assert.equal(done.status, 0, done.stderr);

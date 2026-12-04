@@ -1205,8 +1205,6 @@ fn stuck_socket(herdr: &FakeHerdr) -> Stuck {
     }
 }
 
-/// The Herdr app's two programs, stood in for by scripts that answer from files beside them:
-/// three agents, the second launched from terminal `t7`, the third in a tab put away.
 fn herdr_app() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let at = |name: &str| dir.path().join(name);

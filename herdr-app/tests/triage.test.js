@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { arrange, asking, attention, display, follow, holdsTab, needsYou, outcome, plan, restore, reversal, snapshot, snoozeChoices, upkeep, words } from "../mods/triage/triage.js";
 
-const NOW = new Date(2026, 0, 5, 12, 0).getTime(); // a Monday, noon
+const NOW = new Date(2026, 0, 5, 12, 0).getTime();
 const HOUR = 3600000;
 const thread = (address, more = {}) => ({
   address, tab: `tab-${address}`, pane: `pane-${address}`, status: "idle", pinned: false, settled: false, until: null,

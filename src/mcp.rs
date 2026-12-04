@@ -120,7 +120,6 @@ fn switched_off_in(settings: Option<&Path>) -> String {
 const FEED_USAGE: &str =
     "usage: herdr-triage threads --json [--app] [--mine] [--include-settled] [--limit N]";
 
-/// The triage list for a watcher: Herdr's, or with `--app` the Herdr app's.
 pub fn threads_feed(flags: &[String]) -> io::Result<()> {
     let app = flags.iter().any(|flag| flag == "--app");
     let arguments = feed_arguments(flags).ok_or_else(|| io::Error::other(FEED_USAGE))?;
@@ -279,8 +278,6 @@ impl Server {
     }
 }
 
-/// A retry with a `request_id` already answered gets that answer again, unless the first try
-/// failed before it asked for a worktree.
 fn launch_once(
     launched: &mut BTreeMap<String, Result<Value, Failure>>,
     arguments: Value,
@@ -532,7 +529,6 @@ mod tests {
         assert!(rig.worktrees().is_empty());
     }
 
-    /// Whichever backend answers: `call` runs a listed tool and gives its content or its error.
     pub(in crate::mcp) fn takes_the_arguments_it_lists(
         listed: &Value,
         call: &mut dyn FnMut(&str, Value) -> Result<Value, Value>,
