@@ -542,6 +542,10 @@ export class AgentList {
     const helperStatus = members.reduce((top, kid) => urgency(kid.status) > urgency(top) ? kid.status : top, null);
     const parked = word === "settled" || word === "snoozed";
     const quiet = parked || (shown === "idle" && !a.focused);
+    const queuedAt = thread.queued ? word.lastIndexOf(" · ") : -1;
+    const state = queuedAt < 0 ? word : word.slice(0, queuedAt);
+    const inStatusColor = el => el.text_color(note ? t.accent : parked || shown === "idle" ? t.dim : t[shown])
+      .when(!parked && shown !== "idle", el => el.font_semibold());
     return h_flex().id(`agent-${a.address}`).h(44).px(8).gap(8).rounded(7).flex_none().items_center()
       .border_l(3).border_color(cursor ? t.accent : "#00000000")
       // With the keyboard in the list, the row under the cursor is the one its keys act on.
@@ -563,11 +567,10 @@ export class AgentList {
         .child(h_flex().min_w(0).mt(2).items_center().gap(6).text_size(11.5)
           .when(Boolean(pic), el => el.child(div().id(`agent-icon-${a.address}`).flex_none().child(pic)
             .when(members.length > 0 && !forced, icon => icon.on_click(toggle))))
-          // The thread's own name takes the harness name's place: the icon and the tooltip still say which it is.
-          .when(detail ? !pic : !thread.queued, el => el.child(div().min_w(0).truncate().text_color(t.muted).child(harness)))
+          .when(detail ? !pic : !thread.queued, el => el.child((detail ? div().flex_none() : div().min_w(0).truncate()).text_color(t.muted).child(harness)))
           .when(Boolean(detail), el => el.child(div().min_w(0).truncate().text_color(t.muted).child(detail)))
-          .child(div().flex_none().text_color(note ? t.accent : parked || shown === "idle" ? t.dim : t[shown])
-            .when(!parked && shown !== "idle", el => el.font_semibold()).child(word))))
+          .child(inStatusColor(div().flex_none()).child(state))
+          .when(queuedAt >= 0, el => el.child(inStatusColor(div().min_w(0).truncate()).child(word.slice(queuedAt + 1))))))
       .when(members.length > 0, el => el.child(h_flex().id(`helper-fold-${a.address}`).gap(2).flex_none().items_center()
         .text_size(11.5).text_color(folded ? t[helperStatus] ?? t.dim : t.dim)
         .when(!forced, btn => btn.h(18).px(3).rounded(4).cursor_pointer()

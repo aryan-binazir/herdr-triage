@@ -81,9 +81,11 @@ the agent runs on. It makes no other network requests.
   it first.
 - A `next` command goes to the thread that needs the person most, skipping parked
   threads and the one they are on.
-- Rows are two lines: the space alone, then the agent's icon, the thread's name (its tab
-  or the agent's own title; the agent's name when the thread has none, or no icon) and its
-  state in the status color, or `woke` or `unread`. Only the names truncate. Snoozed rows
+- Rows are two lines. First where it is: the machine, if another, and the space. Then the
+  agent's icon, the thread's name (its tab or the agent's own title) and its state in the
+  status color, or `woke` or `unread`. The agent's name is there too when it has no icon,
+  and stands in for a thread with no name. The space, the thread's name and `· settles
+  when done` after the state truncate; the state does not. Snoozed rows
   show the time they come back; pinned rows a pin.
 - Settling closes the agent's pane when it can be resumed: Claude Code's session is
   `sessionId` in `sessions/<pid>.json` (its config folder, `CLAUDE_CONFIG_DIR` or
