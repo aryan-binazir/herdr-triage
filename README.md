@@ -350,8 +350,8 @@ missing that you turned the server off.
   on a new branch named after the title with a short random
   suffix (or on `branch`), starts the agent in the new workspace and types the message. Nothing
   takes your focus. Herdr decides where worktrees go (`~/.herdr/worktrees/<repository>/<branch>`
-  unless you configured it otherwise), and the new workspace is named after the repository, so the
-  picker shows the thread's title beside its project.
+  unless you configured it otherwise). The new workspace is named after the branch, without the
+  random suffix, or `label` when you pass one; the picker shows it beside the repository's name.
 - **The project** can be a workspace id, a repository name or workspace label of a project open in
   Herdr, or a path inside a repository (Herdr resolves it with Git); a name two projects answer to
   is refused rather than guessed. A path into a local Git checkout with no workspace open works

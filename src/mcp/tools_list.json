@@ -78,6 +78,10 @@
             "type": "string",
             "description": "The ref the new branch starts from, such as origin/main."
           },
+          "label": {
+            "type": "string",
+            "description": "The new workspace's name in Herdr. Left out: the branch's name."
+          },
           "request_id": {
             "type": "string",
             "description": "Any unique string. Repeat it when retrying a launch whose answer you did not get, so it is not started twice. Remembered only until this server restarts: after that, the same id starts a new launch."

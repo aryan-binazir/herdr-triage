@@ -338,6 +338,7 @@ fn starting_tools() -> Vec<Tool> {
                 "effort": {"type": "string", "description": "The harness's reasoning effort, such as low, medium or high."},
                 "branch": {"type": "string", "description": "The new worktree's branch. An existing one is checked out as it is, ignoring `base`."},
                 "base": {"type": "string", "description": "The ref the new branch starts from, such as origin/main."},
+                "label": {"type": "string", "description": "The new workspace's name in Herdr. Left out: the branch's name."},
                 "request_id": {"type": "string", "description": "Any unique string. Repeat it when retrying a launch whose answer you did not get, so it is not started twice. Remembered only until this server restarts: after that, the same id starts a new launch."},
             }),
             required: &["title"],
@@ -657,6 +658,7 @@ pub struct LaunchArgs {
     effort: Option<String>,
     branch: Option<String>,
     base: Option<String>,
+    label: Option<String>,
     pub request_id: Option<String>,
 }
 
@@ -707,10 +709,13 @@ pub fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done
         .argv()
         .map_err(|error| Failure::new("invalid_arguments", error))?;
     let suffix = suffix()?;
-    let branch = args.branch.clone().unwrap_or_else(|| {
-        let slug = slug(&args.title, 40);
-        format!("{}{slug}-{suffix}", config.worktree.branch_prefix)
-    });
+    let unsuffixed = format!("{}{}", config.worktree.branch_prefix, slug(&args.title, 40));
+    let named = args.label.as_deref().or(args.branch.as_deref());
+    let label = named.unwrap_or(&unsuffixed);
+    let branch = args
+        .branch
+        .clone()
+        .unwrap_or_else(|| format!("{unsuffixed}-{suffix}"));
     let checkout = deadline.saturating_duration_since(Instant::now() + RESERVED_AFTER_CHECKOUT);
     if checkout.is_zero() {
         return Err(out_of_time());
@@ -720,6 +725,7 @@ pub fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done
         config,
         &project,
         &branch,
+        label,
         args.base.as_deref(),
         checkout,
     )
@@ -852,13 +858,14 @@ fn open_worktree(
     config: &Config,
     project: &Project,
     branch: &str,
+    label: &str,
     base: Option<&str>,
     checkout: Duration,
 ) -> Result<Opened, Failure> {
     let mut worktree = json!({
         "branch": branch,
         "base": base.or(config.worktree.base.as_deref()),
-        "label": &project.name,
+        "label": label,
         "focus": false,
     });
     match project.worktree_source() {

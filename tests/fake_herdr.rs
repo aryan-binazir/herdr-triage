@@ -1292,7 +1292,7 @@ fn an_mcp_client_launches_into_a_checkout_no_workspace_has_open() {
             &asked[0]["label"],
             asked[0].get("trust_repository")
         ),
-        (&json!("/src/other-repo"), &json!("other-repo"), None)
+        (&json!("/src/other-repo"), &json!("elsewhere"), None)
     );
     assert_eq!(launched["ready"], true, "{launched}");
 }

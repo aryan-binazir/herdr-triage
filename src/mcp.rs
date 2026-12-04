@@ -658,7 +658,7 @@ mod tests {
             rig.worktrees(),
             [
                 json!({"workspace_id": "w1", "branch": "fix-the-login-bug", "base": null,
-                    "label": "acme-api", "focus": false})
+                    "label": "fix-the-login-bug", "focus": false})
             ]
         );
         let start = &rig.fake.take("agent.start")[0];
@@ -709,8 +709,12 @@ mod tests {
         );
         let worktree = &rig.worktrees()[0];
         assert_eq!(
-            (&worktree["branch"], &worktree["base"]),
-            (&json!("amb/login"), &json!("origin/main"))
+            (&worktree["branch"], &worktree["label"], &worktree["base"]),
+            (
+                &json!("amb/login"),
+                &json!("amb/login"),
+                &json!("origin/main")
+            )
         );
         let start = &rig.fake.take("agent.start")[0];
         assert_eq!(start["kind"], "codex");
@@ -732,7 +736,26 @@ mod tests {
             "herdr_launch",
             json!({"project": "notes", "title": "Tidy up"}),
         );
-        assert_eq!(rig.worktrees()[0]["branch"], "agent/tidy-up");
+        let worktree = &rig.worktrees()[0];
+        assert_eq!(
+            (&worktree["branch"], &worktree["label"]),
+            (&json!("agent/tidy-up"), &json!("agent/tidy-up"))
+        );
+    }
+
+    #[test]
+    fn a_launch_given_a_label_names_its_workspace_that_and_leaves_the_branch_alone() {
+        let mut rig = rig(vec![], None);
+        rig.ok(
+            "herdr_launch",
+            json!({"project": "w2", "title": "Login fix", "branch": "amb/login",
+                   "label": "BBA-123 login"}),
+        );
+        let worktree = &rig.worktrees()[0];
+        assert_eq!(
+            (&worktree["branch"], &worktree["label"]),
+            (&json!("amb/login"), &json!("BBA-123 login"))
+        );
     }
 
     #[test]
@@ -825,7 +848,7 @@ mod tests {
             rig.worktrees(),
             [
                 json!({"cwd": "/src/other-repo", "branch": "elsewhere", "base": null,
-                    "label": "other-repo", "focus": false})
+                    "label": "elsewhere", "focus": false})
             ]
         );
         assert_eq!(
@@ -864,7 +887,7 @@ mod tests {
         assert_eq!(
             rig.worktrees(),
             [json!({"cwd": "/src/acme-api", "branch": "t", "base": null,
-                    "label": "acme-api", "focus": false})]
+                    "label": "t", "focus": false})]
         );
     }
 
