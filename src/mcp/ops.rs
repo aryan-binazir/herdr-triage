@@ -16,6 +16,7 @@ use super::config::{Config, HARNESSES, Selection};
 use crate::herdr::{self, Herdr, Reach, Refused, Repository, Workspace};
 use crate::picker::Item;
 use crate::session::{Outcome, Session};
+use crate::transcript::{self, Transcript};
 use crate::triage::{Action, Display, Park, Status, Want};
 
 /// Inside the five minutes docs/mcp.md tells Codex to allow (it allows 60 by default).
@@ -424,13 +425,9 @@ fn thread_tools() -> Vec<Tool> {
         },
         Tool {
             name: "herdr_read",
-            title: "Read an agent's screen",
-            description: "The most recent text on an open thread's terminal, newest last, with the thread's state. It is the screen, not a transcript: ask for more `lines` to see further back.",
-            properties: json!({
-                "thread": thread,
-                "lines": {"type": "integer", "minimum": 0, "description": format!("Rows to read. Default {READ_DEFAULT_LINES}; kept between 1 and {READ_MAX_LINES}.")},
-                "max_chars": {"type": "integer", "minimum": 0, "description": format!("Keep this much of the end. Default {READ_DEFAULT_CHARS}; kept between 1 and {READ_MAX_CHARS}.")},
-            }),
+            title: "Read an agent's screen or transcript",
+            description: "The most recent text on an open thread's terminal, newest last, with the thread's state. It is the screen, not a transcript: ask for more `lines` to see further back. To get what the agent said without the terminal around it, pass `source: \"transcript\"`: the user's and the agent's recent messages, newest last, without tool calls, and for a closed thread too. Approval and question dialogs and an agent that failed to start show only on the screen. `transcript_unavailable` means read the screen.",
+            properties: read_properties(&thread),
             required: &["thread"],
             read_only: true,
             destructive: false,
@@ -1148,31 +1145,107 @@ fn send_tool(call: &mut Call, arguments: Value) -> Done {
     }))
 }
 
-fn read_tool(call: &mut Call, arguments: Value) -> Done {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Args {
-        thread: String,
-        lines: Option<u64>,
-        max_chars: Option<usize>,
+pub(super) struct ReadArgs {
+    pub thread: String,
+    pub lines: u64,
+    pub max_chars: usize,
+    pub transcript: bool,
+}
+
+impl ReadArgs {
+    pub(super) fn decode(arguments: Value) -> Result<Self, Failure> {
+        #[derive(Deserialize, Default)]
+        #[serde(rename_all = "snake_case")]
+        enum Source {
+            #[default]
+            Screen,
+            Transcript,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            thread: String,
+            #[serde(default)]
+            source: Source,
+            lines: Option<u64>,
+            max_chars: Option<usize>,
+        }
+        let args: Args = decode(arguments)?;
+        let lines = args.lines.unwrap_or(READ_DEFAULT_LINES);
+        let max_chars = args.max_chars.unwrap_or(READ_DEFAULT_CHARS);
+        Ok(Self {
+            thread: args.thread,
+            lines: lines.clamp(1, READ_MAX_LINES),
+            max_chars: max_chars.clamp(1, READ_MAX_CHARS),
+            transcript: matches!(args.source, Source::Transcript),
+        })
     }
-    let args: Args = decode(arguments)?;
+}
+
+pub(super) fn read_properties(thread: &Value) -> Value {
+    json!({
+        "thread": thread,
+        "source": {"type": "string", "enum": ["screen", "transcript"], "description": "`screen` (the default): the terminal's rows as `text`. `transcript`: what the user and the agent last said as `messages`, read from the agent's own session file."},
+        "lines": {"type": "integer", "minimum": 0, "description": format!("Rows of the screen to read. Default {READ_DEFAULT_LINES}; kept between 1 and {READ_MAX_LINES}.")},
+        "max_chars": {"type": "integer", "minimum": 0, "description": format!("Keep this much of the end. Default {READ_DEFAULT_CHARS}; kept between 1 and {READ_MAX_CHARS}.")},
+    })
+}
+
+/// A transcript read's answer: `described` is the thread as the tools describe it.
+pub(super) fn transcript_read(
+    mut described: Value,
+    read: Result<Transcript, transcript::Unavailable>,
+) -> Done {
+    let read = read.map_err(|transcript::Unavailable(why)| {
+        let instead = if described["open"] == false {
+            "Its pane is closed, so there is no screen to read either: herdr_organize with \
+             action `reopen` brings it back."
+        } else {
+            "Read its screen instead: herdr_read without `source`."
+        };
+        Failure::new(
+            "transcript_unavailable",
+            format!("no transcript for this thread: {why}. {instead}"),
+        )
+    })?;
+    described["source"] = "transcript".into();
+    described["messages"] = json!(read.messages);
+    described["truncated"] = read.truncated.into();
+    if described["state"] == "blocked" {
+        described["next"] = "The agent is waiting on an approval or a question, which shows only \
+                             on the screen: herdr_read without `source`."
+            .into();
+    }
+    Ok(described)
+}
+
+fn read_tool(call: &mut Call, arguments: Value) -> Done {
+    let args = ReadArgs::decode(arguments)?;
     let threads = call.threads()?;
-    let (item, pane) = threads.pane(&args.thread)?;
-    let lines = args
-        .lines
-        .unwrap_or(READ_DEFAULT_LINES)
-        .clamp(1, READ_MAX_LINES);
+    if args.transcript {
+        let item = threads.find(&args.thread)?;
+        let thread = &item.row.thread;
+        let agent = thread.agent.as_deref().unwrap_or_default();
+        let session = thread.session.as_ref();
+        let read = transcript::read(&call.env.transcripts, agent, session, args.max_chars);
+        return transcript_read(threads.describe(item), read);
+    }
+    let (item, pane) = threads.pane(&args.thread).map_err(|closed| {
+        let said = format!(
+            "{}; herdr_read with source `transcript` reads what its agent said without it",
+            closed.message
+        );
+        match closed.code.as_str() {
+            "thread_closed" => Failure::new("thread_closed", said),
+            _ => closed,
+        }
+    })?;
     let asked = call
         .herdr
-        .read_agent(&pane, Reach::ScrollBack, lines, QUICK);
+        .read_agent(&pane, Reach::ScrollBack, args.lines, QUICK);
     let read = asked.map_err(|error| call.late(error))??;
     let text = read.text;
-    let max = args
-        .max_chars
-        .unwrap_or(READ_DEFAULT_CHARS)
-        .clamp(1, READ_MAX_CHARS);
-    let cut = text.chars().count().saturating_sub(max);
+    let cut = text.chars().count().saturating_sub(args.max_chars);
     let kept: String = text.chars().skip(cut).collect();
     let mut result = threads.describe(item);
     result["text"] = kept.into();

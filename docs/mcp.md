@@ -12,7 +12,7 @@ time. It speaks MCP over stdin and stdout; there is no daemon, port or login. In
 | `herdr_capabilities` | The agents it can launch and the models and efforts they default to |
 | `herdr_launch` | Start an agent in a new Git worktree (its own workspace) of a project open in Herdr or a local Git checkout, optionally with its first message |
 | `herdr_send` | Message an open thread's agent between turns |
-| `herdr_read` | The recent text on a thread's terminal |
+| `herdr_read` | The recent text on a thread's terminal, or what its agent last said, from its session file |
 | `herdr_wait` | Wait until a thread's agent stops working, or until the first of several does |
 | `herdr_interrupt` | Stop a thread's agent mid-turn, as you would with Escape, and wait up to ten seconds for it to stop |
 | `herdr_threads` | Threads with their triage state, the caller's own first |
@@ -256,7 +256,31 @@ missing that you turned the server off.
   its pane was the only one there. Closing the workspace and removing the worktree are yours
   to do.
 - **Reading** returns the terminal's recent rows, not a transcript; an agent showing a full-screen
-  dialog is read as it shows now.
+  dialog is read as it shows now. That stays the default, because approval and question dialogs,
+  an agent that failed to start and an agent with no session show only there.
+- **Reading with `source: "transcript"`** answers instead with `messages`: what the user and the
+  agent said, newest last, each a `role` (`user` or `assistant`) and its `text`, read from the
+  session file the agent's own program keeps. Tool calls, their results and reasoning are left
+  out. It needs no pane, so it also reads a closed thread. `max_chars` bounds it as it bounds the
+  screen: messages are kept from the newest back and the oldest one kept loses its start, with
+  `truncated` set when anything older was left out (`lines` is not used). A blocked thread's
+  answer carries a `next` pointing back at the screen. Only the session Herdr reported for the
+  agent is read, and only from the one file that carries its id:
+
+  | Agent | Read from |
+  | --- | --- |
+  | Claude Code | `projects/*/<id>.jsonl` under `$CLAUDE_CONFIG_DIR` or `~/.claude` |
+  | Codex | `sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl` under `$CODEX_HOME` or `~/.codex` |
+  | Pi | `sessions/*/<time>_<id>.jsonl` under `$PI_CODING_AGENT_DIR` or `~/.pi/agent`, or the session file Herdr names, along the branch the conversation ended on |
+  | OpenCode | its `session_message` rows in `opencode/opencode.db` under `$XDG_DATA_HOME` or `~/.local/share` |
+
+  Anything else is refused with `transcript_unavailable` and a message saying to read the
+  screen: an agent that has reported no session, no file or more than one for its id, a file
+  that cannot be read, and Antigravity, whose conversations are in a form the server does not
+  read. Nothing is guessed at. A session file is read from its last 16 MB, and an OpenCode
+  session from its last 500 messages. The server looks under its own environment's
+  directories, so an agent started with another `CLAUDE_CONFIG_DIR` or `CODEX_HOME` than the
+  server's has no transcript here.
 - **Waiting** holds for 30 seconds by default (50 at most) and then says the agent is still
   working. An agent stopped at a prompt Herdr does not recognize as one also reads as working, so
   the answer tells the caller to read the thread.
@@ -362,6 +386,12 @@ changes:
   answer carries the state core gave.
 - Thread rows carry `turn` (the agent's turn count) in place of `state_change_seq`; compare it
   and `changed_at` between calls.
+- `herdr_read` with `source: "transcript"` reads Claude Code and Codex only, and only on this
+  machine. The app reports no session, so the server finds it as the list does: Claude Code's
+  from the `sessions/<pid>.json` its process writes, Codex's from the one rollout file its
+  process holds open (so only when run with `--no-daemon`; this takes `lsof`). Pi, OpenCode,
+  an agent on another machine and a thread whose pane the list closed are
+  `transcript_unavailable`.
 - A message sent from inside a Herdr terminal arrives marked with the sender
   (`<hc from="t3">…</hc>`): that is the app's doing.
 - `mcp connect` writes the plugin's entry only; add `--app` to a client's entry by hand, as above.

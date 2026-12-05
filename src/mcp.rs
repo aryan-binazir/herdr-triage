@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::herdr::{self, Herdr};
 use crate::session::Session;
+use crate::transcript::Roots;
 use ops::{Call, Failure, LaunchArgs, Run, Tool};
 
 /// Revisions without JSON-RPC batches, which this server does not take.
@@ -49,6 +50,7 @@ pub struct Env {
     pub session: Box<dyn Fn() -> io::Result<Session> + Send + Sync>,
     /// Set, the tools drive the Herdr desktop app and the socket and session go unused.
     pub app: Option<app::Desktop>,
+    pub transcripts: Roots,
 }
 
 impl Env {
@@ -72,6 +74,7 @@ impl Env {
                 .filter(|pane| !pane.is_empty()),
             session: Box::new(|| Session::connect().map(Session::in_background)),
             app: None,
+            transcripts: Roots::of_process(),
         }
     }
 }
@@ -769,6 +772,7 @@ mod tests {
                 Ok(session.in_background())
             }),
             app: None,
+            transcripts: Roots::under(fake.dir.path()),
         };
         let server = Server {
             env,
@@ -2636,6 +2640,120 @@ mod tests {
             .map(|read| read["source"].clone())
             .collect();
         assert_eq!(sources, [json!("recent"), json!("visible")]);
+    }
+
+    const SESSION: &str = "5e55104d-0000-4000-8000-000000000001";
+
+    fn reporting(pane: &str, status: &str, agent: &str, source: &str) -> Value {
+        let mut reporting = fake_herdr::agent(pane, status, 3);
+        reporting["agent"] = agent.into();
+        reporting["agent_session"] =
+            json!({"source": source, "agent": agent, "kind": "id", "value": SESSION});
+        reporting
+    }
+
+    fn claude_said(rig: &Rig, said: &[(&str, &str)]) {
+        let lines: Vec<String> = said
+            .iter()
+            .map(|(role, text)| {
+                json!({"type": role, "message": {"role": role, "content": text}}).to_string()
+            })
+            .collect();
+        let project = rig.server.env.transcripts.claude.join("projects/-src-acme");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join(format!("{SESSION}.jsonl")), lines.join("\n")).unwrap();
+    }
+
+    #[test]
+    fn a_transcript_read_answers_with_what_was_said_and_still_does_once_the_thread_is_closed() {
+        let claude = reporting("w1:p1", "done", "claude", "herdr:claude");
+        let mut rig = rig(vec![claude, resumable("w1:p2", "idle", 1)], None);
+        claude_said(
+            &rig,
+            &[("user", "fix the test"), ("assistant", "Fixed: it raced.")],
+        );
+        let id = format!("session:claude:id:{SESSION}");
+        let asked = json!({"thread": id, "source": "transcript"});
+        let read = rig.ok("herdr_read", asked.clone());
+        assert_eq!(
+            read["messages"],
+            json!([{"role": "user", "text": "fix the test"},
+                   {"role": "assistant", "text": "Fixed: it raced."}])
+        );
+        assert_eq!(
+            (
+                &read["source"],
+                &read["truncated"],
+                &read["state"],
+                &read["open"]
+            ),
+            (
+                &json!("transcript"),
+                &json!(false),
+                &json!("done"),
+                &json!(true)
+            )
+        );
+        assert!(read.get("text").is_none() && read.get("next").is_none());
+        assert!(
+            rig.fake.take("agent.read").is_empty(),
+            "the screen was not asked for"
+        );
+
+        let end = rig.ok(
+            "herdr_read",
+            json!({"thread": id, "source": "transcript", "max_chars": 6}),
+        );
+        assert_eq!(
+            end["messages"],
+            json!([{"role": "assistant", "text": "raced."}])
+        );
+        assert_eq!(end["truncated"], true);
+
+        rig.ok("herdr_organize", json!({"thread": id, "action": "settle"}));
+        let closed = rig.ok("herdr_read", asked);
+        assert_eq!(closed["open"], false);
+        assert_eq!(closed["messages"][1]["text"], "Fixed: it raced.");
+        let screen = rig.failure("herdr_read", json!({"thread": id}));
+        assert_eq!(screen["code"], "thread_closed");
+        let said = screen["message"].as_str().unwrap();
+        assert!(said.contains("source `transcript`"), "{said}");
+    }
+
+    #[test]
+    fn a_thread_with_no_transcript_to_read_says_to_read_the_screen() {
+        let mut rig = rig(
+            vec![
+                fake_herdr::agent("w1:p1", "idle", 1),
+                reporting("w1:p2", "blocked", "claude", "herdr:claude"),
+                reporting("w3:p1", "idle", "agy", "herdr:antigravity_cli"),
+            ],
+            None,
+        );
+        let mut why = |thread: &str| {
+            let asked = json!({"thread": thread, "source": "transcript"});
+            let error = rig.failure("herdr_read", asked);
+            assert_eq!(error["code"], "transcript_unavailable", "{error}");
+            error["message"].as_str().unwrap().to_owned()
+        };
+        let sessionless = why("w1:p1");
+        assert!(sessionless.contains("reported no session"), "{sessionless}");
+        assert!(
+            sessionless.contains("herdr_read without `source`"),
+            "{sessionless}"
+        );
+        assert!(why("w1:p2").contains("no session file"));
+        assert!(why("w3:p1").contains("Antigravity"));
+
+        claude_said(&rig, &[("assistant", "May I run it?")]);
+        let read = rig.ok(
+            "herdr_read",
+            json!({"thread": "w1:p2", "source": "transcript"}),
+        );
+        assert_eq!(read["messages"][0]["text"], "May I run it?");
+        let next = read["next"].as_str().unwrap();
+        assert!(next.contains("only on the screen"), "{next}");
+        assert!(rig.fake.take("agent.read").is_empty());
     }
 
     #[test]
