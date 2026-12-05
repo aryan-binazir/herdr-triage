@@ -1,5 +1,6 @@
 /target
 /_scratch
+/.claude
 # Written by `herdr-app check`
 herdr-app/mods/*/gpui-kit.d.ts
 herdr-app/mods/*/jsconfig.json
