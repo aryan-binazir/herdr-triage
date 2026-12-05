@@ -1191,7 +1191,6 @@ pub(super) fn read_properties(thread: &Value) -> Value {
     })
 }
 
-/// A transcript read's answer: `described` is the thread as the tools describe it.
 pub(super) fn transcript_read(
     mut described: Value,
     read: Result<Transcript, transcript::Unavailable>,

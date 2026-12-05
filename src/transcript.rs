@@ -1,5 +1,3 @@
-//! An agent's conversation, read from the session its harness keeps on disk.
-
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -12,13 +10,11 @@ use serde_json::Value;
 
 use crate::triage::SessionRef;
 
-/// A session file is read from its end: a long conversation runs to hundreds of megabytes.
 const TAIL_BYTES: u64 = 16 * 1024 * 1024;
 const HEADER_BYTES: u64 = 4 * 1024 * 1024;
 const OPENCODE_ROWS: usize = 500;
 const OPENCODE_PATIENCE: Duration = Duration::from_secs(2);
 
-/// Where each harness keeps its sessions.
 pub struct Roots {
     pub claude: PathBuf,
     pub codex: PathBuf,
@@ -146,7 +142,6 @@ pub fn read(
     bounded(found, max_chars)
 }
 
-/// The end of the conversation in `rollout`, a Codex rollout file under `roots`.
 pub fn read_rollout(
     roots: &Roots,
     rollout: &Path,
@@ -162,7 +157,6 @@ pub fn is_rollout(roots: &Roots, file: &Path) -> bool {
     file.starts_with(roots.codex.join("sessions")) && rollout_thread(file).is_some()
 }
 
-/// The agent's last message is given room first, then the rest from the newest back.
 fn bounded(
     (messages, cut): (Vec<Message>, bool),
     max_chars: usize,
@@ -180,11 +174,11 @@ fn bounded(
             "the end of its session that was read holds no reply from the agent".into(),
         ));
     }
-    let others = (0..messages.len())
+    let rest_newest_first = (0..messages.len())
         .rev()
         .filter(|at| Some(*at) != last_answer);
     let (mut left, mut room) = (max_chars, vec![0; messages.len()]);
-    for at in last_answer.into_iter().chain(others) {
+    for at in last_answer.into_iter().chain(rest_newest_first) {
         room[at] = messages[at].text.chars().count().min(left);
         left -= room[at];
     }
@@ -229,24 +223,36 @@ fn only(mut found: Vec<PathBuf>) -> Result<PathBuf, Unavailable> {
     Err(Unavailable(said.into()))
 }
 
-/// The thread a Codex rollout is of, by its name:
-/// `rollout-<19-character time>-<thread>[_<rollout>].jsonl[.zst]`.
+/// Codex names a rollout `rollout-<time>-<thread>[_<rollout>].jsonl[.zst]`.
 fn rollout_thread(file: &Path) -> Option<&str> {
     let name = file.file_name()?.to_str()?;
     let name = name.strip_suffix(".zst").unwrap_or(name);
     let timed = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
-    let ids = timed.get(19..)?.strip_prefix('-')?;
-    let thread = ids.split_once('_').map_or(ids, |(thread, _rollout)| thread);
-    let uuid = thread.len() == 36 && thread.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
-    uuid.then_some(thread)
+    let (time, ids) = (timed.get(..19)?, timed.get(19..)?.strip_prefix('-')?);
+    let (thread, rollout) = match ids.split_once('_') {
+        Some((thread, rollout)) => (thread, Some(rollout)),
+        None => (ids, None),
+    };
+    let shaped = |text: &str, shape: &str| {
+        text.len() == shape.len()
+            && text
+                .bytes()
+                .zip(shape.bytes())
+                .all(|(c, shape)| match shape {
+                    b'0' => c.is_ascii_digit(),
+                    b'x' => c.is_ascii_hexdigit(),
+                    _ => c == shape,
+                })
+    };
+    let uuid = |id: &str| shaped(id, "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx");
+    (shaped(time, "0000-00-00T00-00-00") && uuid(thread) && rollout.is_none_or(uuid))
+        .then_some(thread)
 }
 
 fn unread(error: impl std::fmt::Display) -> Unavailable {
     Unavailable(format!("its session could not be read ({error})"))
 }
 
-/// A session file, held open so that what names the session and what is said in it are read
-/// from the one file.
 struct Jsonl(File);
 
 impl Jsonl {
@@ -268,8 +274,7 @@ impl Jsonl {
         Ok(serde_json::from_str(&first).unwrap_or_default())
     }
 
-    /// The lines at its end, and whether its start was left unread. A line that is not JSON is
-    /// passed over: the harness may be halfway through writing its last one.
+    /// A line that is not JSON is passed over: the harness may be halfway through writing it.
     fn last_lines(&mut self) -> Result<(Vec<Value>, bool), Unavailable> {
         let mut read = || -> io::Result<(Vec<u8>, bool)> {
             let one_before = TAIL_BYTES + 1;
@@ -286,12 +291,11 @@ impl Jsonl {
             (false, _) => &end[..],
         };
         let lines = whole.split(|byte| *byte == b'\n');
-        let parsed = lines.filter_map(|line| serde_json::from_slice(line).ok());
-        Ok((parsed.collect(), cut))
+        let fully_written = lines.filter_map(|line| serde_json::from_slice(line).ok());
+        Ok((fully_written.collect(), cut))
     }
 }
 
-/// A message's words: `content` as a string, or its blocks of one of `kinds`.
 fn text(content: &Value, kinds: &[&str]) -> String {
     let blocks = match content {
         Value::String(text) => return text.trim().to_owned(),
@@ -408,8 +412,8 @@ fn pi(file: &Path, id: Option<&str>) -> Found {
     Ok((messages, cut))
 }
 
-/// An assistant message's parts are rows of `session_part`, or, as older versions wrote them,
-/// in the message itself.
+/// `OpenCode` keeps an assistant message's parts as rows of `session_part`, or, as older
+/// versions wrote them, in the message itself.
 fn opencode(database: &Path, id: &str) -> Found {
     if !database.is_file() {
         return Err(Unavailable(
@@ -916,6 +920,14 @@ mod tests {
             read_rollout(&rig.roots, &reverted, 100).unwrap().messages[0].text,
             "Reverted."
         );
+        for stray in [
+            format!("rollout-2026-12-01T16-03-43-{ID}_notes.jsonl"),
+            format!("rollout-2026-12-01 16:03:43-{ID}.jsonl"),
+        ] {
+            write(&day.join(&stray), &[meta.clone(), said.clone()]);
+            assert!(!is_rollout(&rig.roots, &day.join(&stray)), "{stray}");
+        }
+        assert_eq!(rig.said("codex", "id", ID).len(), 1);
         let elsewhere = rig.dir.path().join(reverted.file_name().unwrap());
         fs::copy(&reverted, &elsewhere).unwrap();
         for not_a_rollout in [&elsewhere, &day.join("notes.jsonl")] {

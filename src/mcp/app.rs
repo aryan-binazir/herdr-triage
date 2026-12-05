@@ -1438,9 +1438,8 @@ fn send_tool(call: &Call, arguments: Value) -> Done {
     }))
 }
 
-/// The session of the agent running in `thread`, as the mod finds it (`session` in
-/// herdr-app/mods/triage/agents.js): Claude Code writes it to `sessions/<pid>.json`, and Codex
-/// run with `--no-daemon` keeps its rollout file open.
+/// Claude Code writes its session to `sessions/<pid>.json`, and Codex run with `--no-daemon`
+/// keeps its rollout file open.
 fn session(call: &Call, thread: &Thread) -> Result<Kept, Unavailable> {
     let Place {
         space, terminal, ..
@@ -1465,14 +1464,12 @@ fn session(call: &Call, thread: &Thread) -> Result<Kept, Unavailable> {
                     "Claude Code has written no session for its process".into(),
                 ));
             };
-            // A process id comes round again: the entry is this process's only if it also
-            // names the time the process started, which Linux alone gives in that form.
-            let started = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-            let after_name = started.rsplit_once(')').map_or("", |(_, after)| after);
-            match (
-                after_name.split_whitespace().nth(19),
-                written["procStart"].as_str(),
-            ) {
+            // A process id comes round again, and only Linux gives the start time in the form
+            // Claude Code writes as `procStart`.
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let after_comm = stat.rsplit_once(')').map_or("", |(_, after)| after);
+            let start_time = after_comm.split_whitespace().nth(19);
+            match (start_time, written["procStart"].as_str()) {
                 (Some(started), Some(written)) if started == written => {
                     Ok(Kept::ClaudeSession(id.to_owned()))
                 }
@@ -3815,7 +3812,6 @@ exit 0
 
     const SESSION: &str = "5e55104d-0000-4000-8000-000000000002";
 
-    /// One agent, in `t1`, that core says is the program `app` running as `pid`.
     fn one_agent(rig: &Rig, app: &str, pid: Option<u32>) {
         let mut running = agent("t1", "idle");
         running["app"] = app.into();
