@@ -212,7 +212,7 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
     entries
 }
 
-fn regular(file: &Path) -> bool {
+pub fn regular(file: &Path) -> bool {
     fs::symlink_metadata(file).is_ok_and(|file| file.is_file())
 }
 
@@ -236,7 +236,9 @@ fn rollout_thread(file: &Path) -> Option<&str> {
     let name = name.strip_suffix(".zst").unwrap_or(name);
     let timed = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
     let ids = timed.get(19..)?.strip_prefix('-')?;
-    Some(ids.split_once('_').map_or(ids, |(thread, _rollout)| thread))
+    let thread = ids.split_once('_').map_or(ids, |(thread, _rollout)| thread);
+    let uuid = thread.len() == 36 && thread.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    uuid.then_some(thread)
 }
 
 fn unread(error: impl std::fmt::Display) -> Unavailable {

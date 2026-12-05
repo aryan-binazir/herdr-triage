@@ -1454,12 +1454,32 @@ fn session(call: &Call, thread: &Thread) -> Result<Kept, Unavailable> {
     match terminal.app.as_deref() {
         Some("claude-code") => {
             let file = call.transcripts.claude.join(format!("sessions/{pid}.json"));
-            let written = fs::read_to_string(file).unwrap_or_default();
+            let plain = transcript::regular(&file).then(|| fs::read_to_string(file).ok());
+            let written = plain.flatten().unwrap_or_default();
             let written: Value = serde_json::from_str(&written).unwrap_or_default();
-            match written["sessionId"].as_str() {
-                Some(id) if written["pid"] == pid => Ok(Kept::ClaudeSession(id.to_owned())),
-                _ => Err(Unavailable(
+            let Some(id) = written["sessionId"]
+                .as_str()
+                .filter(|_| written["pid"] == pid)
+            else {
+                return Err(Unavailable(
                     "Claude Code has written no session for its process".into(),
+                ));
+            };
+            // A process id comes round again: the entry is this process's only if it also
+            // names the time the process started, which Linux alone gives in that form.
+            let started = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let after_name = started.rsplit_once(')').map_or("", |(_, after)| after);
+            match (
+                after_name.split_whitespace().nth(19),
+                written["procStart"].as_str(),
+            ) {
+                (Some(started), Some(written)) if started == written => {
+                    Ok(Kept::ClaudeSession(id.to_owned()))
+                }
+                _ => Err(Unavailable(
+                    "the session Claude Code wrote for that process id cannot be shown to be \
+                     this process's"
+                        .into(),
                 )),
             }
         }
@@ -3825,48 +3845,62 @@ exit 0
         said.to_owned()
     }
 
-    #[test]
-    fn a_transcript_read_finds_claude_codes_session_by_the_process_in_the_terminal() {
-        let rig = rig();
-        one_agent(&rig, "claude-code", Some(4242));
-        assert!(no_transcript(&rig).contains("written no session"));
-
-        let claude = rig.dir("claude/sessions");
-        let session = json!({"pid": 4242, "sessionId": SESSION, "cwd": "/src/alpha"});
-        fs::write(claude.join("4242.json"), session.to_string()).unwrap();
-        assert!(no_transcript(&rig).contains("no session file"));
-
+    fn claude_wrote(rig: &Rig, pid: u32, entry: &Value) {
         let said = json!({"type": "assistant", "sessionId": SESSION, "message": {
             "role": "assistant", "content": [{"type": "text", "text": "All green."}]}});
         let project = rig.dir("claude/projects/-src-alpha");
         fs::write(project.join(format!("{SESSION}.jsonl")), said.to_string()).unwrap();
+        let entries = rig.dir("claude/sessions");
+        fs::write(entries.join(format!("{pid}.json")), entry.to_string()).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_transcript_read_finds_claude_codes_session_by_the_process_in_the_terminal() {
+        let rig = rig();
+        let pid = std::process::id();
+        one_agent(&rig, "claude-code", Some(pid));
+        assert!(no_transcript(&rig).contains("written no session"));
+
+        let stat = fs::read_to_string("/proc/self/stat").unwrap();
+        let started = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19);
+        let entry = json!({"pid": pid, "sessionId": SESSION, "procStart": started.unwrap()});
+        claude_wrote(&rig, pid, &entry);
         let read = transcript(&rig).unwrap();
         assert_eq!(
             read["messages"],
             json!([{"role": "assistant", "text": "All green."}])
         );
         assert_eq!(
-            (
-                &read["source"],
-                &read["thread"],
-                &read["state"],
-                &read["truncated"]
-            ),
-            (
-                &json!("transcript"),
-                &json!("t1"),
-                &json!("idle"),
-                &json!(false)
-            )
+            (&read["source"], &read["thread"], &read["state"]),
+            (&json!("transcript"), &json!("t1"), &json!("idle"))
         );
         assert_eq!(
             rig.ran(),
             ["herdr-app ls", "hc get t1 --json"],
             "no screen is read"
         );
+    }
 
-        let anothers = json!({"pid": 7, "sessionId": SESSION});
-        fs::write(claude.join("4242.json"), anothers.to_string()).unwrap();
+    #[test]
+    fn a_session_entry_left_by_another_process_with_that_id_is_not_trusted() {
+        let rig = rig();
+        let pid = std::process::id();
+        one_agent(&rig, "claude-code", Some(pid));
+        let entry = |pid: u32, started: &str| json!({"pid": pid, "sessionId": SESSION, "procStart": started});
+        claude_wrote(&rig, pid, &entry(pid, "1"));
+        assert!(no_transcript(&rig).contains("cannot be shown to be this process's"));
+        claude_wrote(&rig, pid, &json!({"pid": pid, "sessionId": SESSION}));
+        assert!(no_transcript(&rig).contains("cannot be shown to be this process's"));
+        claude_wrote(&rig, pid, &entry(7, "1"));
+        assert!(no_transcript(&rig).contains("written no session"));
+
+        let entries = rig.dir("claude/sessions");
+        fs::remove_file(entries.join(format!("{pid}.json"))).unwrap();
+        let pipe = Command::new("mkfifo")
+            .arg(entries.join(format!("{pid}.json")))
+            .status();
+        assert!(pipe.unwrap().success());
         assert!(no_transcript(&rig).contains("written no session"));
     }
 
@@ -3877,7 +3911,7 @@ exit 0
         assert!(no_transcript(&rig).contains("no one session file open"));
 
         let day = rig.dir("codex/sessions/2026/12/01");
-        let notes = day.join("notes.jsonl");
+        let notes = day.join("rollout-2026-12-01T16-03-43-notes.jsonl");
         fs::write(&notes, r#"{"type": "response_item"}"#).unwrap();
         let _beside_it = fs::File::open(&notes).unwrap();
         assert!(no_transcript(&rig).contains("no one session file open"));

@@ -282,8 +282,9 @@ missing that you turned the server off.
   read. Nothing is guessed at. A session file is read from its last 16 MB, and an OpenCode
   session from its last 500 messages. The formats read are the current ones (Claude Code 2,
   Codex 0.174, Pi 1.8, OpenCode 2.4): an older Codex rollout shows the agent's messages
-  without the user's, and a Pi session from before its entries had ids, one whose id has a dot
-  in it, or one kept under `PI_CODING_AGENT_SESSION_DIR` is `transcript_unavailable`. The server looks under its own environment's
+  without the user's, and a Pi session from before its entries had ids is `transcript_unavailable`, as is one
+  Herdr names by an id with a dot in it or kept under `PI_CODING_AGENT_SESSION_DIR` (one it
+  names by its file is read wherever that is). The server looks under its own environment's
   directories, so an agent started with another `CLAUDE_CONFIG_DIR` or `CODEX_HOME` than the
   server's has no transcript here.
 - **Waiting** holds for 30 seconds by default (50 at most) and then says the agent is still
@@ -393,7 +394,8 @@ changes:
   and `changed_at` between calls.
 - `herdr_read` with `source: "transcript"` reads Claude Code and Codex only, and only on this
   machine. The app reports no session, so the server finds it as the list does: Claude Code's
-  from the `sessions/<pid>.json` its process writes, Codex's from the one rollout file its
+  from the `sessions/<pid>.json` its process writes, taken only when the entry also carries
+  that process's start time as `/proc` gives it (so on Linux only), Codex's from the one rollout file its
   process holds open (so only when run with `--no-daemon`; this takes `lsof`). Pi, OpenCode
   and an agent on another machine are `transcript_unavailable`; a thread whose pane the list
   closed is not listed here at all.
