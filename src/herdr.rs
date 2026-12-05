@@ -277,9 +277,21 @@ impl Herdr {
         };
         stream.set_read_timeout(Some(patience))?;
         stream.set_write_timeout(Some(timeout))?;
+        // A socket whose Herdr accepts nothing still queues the connection; the request then
+        // times out, which macOS reports as EAGAIN, and neither names the socket.
+        let unanswered = |error: io::Error| match error.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "Herdr at {} did not answer {method} within {timeout:?}",
+                    self.path.display()
+                ),
+            ),
+            _ => error,
+        };
         let mut bytes = serde_json::to_vec(&request).map_err(io::Error::other)?;
         bytes.push(b'\n');
-        stream.write_all(&bytes)?;
+        stream.write_all(&bytes).map_err(unanswered)?;
         let mut reader = BufReader::new(stream);
         let mut line = Vec::new();
         loop {
@@ -303,11 +315,11 @@ impl Herdr {
                         return Err(io::ErrorKind::Interrupted.into());
                     }
                     if Instant::now() >= until {
-                        return Err(error);
+                        return Err(unanswered(error));
                     }
                     continue;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(unanswered(error)),
             }
             let mut reply: Value = serde_json::from_slice(&line).map_err(io::Error::other)?;
             line.clear();

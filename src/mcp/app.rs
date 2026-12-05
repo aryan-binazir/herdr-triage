@@ -3281,7 +3281,8 @@ exit 0
         working(&rig, &["t1", "t2"]);
         let waited = rig.ok(
             "herdr_wait",
-            json!({"threads": ["t1", "t2"], "timeout_ms": 300}),
+            // Room for a second poll even when the first listing is slow under load.
+            json!({"threads": ["t1", "t2"], "timeout_ms": 700}),
         );
         assert_eq!(
             (&waited["timed_out"], &waited["stopped"]),
@@ -4174,7 +4175,7 @@ exit 0
                  "launches": {"harness": "pi", "model": "claude-opus-5-5", "effort": "medium"}},
                 {"project": "notes", "repo_root": null,
                  "workspaces": [
-                    {"workspace_id": "sp3", "label": "notes", "path": rig.at("notes"),
+                    {"workspace_id": "sp3", "label": "notes", "path": rig.dir("notes"),
                      "linked_worktree": false},
                  ],
                  "open_threads": 1,
@@ -4736,9 +4737,9 @@ exit 0
     fn a_launch_into_a_repository_kept_elsewhere_adds_its_worktree_from_a_checkout() {
         let rig = rig();
         let origin = rig.repo("origin");
-        let bare = rig.at("acme.git");
         let clone = ["clone", "--quiet", "--bare", "origin", "acme.git"];
         git(rig.dir.path(), &clone);
+        let bare = rig.dir("acme.git");
         let main = rig.at("checkouts/main");
         git(
             &bare,
@@ -4764,7 +4765,7 @@ exit 0
         assert_eq!(launched["path"], json!(path));
         assert_eq!(head(&path), ("fix".to_owned(), head(&origin).1));
         let listed = git(&bare, &["worktree", "list", "--porcelain"]);
-        let added = format!("worktree {}", path.display());
+        let added = format!("worktree {}", path.canonicalize().unwrap().display());
         assert!(listed.lines().any(|line| line == added), "{listed}");
     }
 

@@ -350,6 +350,10 @@ fn sleeper(fake: &FakeHerdr) -> Result<Value> {
     }
 }
 #[cfg(not(target_os = "linux"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as the Linux sleeper"
+)]
 fn sleeper(_: &FakeHerdr) -> Result<Value> {
     Ok(json!({"skipped":"sleeping RSS requires Linux /proc"}))
 }

@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 
 const APP = join(dirname(fileURLToPath(import.meta.url)), "..");
 const AGENTS = { id: "agents", type: "block", content: { mod: "agents" } };
+// /usr/bin/mv on Linux, /bin/mv on macOS.
+const MV = execFileSync("sh", ["-c", "command -v mv"], { encoding: "utf8" }).trim();
 
 function rig({ layout = { children: [AGENTS] }, check = 0, open = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), "triage-install-"));
@@ -62,7 +64,7 @@ test("if the new mod cannot be put in place, the one that was there is back", ()
   writeFileSync(join(home, "mods/triage/main.js"), "// the one that works");
   writeFileSync(join(root, "bin/mv"), `#!/bin/sh
 case "$2" in */mods/triage) case "$1" in ${"$"}{FAIL:-*/triage.install/new}) echo "mv: refused" >&2; exit 1 ;; esac ;; esac
-exec /usr/bin/mv "$@"
+exec ${MV} "$@"
 `);
   chmodSync(join(root, "bin/mv"), 0o755);
   const done = run();
