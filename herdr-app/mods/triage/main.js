@@ -14,6 +14,7 @@ export default class Triage extends View {
     this.agents.keyboard = () => this.handle.is_focused();
     this.scroll = ScrollHandle.new();
     this.pressed = 0;
+    this.stepped = 0;
     cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
@@ -59,7 +60,12 @@ export default class Triage extends View {
       this.agents.key(e);
       if (this.agents.cursor !== was) {
         const rested = this.agents.rest();
-        cx.timer.after(GLANCE_AFTER, (cx) => { this.agents.browse(rested); cx.notify(); });
+        // A lone step shows its thread at once; a held key's steps wait until the cursor rests.
+        const now = Date.now();
+        const burst = now - this.stepped < GLANCE_AFTER;
+        this.stepped = now;
+        if (burst) cx.timer.after(GLANCE_AFTER, (cx) => { this.agents.browse(rested); cx.notify(); });
+        else this.agents.browse(rested);
       }
     } else {
       const back = this.agents.back();
