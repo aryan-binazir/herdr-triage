@@ -2564,7 +2564,7 @@ mod tests {
     }
 
     #[test]
-    fn a_settle_queued_on_the_callers_own_pane_never_closes_it() {
+    fn a_snooze_close_queued_on_the_callers_own_pane_never_closes_it() {
         for (caller, closed) in [(None, 1), (Some("w1:p1"), 0)] {
             let mut rig = rig(
                 vec![
@@ -2577,7 +2577,8 @@ mod tests {
             let db =
                 rusqlite::Connection::open(rig.fake.state_dir().join("triage.sqlite3")).unwrap();
             db.execute(
-                "UPDATE threads SET settle_requested = 't-w1:p1' WHERE key = ?1",
+                "UPDATE threads SET park = 'snoozed', snooze_until = 99999999999, \
+                 close_requested = 't-w1:p1' WHERE key = ?1",
                 [key("w1:p1")],
             )
             .unwrap();
@@ -2585,10 +2586,11 @@ mod tests {
                 let mut agents = rig.fake.agents.lock().unwrap();
                 agents[0]["agent_status"] = json!("idle");
                 agents[0]["state_change_seq"] = json!(4);
+                agents[1]["focused"] = json!(true);
             }
             let listed = rig.threads();
             let own = listed.iter().find(|row| row["pane_id"] == "w1:p1");
-            assert_eq!(own.unwrap()["parked"], "settled", "{caller:?}");
+            assert_eq!(own.unwrap()["parked"], "snoozed", "{caller:?}");
             assert_eq!(rig.fake.take("pane.close").len(), closed, "{caller:?}");
         }
     }
@@ -2605,7 +2607,8 @@ mod tests {
         rig.threads();
         let db = rusqlite::Connection::open(rig.fake.state_dir().join("triage.sqlite3")).unwrap();
         db.execute(
-            "UPDATE threads SET settle_requested = 't-w1:p1' WHERE key = ?1",
+            "UPDATE threads SET park = 'snoozed', snooze_until = 99999999999, \
+                 close_requested = 't-w1:p1' WHERE key = ?1",
             [key("w1:p1")],
         )
         .unwrap();
@@ -2613,6 +2616,7 @@ mod tests {
             let mut agents = rig.fake.agents.lock().unwrap();
             agents[0]["agent_status"] = json!("idle");
             agents[0]["state_change_seq"] = json!(4);
+            agents[1]["focused"] = json!(true);
         }
         let moved = rig.fake.moved.clone();
         rig.fake.on("agent.view.set", move |agents| {
@@ -2636,7 +2640,8 @@ mod tests {
         rig.threads();
         let db = rusqlite::Connection::open(rig.fake.state_dir().join("triage.sqlite3")).unwrap();
         db.execute(
-            "UPDATE threads SET settle_requested = 't-w1:p1' WHERE key = ?1",
+            "UPDATE threads SET park = 'snoozed', snooze_until = 99999999999, \
+                 close_requested = 't-w1:p1' WHERE key = ?1",
             [key("w1:p9")],
         )
         .unwrap();
@@ -2644,6 +2649,7 @@ mod tests {
             let mut agents = rig.fake.agents.lock().unwrap();
             agents[0]["agent_status"] = json!("idle");
             agents[0]["state_change_seq"] = json!(4);
+            agents[1]["focused"] = json!(true);
         }
         rig.threads();
         assert!(rig.fake.take("pane.close").is_empty());

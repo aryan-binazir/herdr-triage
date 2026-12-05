@@ -284,7 +284,7 @@ fn load(tx: &Transaction) -> rusqlite::Result<State> {
          changed_at, touched_at, live, ended, missing_since, label, agent, cwd, \
          workspace_id, workspace_label, session_source, session_kind, session_value, \
          reopen_pane, reopen_at, reopen_generation, restored_at, title, launched_by, \
-         settle_requested, close_requested FROM threads",
+         close_requested FROM threads",
     )?;
     let rows = threads.query_map([], |row| {
         let park = match (row.get::<_, Option<String>>(2)?.as_deref(), row.get(3)?) {
@@ -333,8 +333,7 @@ fn load(tx: &Transaction) -> rusqlite::Result<State> {
             restored_at: row.get(24)?,
             title: row.get(25)?,
             launched_by: row.get(26)?,
-            settle_requested: row.get(27)?,
-            close_requested: row.get(28)?,
+            close_requested: row.get(27)?,
             seq_changed_at: None,
             launch_argv: None,
             launch_terminal: None,
@@ -381,14 +380,14 @@ fn save(tx: &Transaction, state: &State, before: &State) -> rusqlite::Result<()>
         save_launch_argv(tx, state, before)?;
     }
     // last_status is unread by this release; v0.2.6 still requires it and accepts any text.
+    // settle_requested is left out, so a settle an earlier release queued is dropped on rewrite.
     let mut insert = tx.prepare(
         "INSERT OR REPLACE INTO threads (key, pinned, park, snooze_until, unread, ack_seq, generation, \
          last_seq, changed_at, touched_at, live, ended, missing_since, last_status, label, agent, \
          cwd, workspace_id, workspace_label, session_source, session_kind, session_value, \
-         reopen_pane, reopen_at, reopen_generation, restored_at, title, launched_by, settle_requested, \
-         close_requested) \
+         reopen_pane, reopen_at, reopen_generation, restored_at, title, launched_by, close_requested) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'unknown', ?14, ?15, ?16, ?17, \
-         ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
+         ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
     )?;
     for (key, r) in &state.records {
         if before.records.get(key) == Some(r) {
@@ -433,7 +432,6 @@ fn save(tx: &Transaction, state: &State, before: &State) -> rusqlite::Result<()>
             r.restored_at,
             r.title,
             r.launched_by,
-            r.settle_requested,
             r.close_requested,
         ])?;
     }
@@ -614,7 +612,6 @@ mod tests {
             restored_at: Some(1_300),
             title: Some("checkout flow".into()),
             launched_by: Some("client:claude-code".into()),
-            settle_requested: Some("term-7".into()),
             close_requested: Some("term-8".into()),
             launch_argv: Some(vec!["codex".into(), "-m".into(), "gpt".into()]),
             launch_terminal: Some("term-7".into()),
@@ -913,6 +910,11 @@ mod tests {
         assert_eq!(
             rewritten.insert("last_status".into(), Value::Text("done".into())),
             Some(Value::Text("unknown".into()))
+        );
+        assert_eq!(
+            rewritten.insert("settle_requested".into(), Value::Text("term-7".into())),
+            Some(Value::Null),
+            "a settle an earlier release queued for the end of a turn is dropped"
         );
         assert_eq!(rewritten, written);
     }

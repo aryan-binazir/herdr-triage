@@ -29,15 +29,14 @@ export class ThreadMenu {
     const now = Date.now();
     const busy = !thread.closed && (thread.status === "working" || thread.status === "blocked");
     const parkedNow = thread.settled && thread.until == null;
-    const settle = parkedNow ? "Unsettle" : thread.queued ? "Cancel settle"
-      : thread.status === "working" && !thread.closed ? "Settle when done" : "Settle";
+    const settle = parkedNow ? "Unsettle" : "Settle";
     const shown = display(thread, now);
     const read = ["done", "unread", "woke"].includes(shown) ? "Mark read" : "Mark unread";
     const action = (label, iconName, hint, verb, more = {}) => ({ label, icon: iconName, hint, action: () => this.send({ verb }), ...more });
     const items = [
       action(thread.closed ? "Reopen" : "Open", "terminal", "⏎", "open"),
       action(thread.pinned ? "Unpin" : "Pin", thread.pinned ? "pin-off" : "pin", "P", "pin"),
-      ...(thread.status === "blocked" && !thread.closed ? [] : [action(settle, "archive", "S", "settle")]),
+      ...(busy && !parkedNow ? [] : [action(settle, "archive", "S", parkedNow ? "unsettle" : "settle")]),
       snoozed(thread, now) ? action("Wake", "clock", "Z", "wake")
         : { label: "Snooze", icon: "clock", hint: "Z", snooze: true, action: () => { this.snoozing = !this.snoozing; } },
       ...(this.snoozing && !snoozed(thread, now) ? snoozeChoices(this.shown, now).map(([text, , offered], digit) => ({

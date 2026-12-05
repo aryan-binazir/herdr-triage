@@ -4,8 +4,8 @@ A keyboard-driven agents list for the Herdr app, after the `herdr-triage` plugin
 Herdr terminal: the threads that need you on top with no heading, then **Working**,
 **Snoozed** and **Settled**.
 
-Before adding it, tell the person: it runs `hc label` (to keep when a snooze ends, the
-unread mark and a queued settle on the terminal) and app commands (`tab.settle`,
+Before adding it, tell the person: it runs `hc label` (to keep when a snooze ends and
+the unread mark on the terminal) and app commands (`tab.settle`,
 `tab.unsettle`, `terminal.pin`, `tab.rename`, `tab.new`, `pane.focus`, `pane.close`); `n`
 starts the agent program the person picks. To resume an agent it closes, it reads Claude
 Code's `~/.claude/sessions/<pid>.json` and runs `lsof` on a Codex process, on the machine
@@ -32,9 +32,8 @@ the agent runs on. It makes no other network requests.
   its tab's `settled` (`tab.settle`), its pin (`terminal.pin`), and `herdr.seen`, the turn
   the person has seen (`turn` in `terminals()`). Labels on the terminal hold the rest:
   `triage.until` (ms since the epoch, when a snooze ends), `triage.at` (when that snooze
-  was made; never cleared), `triage.unread` (`1` marked,
-  `2` marked and the person has been elsewhere since) and `triage.settle` (`1`: settle
-  when its turn ends).
+  was made; never cleared) and `triage.unread` (`1` marked,
+  `2` marked and the person has been elsewhere since).
 - Sections: snoozed is a `triage.until` still ahead, whatever its tab; settled is a
   settled tab with no `triage.until`; working is a working agent that is not pinned;
   everything else is on top, pinned first, then most recently changed. Snoozed threads
@@ -51,13 +50,15 @@ the agent runs on. It makes no other network requests.
   again, or mark read, a thread whose agent has changed state since.
 - An agent is asking when it is blocked, unless it was snoozed as it stood: a snooze still
   running whose `triage.at` is not before `since`. Settle is refused while another agent
-  in the tab is asking; a snooze then writes its labels and leaves the tab, a queued
-  settle waits, and undo does not put the tab away again.
-- Settle is refused while the agent is blocked, unread while it is working or blocked.
-  Settling a working agent sets `triage.settle` and settles it when its turn ends, unless
-  that turn ends blocked; so does settling a snoozed agent mid-turn. Settling reads the
+  in the tab is asking; a snooze then writes its labels and leaves the tab,
+  and undo does not put the tab away again.
+- Settling a working agent is refused (`can't settle a working agent`), a snoozed one
+  mid-turn included: nothing is queued for the end of the turn. So is settling a blocked
+  one, and marking either unread. Before a settle, `hc get` is asked whether the agent is
+  busy: the app's list can show a turn a moment late. Taking a settle back is never
+  refused, and the menu's Unsettle only ever brings a thread back. Settling reads the
   thread (`herdr.seen=<turn>` for a done one) and unpins it; a snooze reads it too.
-  Pinning brings a put-away thread back pinned and calls a queued settle off; marking
+  Pinning brings a put-away thread back pinned; marking
   unread brings one back. `u` on a thread unseen in any way clears every mark at once.
   Opening a thread clears woke and unread, unless it is the agent the person is on. After
   a settle or snooze the cursor moves to the thread that needs the person most: blocked,
@@ -67,8 +68,7 @@ the agent runs on. It makes no other network requests.
   notification (once per snooze seen running); bring back the settled tab of an agent
   that is asking, ending its snooze; settle again the tab of a snoozed agent the app
   brought back because it finished, but end the snooze if the person went to its tab,
-  and leave the tab out while another agent in it needs the person; carry out a queued
-  settle; move `triage.unread` from `1` to `2` once the person is on another agent, and
+  and leave the tab out while another agent in it needs the person; move `triage.unread` from `1` to `2` once the person is on another agent, and
   clear it when they return or the agent starts a turn.
 - One thread's changes run in the order asked, each `hc` checked: a refusal is shown,
   stops the rest and takes back the app commands that key had already run. The app
@@ -92,8 +92,7 @@ the agent runs on. It makes no other network requests.
 - Rows are two lines. First where it is: the machine, if another, and the space. Then the
   agent's icon, the thread's name (its tab or the agent's own title) and its state in the
   status color, or `woke` or `unread`. The agent's name is there too when it has no icon,
-  and stands in for a thread with no name. The space, the thread's name and `· settles
-  when done` after the state truncate; the state does not. Snoozed rows
+  and stands in for a thread with no name. The space and the thread's name truncate; the state does not. Snoozed rows
   show the time they come back; pinned rows a pin.
 - Settling closes the agent's pane when it can be resumed: Claude Code's session is
   `sessionId` in `sessions/<pid>.json` (its config folder, `CLAUDE_CONFIG_DIR` or

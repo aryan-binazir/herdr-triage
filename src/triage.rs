@@ -257,7 +257,6 @@ pub struct Record {
     pub title: Option<String>,
     #[serde(default)]
     pub launched_by: Option<String>,
-    pub settle_requested: Option<String>,
     #[serde(default)]
     pub close_requested: Option<String>,
     /// The [`launch_options`] of the process the thread's agent runs in, or last ran in: `None`
@@ -352,14 +351,7 @@ impl Record {
         Ok(park(self, seq, Park::Settled, closing))
     }
 
-    fn settle(&mut self, seq: u64, shown: Display, agent: Option<&Observed>) -> After {
-        if self.settle_requested.take().is_some() {
-            return After::SettleCalledOff;
-        }
-        if shown == Display::Working {
-            self.settle_requested = agent.map(|agent| agent.terminal_id.clone());
-            return After::SettleQueued;
-        }
+    fn settle(&mut self, seq: u64, agent: Option<&Observed>) -> After {
         self.pinned = false;
         let closing = self.resumable().then_some(agent).flatten();
         park(self, seq, Park::Settled, closing)
@@ -381,25 +373,6 @@ impl Record {
             self.close_requested = agent.map(|agent| agent.terminal_id.clone());
         }
         after
-    }
-
-    fn settle_if_turn_ended(&mut self, agent: &Observed) -> Option<After> {
-        if self.settle_requested.as_deref()? != agent.terminal_id {
-            self.settle_requested = None;
-            return None;
-        }
-        match agent.status {
-            Status::Working | Status::Unknown => None,
-            Status::Blocked => {
-                self.settle_requested = None;
-                None
-            }
-            Status::Idle | Status::Done => {
-                self.pinned = false;
-                let closing = self.resumable().then_some(agent);
-                Some(park(self, agent.seq, Park::Settled, closing))
-            }
-        }
     }
 
     fn close_if_turn_ended(&mut self, agent: &Observed, away: bool) -> Option<Close> {
@@ -452,7 +425,6 @@ impl Record {
         if self.park.is_none() && self.unread.is_none() {
             self.park = Some(Park::Settled);
         }
-        self.settle_requested = None;
         self.close_requested = None;
         self.live = false;
         self.ended = true;
@@ -530,8 +502,6 @@ struct Triage {
     ack_seq: Option<u64>,
     title: Option<String>,
     #[serde(default)]
-    settle_requested: Option<String>,
-    #[serde(default)]
     close_requested: Option<String>,
 }
 
@@ -543,7 +513,6 @@ impl Triage {
             unread: left_as_manual(record.unread),
             ack_seq: record.ack_seq,
             title: record.title.clone(),
-            settle_requested: record.settle_requested.clone(),
             close_requested: record.close_requested.clone(),
         }
     }
@@ -570,11 +539,6 @@ impl Triage {
         }
         if !moved_on {
             undo(&mut record.ack_seq, self.ack_seq, &after.ack_seq);
-            undo(
-                &mut record.settle_requested,
-                self.settle_requested,
-                &after.settle_requested,
-            );
             undo(
                 &mut record.close_requested,
                 self.close_requested,
@@ -680,8 +644,6 @@ pub struct Refusal(pub String);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum After {
     Nothing,
-    SettleQueued,
-    SettleCalledOff,
     ClosePane(Close),
     Reopen(Box<ReopenPlan>),
 }
@@ -799,7 +761,6 @@ pub struct Row {
     pub changed_at: Option<i64>,
     pub seq_changed_at: Option<i64>,
     pub status: Status,
-    pub settle_pending: bool,
     pub close_pending: bool,
     pub thread: Thread,
     pub title: Option<String>,
@@ -849,8 +810,6 @@ impl Row {
     pub fn can_close_for_good(&self) -> bool {
         self.live()
             && self.park != Some(Park::Settled)
-            && self.display != Display::Working
-            && !self.settle_pending
             && self.status != Status::Unknown
             && self.thread.resume_argv().is_none()
             && self.refusal(Action::ToggleSettle).is_none()
@@ -859,7 +818,7 @@ impl Row {
     /// Why triage would refuse `action` on this thread as shown. `None` does not promise
     /// success: a thread can still be gone, or have no session to resume.
     pub fn refusal(&self, action: Action) -> Option<Refusal> {
-        refusal(action, self.display, self.live())
+        refusal(action, self.display, self.live(), self.park)
     }
 
     pub fn status_text(&self, now: i64) -> String {
@@ -882,7 +841,6 @@ impl Row {
             (false, _) => format!("{text} · closed"),
             (true, Some(_)) if self.close_pending => format!("{text} · closes when done"),
             (true, Some(_)) => format!("{text} · stays open"),
-            (true, None) if self.settle_pending => format!("{text} · settles when done"),
             (true, None) => text,
         }
     }
@@ -1020,7 +978,7 @@ pub fn snooze_presets<Tz: TimeZone>(now: i64, tz: &Tz) -> Vec<(SnoozePreset, boo
     .collect()
 }
 
-fn refusal(action: Action, shown: Display, live: bool) -> Option<Refusal> {
+fn refusal(action: Action, shown: Display, live: bool, park: Option<Park>) -> Option<Refusal> {
     if action == Action::Forget && live {
         return Some(Refusal("only closed threads can be forgotten".into()));
     }
@@ -1030,7 +988,8 @@ fn refusal(action: Action, shown: Display, live: bool) -> Option<Refusal> {
         _ => return None,
     };
     let verb = match action {
-        Action::ToggleSettle if shown == Display::Working => return None,
+        // Unsettling parks nothing, so it is never refused.
+        Action::ToggleSettle if park == Some(Park::Settled) => return None,
         Action::ToggleSettle | Action::SettleKeepingOpen => "settle",
         Action::CloseForGood { .. } => "close",
         Action::ToggleUnread => "mark unread",
@@ -1065,7 +1024,6 @@ impl State {
         let mut exit_checks = Vec::new();
         let mut woke = Vec::new();
         let mut closes = Vec::new();
-        let mut landed = Vec::new();
         let focus = Focus::of(agents, self.last_focused.take());
         for agent in agents {
             self.adopt_previous_key(agent, generation, now);
@@ -1089,7 +1047,6 @@ impl State {
             if record.generation != generation || agent.seq < record.last_seq {
                 generation.clone_into(&mut record.generation);
                 record.ack_seq = None;
-                record.settle_requested = None;
                 record.close_requested = None;
                 record.restored_at = (!returned_by_choice).then_some(now);
             } else if agent.seq > record.last_seq && !record.restoring(now) {
@@ -1109,12 +1066,6 @@ impl State {
             record.reopen_pane = None;
             record.reopen_at = None;
             record.reopen_generation = None;
-            if let Some(after) = record.settle_if_turn_ended(agent) {
-                landed.push(agent.key.as_str());
-                if let After::ClosePane(close) = after {
-                    closes.push(close);
-                }
-            }
             if record.wake_if_due(now) && !agent.focused {
                 woke.push(record.label().to_owned());
             }
@@ -1156,9 +1107,6 @@ impl State {
         });
         self.drop_orphaned_undo();
         self.last_focused = focus.on().map(str::to_owned);
-        for key in landed {
-            self.settle_landed(key);
-        }
         Reconciled {
             exit_checks,
             woke,
@@ -1173,18 +1121,6 @@ impl State {
             .flatten()
             .find_map(|key| self.records.get(key));
         carried && !record.is_some_and(|r| r.launched_as_kept(agent, generation))
-    }
-
-    fn settle_landed(&mut self, key: &str) {
-        let (Some(record), Some(undo)) = (self.records.get(key), self.undo.as_mut()) else {
-            return;
-        };
-        if undo.key == key
-            && undo.before.settle_requested.is_none()
-            && undo.after.settle_requested.is_some()
-        {
-            undo.after = Triage::of(record);
-        }
     }
 
     fn adopt_previous_key(&mut self, agent: &Observed, generation: &str, now: i64) {
@@ -1482,7 +1418,8 @@ impl State {
         let Some(action) = self.toggle_toward(key, live_agent.is_some(), shown, action)? else {
             return Ok(After::Nothing);
         };
-        let refused = refusal(action, shown, live_agent.is_some());
+        let parked = self.records.get(key).and_then(|r| r.park);
+        let refused = refusal(action, shown, live_agent.is_some(), parked);
         if action == Action::Forget {
             if let Some(refusal) = refused {
                 return Err(refusal);
@@ -1516,7 +1453,6 @@ impl State {
         let live = live_agent.is_some();
         let unpark = |record: &mut Record| {
             record.park = None;
-            record.settle_requested = None;
             record.close_requested = None;
             if live {
                 Ok(After::Nothing)
@@ -1531,18 +1467,16 @@ impl State {
             Action::TogglePin if record.park.is_some() => {
                 record.park = None;
                 record.pinned = true;
-                record.settle_requested = None;
                 record.close_requested = None;
                 Ok(After::Nothing)
             }
             Action::TogglePin => {
                 record.pinned = !record.pinned;
-                record.settle_requested = None;
                 Ok(After::Nothing)
             }
             Action::Wake | Action::Reopen => unpark(record),
             Action::ToggleSettle if record.park == Some(Park::Settled) => unpark(record),
-            Action::ToggleSettle => Ok(record.settle(seq, shown, live_agent)),
+            Action::ToggleSettle => Ok(record.settle(seq, live_agent)),
             Action::SettleKeepingOpen => {
                 record.pinned = false;
                 Ok(park(record, seq, Park::Settled, None))
@@ -1585,22 +1519,17 @@ impl State {
         let Action::Ensure(want) = action else {
             return Ok(Some(action));
         };
-        // An agent naming the state it wants (MCP) can't queue the close of a working pane: it
-        // may be its own.
+        // An agent naming the state it wants (MCP) is refused before the state is compared: a
+        // working thread is never reported as settled by its ask.
         if want == Want::Settled && shown == Display::Working {
             return Err(Refusal("can't settle a working agent".into()));
         }
         let record = self.records.get(key);
         let park = record.and_then(|r| r.park);
         let pinned = record.is_some_and(|r| r.pinned);
-        let settling = record.is_some_and(|r| r.settle_requested.is_some());
         Ok(match want {
-            Want::Settled => {
-                (park != Some(Park::Settled) && !settling).then_some(Action::ToggleSettle)
-            }
-            Want::Unsettled => {
-                (park == Some(Park::Settled) || settling).then_some(Action::ToggleSettle)
-            }
+            Want::Settled => (park != Some(Park::Settled)).then_some(Action::ToggleSettle),
+            Want::Unsettled => (park == Some(Park::Settled)).then_some(Action::ToggleSettle),
             Want::Awake => matches!(park, Some(Park::Snoozed { .. })).then_some(Action::Wake),
             Want::Open => (!live).then_some(Action::Reopen),
             Want::Pinned => (!pinned).then_some(Action::TogglePin),
@@ -1626,7 +1555,6 @@ impl State {
                 changed_at: record.and_then(|r| r.changed_at),
                 seq_changed_at: record.and_then(Record::seq_seen_changing),
                 status: agent.status,
-                settle_pending: record.is_some_and(|r| r.settle_requested.is_some()),
                 close_pending: record.is_some_and(|r| r.close_requested.is_some()),
                 thread: agent.thread.clone(),
                 title: record.and_then(|r| r.title.clone()),
@@ -1648,7 +1576,6 @@ impl State {
                 changed_at: record.changed_at,
                 seq_changed_at: record.seq_seen_changing(),
                 status: Status::Unknown,
-                settle_pending: false,
                 close_pending: false,
                 thread: record.thread.clone(),
                 title: record.title.clone(),
@@ -1719,7 +1646,6 @@ pub fn next_attention<'a>(rows: &'a [Row], current: Option<&str>) -> Option<&'a 
 
 fn park(record: &mut Record, seq: u64, park: Park, closing: Option<&Observed>) -> After {
     record.park = Some(park);
-    record.settle_requested = None;
     record.close_requested = None;
     record.unread = None;
     record.ack_seq = Some(seq);
@@ -2056,7 +1982,8 @@ mod tests {
                 (
                     "working".into(),
                     vec![
-                        "can't mark unread a working agent".to_owned(),
+                        "can't settle a working agent".to_owned(),
+                        "can't mark unread a working agent".into(),
                         "only closed threads can be forgotten".into(),
                     ]
                 ),
@@ -2503,88 +2430,60 @@ mod tests {
     }
 
     #[test]
-    fn a_working_agent_asked_to_settle_settles_when_its_turn_ends() {
+    fn settling_a_working_agent_is_refused_and_its_turn_ending_settles_nothing() {
         let working = resumable("a", Status::Working, 4);
         let mut state = State::default();
         state.reconcile(GEN, std::slice::from_ref(&working), NOW);
         assert_eq!(
             act(&mut state, &working, Action::ToggleSettle),
-            Ok(After::SettleQueued)
+            Err(Refusal("can't settle a working agent".into()))
         );
         assert_eq!(
-            act(&mut state, &working, Action::ToggleSettle),
-            Ok(After::SettleCalledOff)
+            act(&mut state, &working, Action::SettleKeepingOpen),
+            Err(Refusal("can't settle a working agent".into()))
         );
-        act(&mut state, &working, Action::ToggleSettle).unwrap();
         let row = state.ordered(std::slice::from_ref(&working)).remove(0);
         assert_eq!(
             (row.rank(), row.status_text(NOW)),
-            (Rank::Open, "working <1m · settles when done".into())
+            (Rank::Open, "working <1m".into())
         );
-        assert!(
-            state
-                .reconcile(GEN, std::slice::from_ref(&working), NOW + 1)
-                .closes
-                .is_empty()
-        );
-
         let done = resumable("a", Status::Done, 5);
-        let closes = state
-            .reconcile(GEN, std::slice::from_ref(&done), NOW + 2)
-            .closes;
-        assert_eq!(shown(&state, &done), (Display::Idle, Some(Park::Settled)));
+        let landed = state.reconcile(GEN, std::slice::from_ref(&done), NOW + 1);
+        assert!(landed.closes.is_empty());
+        assert_eq!(shown(&state, &done), (Display::Done, None));
+
+        let mut snoozed = State::default();
+        snoozed.reconcile(GEN, std::slice::from_ref(&working), NOW);
+        act(&mut snoozed, &working, Action::Snooze(NOW + 3600)).unwrap();
         assert_eq!(
-            closes
-                .iter()
-                .map(|close| close.pane_id.as_str())
-                .collect::<Vec<_>>(),
-            ["pane-a"]
+            act(&mut snoozed, &working, Action::ToggleSettle),
+            Err(Refusal("can't settle a working agent".into())),
+            "a snoozed one too"
         );
-        assert!(
-            state
-                .reconcile(GEN, std::slice::from_ref(&done), NOW + 3)
-                .closes
-                .is_empty(),
-            "closes once"
+        assert_eq!(
+            shown(&snoozed, &working).1,
+            Some(Park::Snoozed { until: NOW + 3600 }),
+            "and it stays snoozed"
         );
     }
 
-    type Step = fn(&mut State, &Observed);
-
     #[test]
-    fn a_pending_settle_keeps_a_sessionless_pane_and_yields_to_a_block_s_or_snooze() {
-        let mut state = State::default();
-        let plain = agent("plain", Status::Working, 4);
-        state.reconcile(GEN, std::slice::from_ref(&plain), NOW);
-        act(&mut state, &plain, Action::ToggleSettle).unwrap();
-        let idle = agent("plain", Status::Idle, 5);
-        let landed = state.reconcile(GEN, std::slice::from_ref(&idle), NOW + 1);
-        assert!(landed.closes.is_empty(), "never closed for good unasked");
-        assert_eq!(shown(&state, &idle), (Display::Idle, Some(Park::Settled)));
-
-        let unpend: [(&str, Step); 3] = [
-            ("it blocks on you", |state, _| {
-                let blocked = resumable("a", Status::Blocked, 5);
-                state.reconcile(GEN, std::slice::from_ref(&blocked), NOW + 1);
-            }),
-            ("s again", |state, working| {
-                act(state, working, Action::ToggleSettle).unwrap();
-            }),
-            ("a snooze", |state, working| {
-                act(state, working, Action::Snooze(NOW + 60)).unwrap();
-            }),
-        ];
-        for (unpending, step) in unpend {
-            let working = resumable("a", Status::Working, 4);
+    fn a_settled_thread_can_be_unsettled_while_its_agent_is_busy() {
+        for busy in [Status::Working, Status::Blocked] {
+            let idle = agent("a", Status::Idle, 4);
             let mut state = State::default();
-            state.reconcile(GEN, std::slice::from_ref(&working), NOW);
-            act(&mut state, &working, Action::ToggleSettle).unwrap();
-            step(&mut state, &working);
-            let done = resumable("a", Status::Done, 6);
-            let landed = state.reconcile(GEN, std::slice::from_ref(&done), NOW + 2);
-            let settles = landed.closes.iter().filter(|c| c.park == Park::Settled);
-            assert_eq!(settles.count(), 0, "{unpending}");
-            assert_ne!(shown(&state, &done).1, Some(Park::Settled), "{unpending}");
+            state.reconcile(GEN, std::slice::from_ref(&idle), NOW);
+            act(&mut state, &idle, Action::SettleKeepingOpen).unwrap();
+            // Herdr's counter has not moved, so the park holds while the agent shows busy.
+            let busy = agent("a", busy, 4);
+            let row = state.ordered(std::slice::from_ref(&busy)).remove(0);
+            assert_eq!(row.park, Some(Park::Settled));
+            assert_eq!(row.refusal(Action::ToggleSettle), None, "{busy:?}");
+            assert_eq!(
+                act(&mut state, &busy, Action::ToggleSettle),
+                Ok(After::Nothing)
+            );
+            assert_eq!(shown(&state, &busy).1, None);
         }
     }
 
@@ -3173,35 +3072,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_settle_ends_with_its_session_and_never_closes_a_reopened_thread() {
-        let working = resumable("a", Status::Working, 4);
-        let mut state = State::default();
-        state.reconcile(GEN, std::slice::from_ref(&working), NOW);
-        act(&mut state, &working, Action::ToggleSettle).unwrap();
-        state.reconcile(GEN, &[], NOW + 1);
-        state.reconcile(GEN, &[], NOW + 12);
-        assert_eq!(state.records["a"].settle_requested, None);
-        assert!(matches!(
-            state.apply("a", None, Action::Reopen, NOW + 20),
-            Ok(After::Reopen(_))
-        ));
-        let reopened = resumable("a", Status::Idle, 5);
-        let landed = state.reconcile(GEN, std::slice::from_ref(&reopened), NOW + 30);
-        assert!(landed.closes.is_empty());
-        assert_eq!(shown(&state, &reopened).1, None);
-
-        let mut state = State::default();
-        state.reconcile(GEN, std::slice::from_ref(&working), NOW);
-        act(&mut state, &working, Action::ToggleSettle).unwrap();
-        state.reconcile("g2", std::slice::from_ref(&working), NOW + 1);
-        assert_eq!(
-            state.records["a"].settle_requested, None,
-            "a Herdr restart relaunches it: that turn is not the one you asked about"
-        );
-    }
-
-    #[test]
-    fn undo_follows_an_unread_mark_after_you_leave_and_a_settle_after_it_lands() {
+    fn undo_follows_an_unread_mark_after_you_leave() {
         let a = agent("a", Status::Idle, 4);
         let b = Observed {
             focused: true,
@@ -3214,56 +3085,6 @@ mod tests {
         assert_eq!(state.records["a"].unread, Some(Unread::Left));
         assert!(state.undo(NOW + 2).is_ok());
         assert_eq!(state.records["a"].unread, None, "undo takes the mark back");
-
-        let working = agent("w", Status::Working, 4);
-        state.reconcile(GEN, std::slice::from_ref(&working), NOW + 3);
-        act(&mut state, &working, Action::ToggleSettle).unwrap();
-        let idle = agent("w", Status::Idle, 5);
-        state.reconcile(GEN, std::slice::from_ref(&idle), NOW + 4);
-        state.undo(NOW + 5).unwrap();
-        assert_eq!(shown(&state, &idle).1, None, "undo unsettles what landed");
-    }
-
-    #[test]
-    fn undo_does_not_bring_back_a_settle_called_off_before_the_turn_ended() {
-        let working = resumable("a", Status::Working, 4);
-        let mut state = State::default();
-        state.reconcile(GEN, std::slice::from_ref(&working), NOW);
-        act(&mut state, &working, Action::ToggleSettle).unwrap();
-        act(&mut state, &working, Action::ToggleSettle).unwrap();
-        let done = resumable("a", Status::Done, 5);
-        state.reconcile(GEN, std::slice::from_ref(&done), NOW + 1);
-        let _ = state.undo(NOW + 2);
-        assert_eq!(state.records["a"].settle_requested, None);
-        let landed = state.reconcile(GEN, std::slice::from_ref(&done), NOW + 3);
-        assert!(landed.closes.is_empty());
-    }
-
-    #[test]
-    fn a_landed_settle_marks_only_its_own_undo_as_closing() {
-        let working = resumable("a", Status::Working, 4);
-        let mut state = State::default();
-        state.reconcile(GEN, std::slice::from_ref(&working), NOW);
-        act(&mut state, &working, Action::ToggleSettle).unwrap();
-        state.rename("a", Some("renamed".into()), NOW);
-        let done = resumable("a", Status::Done, 5);
-        let close = state
-            .reconcile(GEN, std::slice::from_ref(&done), NOW + 1)
-            .closes
-            .remove(0);
-        assert!(matches!(
-            confirm(
-                &mut state,
-                &close,
-                std::slice::from_ref(&done),
-                GEN,
-                NOW + 1
-            ),
-            Closing::Close(_)
-        ));
-        state.report_close(&close, true);
-        let (_, after) = state.undo(NOW + 2).unwrap();
-        assert_eq!(after, After::Nothing, "undoing the rename reopens nothing");
     }
 
     #[test]
@@ -3293,34 +3114,6 @@ mod tests {
             act(&mut state, &newer, Action::CloseForGood { seq: 3 }),
             Ok(After::ClosePane(_))
         ));
-    }
-
-    #[test]
-    fn a_pending_settle_belongs_to_the_terminal_that_was_working() {
-        let working = resumable("a", Status::Working, 4);
-        let mut state = State::default();
-        state.reconcile(GEN, std::slice::from_ref(&working), NOW);
-        act(&mut state, &working, Action::ToggleSettle).unwrap();
-        let elsewhere = Observed {
-            terminal_id: "term-other".into(),
-            pane_id: "pane-other".into(),
-            ..resumable("a", Status::Idle, 5)
-        };
-        let landed = state.reconcile(GEN, std::slice::from_ref(&elsewhere), NOW + 1);
-        assert!(landed.closes.is_empty());
-        assert_eq!(shown(&state, &elsewhere).1, None);
-        assert_eq!(state.records["a"].settle_requested, None);
-    }
-
-    #[test]
-    fn pinning_a_snoozed_agent_calls_off_its_pending_settle() {
-        let working = resumable("a", Status::Working, 4);
-        let mut state = State::default();
-        state.reconcile(GEN, std::slice::from_ref(&working), NOW);
-        act(&mut state, &working, Action::Snooze(NOW + 3600)).unwrap();
-        act(&mut state, &working, Action::ToggleSettle).unwrap();
-        act(&mut state, &working, Action::TogglePin).unwrap();
-        assert_eq!(state.records["a"].settle_requested, None);
     }
 
     #[test]

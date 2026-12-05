@@ -149,10 +149,10 @@ and refused. A time that has passed while the prompt was open is refused too:
   without reopening it.
 - A thread whose session ends some other way settles as closed, even if you hadn't seen its result,
   unless you marked it unread or a snooze woke it: then it stays open as `unread · closed` or
-  `woke · closed`. Settling a working agent settles it when its turn ends (`working · settles
-  when done`, closing its pane then if it can be resumed; `s` again calls it off), unless the turn
-  ends blocked on you. Settle is refused while an agent is blocked, unread while it is working or
-  blocked; snooze works in any state.
+  `woke · closed`. Settling a working agent is refused (`can't settle a working agent`):
+  stop it or let it finish first, so a settle never leaves an agent running on unattended.
+  Settling a blocked agent is refused too, and so is marking either unread. Unsettle and
+  snooze work in any state.
 - **Undo** (`U`) takes back the last settle, snooze, wake, unread, pin or rename, once. It never closes
   a pane; undoing a settle or snooze that closed a session reopens it, unless it closed for good.
   Once the agent has done
@@ -408,9 +408,9 @@ missing that you turned the server off.
   one leaves its pane open, so an agent cannot close the pane it is running in. Reopening leaves
   focus alone: it starts a tab in the background only when neither another reopen's tab nor the
   thread itself is already back. `undo` takes back the last change whoever made it, yours included.
-  A settle queued in the picker on the pane the caller runs in still settles the thread when its
-  turn ends, but these calls leave that pane open; a sidebar they could not update does not fail
-  them, and the plugin's hooks report it.
+  A snooze taken in the picker on the pane the caller runs in never closes that pane through
+  these calls; a sidebar they could not update does not fail them, and the plugin's hooks report
+  it.
 - **Settling a thread launched into a worktree leaves its workspace open** on a blank tab, because
   its pane was the only one there. Closing the workspace and removing the worktree are yours
   to do.
@@ -506,7 +506,7 @@ reaches no network.
 |---|---|
 | `j` / `k`, arrows | Move. `g` / `G` jump to the first and last row. The screen follows the cursor (a held key waits until it rests), while the list keeps the keyboard; a section row or a settled, snoozed or closed thread leaves it as it is, and a done one you rest on counts as read |
 | `enter` | Go to the thread, or fold the section under the cursor |
-| `s` | Settle: closes the agent's tab and keeps the thread to reopen (see below). On a settled thread: unsettle, reopening a closed one. On a working agent: settle it when its turn ends (`s` again calls it off) |
+| `s` | Settle: closes the agent's tab and keeps the thread to reopen (see below). On a settled thread: unsettle, reopening a closed one. Refused on a working or blocked agent: stop it first |
 | `z` | Snooze: `1`–`5` pick 1h, 3h, today 18:00, tomorrow 09:00 or next Mon 09:00. On a snoozed thread: wake |
 | `u` | Mark a done, unread or woke thread read; any other, unread |
 | `p` | Pin, or unpin |
@@ -536,7 +536,7 @@ the app:
 - **Settle closes the agent's pane**, as the plugin does, when the list can resume it: Claude
   Code (from the session it writes in `~/.claude/sessions/<pid>.json`) and Codex run with
   `--no-daemon` (from the rollout file it keeps open). Closing the last pane of a space opens a
-  blank tab there first. A settled working agent closes when its turn ends. The thread stays in
+  blank tab there first. The thread stays in
   the list as closed (`settled · closed`), kept in the mod's own store; snoozing it, pinning it
   or marking it unread changes how it is kept, and unsettling, waking or opening it starts a
   tab in its space (or another on the same machine) running `claude … --resume <id>` or
@@ -557,13 +557,13 @@ the app:
   to either wakes a snooze, and the tab is not put away again while the other needs you.
   While the other is blocked the tab is not put away at all: settling one that would stay
   open is refused (`can't settle: another agent in this tab is blocked`; one that can be
-  resumed closes its own pane and leaves the tab), and a snooze or a queued settle waits for
-  it. An undo then puts back the rest and leaves the tab out.
+  resumed closes its own pane and leaves the tab), and a snooze waits for it. An undo then
+  puts back the rest and leaves the tab out.
 - **A blocked agent is not left put away**, in whatever way its tab got there, unless you
   snoozed it as it stood; that one comes back when it asks again. Over MCP, `settle` is
   refused and `snooze` leaves the tab out in the same way.
 - **The list keeps it true.** Waking a snooze on time, putting a finished snoozed agent away
-  again, landing a queued settle and reading an unread you came back to are the mod's doing,
+  again and reading an unread you came back to are the mod's doing,
   every five seconds while a layout with the list is open. Whenever the MCP server lists
   threads it does the snooze part too: it brings back a tab whose snooze has run out or
   whose agent is blocked, ends a snooze whose agent blocked since, and puts a finished snoozed agent's tab away again unless
@@ -583,7 +583,6 @@ programs can read and change it (`hc get t7 --json`, `hc label t7 triage.unread=
 | Snoozed | The label `triage.until`, a time still ahead, in ms since the epoch. The mod keeps its tab settled. `triage.at` is when it was snoozed: an agent that blocked after that wakes early |
 | Woke | A `triage.until` that has passed |
 | Unread | The label `triage.unread`: `1` marked, `2` marked and you have been elsewhere since (coming back reads it) |
-| Settles when done | The label `triage.settle=1` |
 | Read | The app's `herdr.seen`: the agent's turn you have seen. A later turn that finished shows as done |
 | Pinned | The app's pin (`terminal.pin`, label `herdr.pinned`) |
 | Closed | The mod's own store (`localStorage` key `triage.shelf` in `~/.config/herdr-app/data/triage/`): the resume command, space, folder and the state above, for a thread whose pane was closed |
@@ -622,9 +621,8 @@ calls, and calls are cancelled, as they are there. What changes:
 - `herdr_organize` has no `reopen`, `undo` or `forget`, and its `rename` names the tab. As in
   the plugin, it refuses to settle a working or blocked agent and to mark one unread, and an
   action already in effect changes nothing. Here the refusal is `agent_working` or
-  `agent_blocked`, where the plugin's is `refused`. Two actions that look in effect and are
-  not: pinning a pinned thread that is put away brings it back, and settling an agent at rest
-  with a settle still queued from the list lands it now. A wake, pin or mark-unread ends the
+  `agent_blocked`, where the plugin's is `refused`. One action that looks in effect and is
+  not: pinning a pinned thread that is put away brings it back. A wake, pin or mark-unread ends the
   snooze before its tab comes back, so the list does not put the tab away again in between.
 - Whether an agent is working or blocked is core's word (`hc get`), not the app's list, which
   can run a moment behind: an agent core says is mid-turn or at a dialog is neither settled,

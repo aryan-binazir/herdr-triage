@@ -275,13 +275,6 @@ mod tests {
         assert!(press(screen, 's').is_none());
     }
 
-    fn pending(screen: &Screen) -> Vec<(&str, bool)> {
-        let items = screen.picker.items().iter();
-        items
-            .map(|item| (item.row.key.as_str(), item.row.settle_pending))
-            .collect()
-    }
-
     fn drawn(screen: &mut Screen) -> String {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| screen.draw(frame, 0)).unwrap();
@@ -461,62 +454,59 @@ mod tests {
     }
 
     #[test]
-    fn settling_a_working_agent_herdr_rekeyed_since_the_picker_showed_it_says_so() {
+    fn settling_a_working_agent_is_refused_even_if_it_started_since_the_picker_showed_it() {
+        let resumable = |pane, status, seq| {
+            let mut agent = fake_herdr::agent(pane, status, seq);
+            agent["agent_session"] = json!({
+                "source": "herdr:claude", "agent": "claude", "kind": "id", "value": "id-p1"
+            });
+            agent
+        };
         let fake = FakeHerdr::start(vec![
-            fake_herdr::agent("w1:p1", "working", 3),
+            resumable("w1:p1", "working", 3),
             fake_herdr::agent("w1:p2", "idle", 4),
         ]);
         let mut screen = screen_on(&fake);
-        fake.agents.lock().unwrap()[0]["agent_session"] = json!({
-            "source": "herdr:claude", "agent": "claude", "kind": "id", "value": "id-p1"
-        });
         settle_selected(&mut screen);
-        let rekeyed = "session:claude:id:id-p1";
-        assert!(pending(&screen).contains(&(rekeyed, true)));
-        assert_eq!(screen.picker.message(), Some("settles when its turn ends"));
-
-        settle_selected(&mut screen);
-        assert!(pending(&screen).contains(&(rekeyed, false)));
         assert_eq!(
             screen.picker.message(),
-            Some("won't settle when its turn ends")
+            Some("can't settle a working agent")
         );
-    }
+        assert!(screen.picker.message_is_error());
 
-    #[test]
-    fn settling_again_after_a_queued_settle_landed_unsettles_without_claiming_to_call_it_off() {
         let fake = FakeHerdr::start(vec![
-            fake_herdr::agent("w1:p1", "working", 3),
+            resumable("w1:p1", "idle", 3),
             fake_herdr::agent("w1:p2", "idle", 4),
         ]);
         let mut screen = screen_on(&fake);
-        settle_selected(&mut screen);
-        assert_eq!(screen.picker.message(), Some("settles when its turn ends"));
         {
             let mut agents = fake.agents.lock().unwrap();
-            agents[0]["agent_status"] = json!("done");
-            agents[0]["state_change_seq"] = json!(5);
+            agents[0]["agent_status"] = json!("working");
+            agents[0]["state_change_seq"] = json!(4);
         }
         settle_selected(&mut screen);
+        assert_eq!(
+            screen.picker.message(),
+            Some("can't settle a working agent")
+        );
+        assert!(fake.take("pane.close").is_empty());
         let item = screen
             .picker
             .items()
             .iter()
             .find(|item| item.pane_id.as_deref() == Some("w1:p1"));
-        let row = &item.unwrap().row;
-        assert_eq!((row.park, row.settle_pending), (None, false));
-        assert_eq!(screen.picker.message(), None);
+        assert_eq!(item.unwrap().row.park, None);
     }
 
     #[test]
-    fn a_picker_that_could_not_refresh_after_an_action_says_so_over_its_notice() {
+    fn a_picker_that_could_not_refresh_after_an_action_says_so() {
         let fake = FakeHerdr::start(vec![
             fake_herdr::agent("w1:p1", "working", 3),
             fake_herdr::agent("w1:p2", "idle", 4),
         ]);
         let mut screen = screen_on(&fake);
         *fake.fail_method.lock().unwrap() = Some("tab.list".into());
-        settle_selected(&mut screen);
+        assert!(press(&mut screen, 'p').is_none());
         let message = screen.picker.message();
         assert!(message.is_some_and(|m| m.starts_with("herdr: ")));
         assert!(screen.picker.message_is_error());
