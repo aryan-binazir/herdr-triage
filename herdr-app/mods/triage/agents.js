@@ -90,23 +90,21 @@ const machineOf = address => address.includes("/") ? address.split("/")[0] : nul
 const SESSION_KINDS = { "claude-code": "claude", codex: "codex" };
 const ROLLOUT = /\/\.codex\/sessions\/.*\/rollout-[^/\n]*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/m;
 
-// An agent as core has it now. `busy`: mid-turn or asking, which the app's list can show a
-// moment late. `resume`: the command that resumes its conversation, or null when it has none:
-// Claude Code writes its session to sessions/<pid>.json, and Codex (run with --no-daemon) keeps
-// its rollout file open. Throws when it can't tell, so an agent is never closed for good on a
-// failed read.
-async function lookup(a) {
+// An agent as core has it now: `status.state` says whether it is mid-turn or asking, which the
+// app's list can show a moment late.
+async function core(a) {
   const got = await hc(["get", a.address, "--json"]);
   if (got.code !== 0) throw new Error(said(got));
-  const core = JSON.parse(got.stdout);
-  const state = core.status?.state;
-  if (state === "working" || state === "blocked") return { busy: state, resume: null };
-  return { busy: null, resume: await session(a, core.foreground) };
+  return JSON.parse(got.stdout);
 }
 
-async function session(a, fg) {
+// The command that resumes an agent's conversation, or null when it has none: Claude Code writes
+// its session to sessions/<pid>.json, and Codex (run with --no-daemon) keeps its rollout file
+// open. Throws when it can't tell, so an agent is never closed for good on a failed read.
+async function session(a) {
   const kind = SESSION_KINDS[a.app];
   if (!kind) return null;
+  const fg = (await core(a)).foreground;
   if (!fg?.pid || !fg.argv?.length) return null;
   const pid = String(fg.pid);
   const options = { on: machineOf(a.address), timeout: 5000 };
@@ -352,12 +350,15 @@ export class AgentList {
     // on its session: both read as they are now. The agent may have moved on while they were.
     const parks = verb === "settle" ? !settled(thread) : verb === "settle-open" || verb === "close";
     if (parks && !thread.closed && thread.status !== "working" && thread.status !== "blocked") {
-      let core;
-      try { core = await lookup(thread.agent); }
-      catch (error) { return notify({ title: `can't read ${name}'s session: ${error?.message ?? error}`, level: "warning", timeout: 6000 }); }
+      // Core is asked last, after the slower session read, so its word is as fresh as it gets.
+      let resume = null, state;
+      try {
+        if (verb === "settle") resume = await session(thread.agent);
+        state = (await core(thread.agent)).status?.state;
+      } catch (error) { return notify({ title: `can't read ${name}'s session: ${error?.message ?? error}`, level: "warning", timeout: 6000 }); }
       const fresh = this.threads().find(other => other.address === thread.address);
       if (!fresh) return;
-      thread = { ...fresh, resume: core.resume, ...(core.busy ? { status: core.busy } : {}) };
+      thread = { ...fresh, resume, ...(state === "working" || state === "blocked" ? { status: state } : {}) };
     }
     const now = Date.now();
     // While the cursor shows another thread, the person is still on the one they came from.
@@ -565,7 +566,8 @@ export class AgentList {
     }
     if (!thread) return;
     switch (e.keystroke) {
-      case "s": this.act("settle", thread); return;
+      // By the row as drawn: `s` on one shown settled only ever brings it back.
+      case "s": this.act(settled(item.thread) ? "unsettle" : "settle", thread); return;
       case "z":
         if (snoozed(thread, Date.now())) this.act("snooze", thread);
         else this.prompt = { kind: "snooze", address: thread.address, shown: Date.now() };
