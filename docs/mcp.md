@@ -279,7 +279,8 @@ missing that you turned the server off.
   `request_id`. When the client hangs up, waits end `cancelled` and the server exits once the
   other calls have finished.
 - **A call that asks for progress is told it is still running.** A client that sends a
-  `progressToken` with a tool call (`_meta.progressToken`, a string or an integer) gets a
+  `progressToken` with a tool call (`_meta.progressToken`, a string or an integer; a number
+  written as `7.0` or `7e0` is not taken) gets a
   `notifications/progress` for it every five seconds from the moment the call is read, time
   spent waiting behind another call included, until the call is answered. That covers a launch
   (up to four minutes), a wait, an interrupt and a slow send alike; a call answered inside five

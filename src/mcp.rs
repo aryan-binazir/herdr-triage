@@ -490,7 +490,7 @@ enum Out {
     Tracked(Value, Value, Arc<Flight>, Instant),
 }
 
-/// A call being told it is still running: `progress` counts the times it was told.
+/// A call being told it is still running.
 struct Told {
     token: Value,
     flight: Arc<Flight>,
@@ -522,17 +522,15 @@ fn write(
     let mut tracked = BTreeMap::<String, Told>::new();
     loop {
         let now = Instant::now();
-        tracked.retain(|_, told| !told.flight.stop.load(Ordering::Relaxed));
-        for told in tracked.values_mut().filter(|told| told.next <= now) {
-            // Writing to the one before it may have taken long enough for this one to be stopped.
-            if told.flight.stop.load(Ordering::Relaxed) {
-                continue;
-            }
+        let still_wanted = |told: &Told| !told.flight.stop.load(Ordering::Relaxed);
+        let due = |told: &&mut Told| told.next <= now && still_wanted(told);
+        for told in tracked.values_mut().filter(due) {
             told.times += 1;
             told.next = now + every;
             say(json!({"jsonrpc": "2.0", "method": "notifications/progress",
                        "params": {"progressToken": told.token, "progress": told.times}}));
         }
+        tracked.retain(|_, told| still_wanted(told));
         let out = match tracked.values().map(|told| told.next).min() {
             None => said.recv().ok(),
             Some(next) => match said.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -686,8 +684,8 @@ fn serve_telling(
                     continue;
                 };
                 let token = &request["params"]["_meta"]["progressToken"];
-                let whole = |number: f64| number.fract() == 0.0;
-                if token.is_string() || token.as_f64().is_some_and(whole) {
+                // A number written with a fraction or an exponent may not be echoed digit for digit.
+                if token.is_string() || token.is_i64() || token.is_u64() {
                     let (id, token, flight) = (id.clone(), token.clone(), Arc::clone(&flight));
                     drop(out.send(Out::Tracked(id, token, flight, Instant::now())));
                 }
@@ -1007,7 +1005,7 @@ mod tests {
         rig.fake.hold("agent.wait");
         let mut wire = Wire::telling_progress(rig.server.env, OFTEN);
         wire.call(1, "herdr_wait", &json!({"thread": "w1:p1"}));
-        for (id, no_token) in [(2, json!(1.5)), (3, json!(null)), (4, json!(["t"]))] {
+        for (id, no_token) in [(2, json!(7.0)), (3, json!(null)), (4, json!(["t"]))] {
             wire.call_tracked(id, "herdr_wait", &json!({"thread": "w1:p1"}), &no_token);
         }
         until("the waits reach Herdr", || rig.fake.holding() == 4);
@@ -1027,7 +1025,7 @@ mod tests {
         let message = json!({"thread": "w1:p1", "message": "go"});
         wire.call_tracked(1, "herdr_send", &message, &json!("first"));
         until("the first reach Herdr", || rig.fake.holding() == 1);
-        wire.call_tracked(2, "herdr_send", &message, &json!(7.0));
+        wire.call_tracked(2, "herdr_send", &message, &json!(7));
 
         let mut told = BTreeMap::<String, Vec<u64>>::new();
         while told.len() < 2 || told.values().any(|times| times.len() < 3) {
@@ -1043,14 +1041,13 @@ mod tests {
         }
         assert_eq!(
             told.keys().collect::<Vec<_>>(),
-            [r#""first""#, "7.0"],
+            [r#""first""#, "7"],
             "the one still waiting its turn is told too"
         );
         rig.fake.release();
         wire.hang_up();
     }
 
-    /// Hears until the reply to a ping sent now: everything the server wrote before it.
     fn heard_before_a_ping(wire: &mut Wire, id: u64) -> Vec<Value> {
         wire.request(id, "ping", &json!({}));
         let mut before = Vec::new();
@@ -1100,13 +1097,11 @@ mod tests {
             wire.hang_up()
         });
         let told_after = |heard: &&Value| heard["method"] == "notifications/progress";
-        // One may have been on its way as the client hung up.
-        assert!(last.iter().filter(told_after).count() <= 1, "{last:?}");
+        let on_their_way_at_the_hang_up = last.iter().filter(told_after).count();
+        assert!(on_their_way_at_the_hang_up <= 1, "{last:?}");
         assert_eq!(last.last().unwrap()["id"], 1, "{last:?}");
     }
 
-    /// Takes what the server writes, holding the server up at each line until let go; once
-    /// nobody is left to let it go, it is held up no more.
     struct SlowToTake {
         taken: Arc<Mutex<Vec<u8>>>,
         holding: mpsc::Sender<()>,
@@ -1126,8 +1121,6 @@ mod tests {
         }
     }
 
-    /// Two waits due their progress at once, the client slow to take the first's: what the
-    /// server wrote in all when `stopped` happens before the client takes it.
     fn told_when_the_second_is_stopped_meanwhile(
         stopped: impl FnOnce(&mut io::PipeWriter, &FakeHerdr),
     ) -> Vec<Value> {
@@ -1190,7 +1183,6 @@ mod tests {
     #[test]
     fn a_call_left_while_another_is_told_its_progress_is_told_none() {
         let told = told_when_the_second_is_stopped_meanwhile(|say, fake| {
-            // An empty line is read and skipped; closing the requests is what the server sees.
             let closed = mem::replace(say, io::pipe().unwrap().1);
             drop(closed);
             for _ in 0..2 {
