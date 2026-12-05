@@ -321,13 +321,15 @@ fn pi(file: &Path, id: Option<&str>) -> Found {
     Ok((messages, cut))
 }
 
+/// An assistant message's parts are rows of `session_part`, or, as older versions wrote them,
+/// in the message itself.
 fn opencode(database: &Path, id: &str) -> Found {
     if !database.is_file() {
         return Err(Unavailable(
             "OpenCode has no database on this machine".into(),
         ));
     }
-    let rows = || -> rusqlite::Result<Option<Vec<(String, String)>>> {
+    let rows = || -> rusqlite::Result<Option<Vec<(String, String, String)>>> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let connection = Connection::open_with_flags(database, flags)?;
         connection.busy_timeout(OPENCODE_PATIENCE)?;
@@ -336,11 +338,14 @@ fn opencode(database: &Path, id: &str) -> Found {
             return Ok(None);
         }
         let newest_first = format!(
-            "SELECT type, data FROM session_message WHERE session_id = ?1 \
-             AND type IN ('user', 'assistant') ORDER BY seq DESC LIMIT {OPENCODE_ROWS}"
+            "SELECT message.type, message.data, (SELECT json_group_array(json(data)) FROM \
+             (SELECT data FROM session_part WHERE message_id = message.id ORDER BY ordinal)) \
+             FROM session_message AS message WHERE message.session_id = ?1 \
+             AND message.type IN ('user', 'assistant') ORDER BY message.seq DESC \
+             LIMIT {OPENCODE_ROWS}"
         );
         let mut rows = connection.prepare(&newest_first)?;
-        let rows = rows.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let rows = rows.query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         rows.collect::<rusqlite::Result<_>>().map(Some)
     };
     let Some(rows) = rows().map_err(unread)? else {
@@ -350,16 +355,19 @@ fn opencode(database: &Path, id: &str) -> Found {
     };
     let cut = rows.len() == OPENCODE_ROWS;
     let mut messages = Vec::new();
-    for (kind, data) in rows.iter().rev() {
+    for (kind, data, parts) in rows.iter().rev() {
         let data: Value = serde_json::from_str(data).unwrap_or_default();
-        match kind.as_str() {
-            "user" => say(&mut messages, "user", text(&data["text"], &[])),
-            _ => say(
-                &mut messages,
-                "assistant",
-                text(&data["content"], &["text"]),
-            ),
+        if kind == "user" {
+            say(&mut messages, "user", text(&data["text"], &[]));
+            continue;
         }
+        let parts: Value = serde_json::from_str(parts).unwrap_or_default();
+        let said = [text(&parts, &["text"]), text(&data["content"], &["text"])];
+        say(
+            &mut messages,
+            "assistant",
+            said.join("\n").trim().to_owned(),
+        );
     }
     Ok((messages, cut))
 }
@@ -612,7 +620,9 @@ mod tests {
                 "PRAGMA journal_mode = WAL;
                  CREATE TABLE session_v2 (id text PRIMARY KEY);
                  CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL,
-                     type text NOT NULL, seq integer NOT NULL, data text NOT NULL);",
+                     type text NOT NULL, seq integer NOT NULL, data text NOT NULL);
+                 CREATE TABLE session_part (message_id text NOT NULL, session_id text NOT NULL,
+                     ordinal integer NOT NULL, type text NOT NULL, data text NOT NULL);",
             )
             .unwrap();
         database
@@ -658,6 +668,29 @@ mod tests {
         }
         let said = pairs(&[("user", "ship it"), ("assistant", "Shipped.")]);
         assert_eq!(rig.said("opencode", "id", "ses_1"), said);
+
+        let in_parts = json!({"agent": "build", "content": [], "finish": "stop"}).to_string();
+        database
+            .execute(
+                "INSERT INTO session_message VALUES ('m9', 'ses_1', 'assistant', 9, ?1)",
+                [in_parts],
+            )
+            .unwrap();
+        let parts = [
+            (1, "text", json!({"type": "text", "text": "Tagged v2."})),
+            (0, "reasoning", json!({"type": "reasoning", "text": "hm"})),
+            (2, "text", json!({"type": "text", "text": "Released."})),
+        ];
+        for (ordinal, kind, data) in parts {
+            database
+                .execute(
+                    "INSERT INTO session_part VALUES ('m9', 'ses_1', ?1, ?2, ?3)",
+                    (ordinal, kind, data.to_string()),
+                )
+                .unwrap();
+        }
+        let last = rig.said("opencode", "id", "ses_1").pop().unwrap();
+        assert_eq!(last, ("assistant", "Tagged v2.\nReleased.".to_owned()));
         assert!(
             rig.why("opencode", "id", "ses_9")
                 .contains("no session with its id")

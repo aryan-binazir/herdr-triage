@@ -272,7 +272,7 @@ missing that you turned the server off.
   | Claude Code | `projects/*/<id>.jsonl` under `$CLAUDE_CONFIG_DIR` or `~/.claude` |
   | Codex | `sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl` under `$CODEX_HOME` or `~/.codex` |
   | Pi | `sessions/*/<time>_<id>.jsonl` under `$PI_CODING_AGENT_DIR` or `~/.pi/agent`, or the session file Herdr names, along the branch the conversation ended on |
-  | OpenCode | its `session_message` rows in `opencode/opencode.db` under `$XDG_DATA_HOME` or `~/.local/share` |
+  | OpenCode | its `session_message` and `session_part` rows in `opencode/opencode.db` under `$XDG_DATA_HOME` or `~/.local/share` |
 
   Anything else is refused with `transcript_unavailable` and a message saying to read the
   screen: an agent that has reported no session, no file or more than one for its id, a file
