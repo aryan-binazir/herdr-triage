@@ -1,8 +1,10 @@
 mod app;
 mod config;
 mod connect;
+mod launches;
 mod ops;
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -19,6 +21,7 @@ use serde_json::{Value, json};
 use crate::herdr::{self, Herdr};
 use crate::session::Session;
 use crate::transcript::Roots;
+use launches::{Claim, Ledger};
 use ops::{Call, Failure, LaunchArgs, Run, Tool};
 
 /// Revisions without JSON-RPC batches, which this server does not take.
@@ -43,6 +46,9 @@ Starts and drives coding agents in the user's Herdr, but the user has turned it 
 machine, so it offers no tools here. If asked to use Herdr, say that it is turned off \
 (`enabled: false` in the server's settings file); do not look for another way to do it.";
 
+const CLIENT_ID: &str = "HERDR_TRIAGE_CLIENT_ID";
+const GIVEN_ID: &str = "id=";
+
 pub struct Env {
     pub socket: PathBuf,
     pub config: Option<PathBuf>,
@@ -51,9 +57,34 @@ pub struct Env {
     /// Set, the tools drive the Herdr desktop app and the socket and session go unused.
     pub app: Option<app::Desktop>,
     pub transcripts: Roots,
+    pub state: PathBuf,
+    pub client_id: Option<String>,
 }
 
 impl Env {
+    fn herdr_key(&self) -> String {
+        let (kind, at) = match &self.app {
+            Some(app) => ("app", app.settings.clone().unwrap_or_default()),
+            None => ("herdr", self.socket.clone()),
+        };
+        // `canonicalize` fails on a path that is not there, and a socket is not while its Herdr
+        // is down: only its directory is resolved.
+        let at = std::path::absolute(&at).unwrap_or(at);
+        let at = match (at.parent().map(fs::canonicalize), at.file_name()) {
+            (Some(Ok(dir)), Some(name)) => dir.join(name),
+            _ => at,
+        };
+        let named = crate::store::fnv1a(at.as_os_str().as_encoded_bytes());
+        format!("{kind}:{named:016x}")
+    }
+
+    fn caller_terminal(&self) -> Option<&str> {
+        match &self.app {
+            Some(app) => app.caller_terminal.as_deref(),
+            None => self.caller_pane.as_deref(),
+        }
+    }
+
     pub fn of_app() -> Self {
         Self {
             app: Some(app::Desktop::of_process()),
@@ -75,6 +106,8 @@ impl Env {
             session: Box::new(|| Session::connect().map(Session::in_background)),
             app: None,
             transcripts: Roots::of_process(),
+            state: crate::paths::OF_PROCESS.state_root().join("mcp"),
+            client_id: std::env::var(CLIENT_ID).ok().filter(|id| !id.is_empty()),
         }
     }
 }
@@ -190,13 +223,16 @@ fn enabled_config(env: &Env) -> Result<config::Config, Failure> {
     Ok(config)
 }
 
-type Launches = Mutex<BTreeMap<String, Result<Value, Failure>>>;
+struct Launches {
+    one_at_a_time: Mutex<()>,
+    ledger: Ledger,
+}
 
 struct Server {
     env: Env,
     client: String,
     instance: String,
-    launches_by_request_id: Launches,
+    launches: Launches,
 }
 
 enum Routed {
@@ -221,6 +257,44 @@ fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Server {
+    fn start(env: Env) -> io::Result<Self> {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+        let named = |id: &&String| !id.is_empty() && id.len() <= 64 && id.chars().all(plain);
+        let keyed_by_terminal = env.caller_terminal().is_some();
+        let instance = match env.client_id.as_ref().filter(named) {
+            Some(id) => format!("{GIVEN_ID}{id}"),
+            None if env.client_id.is_none() || keyed_by_terminal => {
+                ops::suffix().map_err(|failure| io::Error::other(failure.message))?
+            }
+            None => {
+                return Err(io::Error::other(format!(
+                    "{CLIENT_ID} takes 1 to 64 letters, digits, `.`, `_` or `-`"
+                )));
+            }
+        };
+        let now = || chrono::Utc::now().timestamp();
+        let launches = Launches {
+            one_at_a_time: Mutex::default(),
+            ledger: Ledger::at(env.state.join("launches"), now),
+        };
+        Ok(Self {
+            env,
+            client: "unknown".into(),
+            instance,
+            launches,
+        })
+    }
+
+    fn asker(&self, terminal: Option<&str>, who: &str) -> [String; 2] {
+        let name = who.rsplit_once(':').map_or(who, |(name, _)| name);
+        let asker = match (terminal, self.instance.strip_prefix(GIVEN_ID)) {
+            (Some(terminal), _) => format!("terminal:{terminal}"),
+            (None, Some(id)) => format!("named:{id}:{name}"),
+            (None, None) => format!("client:{name}"),
+        };
+        [self.env.herdr_key(), asker]
+    }
+
     fn off(&self) -> bool {
         ops::config(&self.env).is_ok_and(|config| !config.enabled)
     }
@@ -241,7 +315,7 @@ impl Server {
         flight: &Flight,
     ) -> Result<Value, Failure> {
         let config = enabled_config(&self.env)?;
-        let (env, launched) = (&self.env, &self.launches_by_request_id);
+        let (env, launched) = (&self.env, &self.launches);
         match run {
             Run::Plain(run) => run(&mut Call::open(env, who, &config)?, arguments),
             Run::Wait(run) => flight.unless_stopped(
@@ -253,14 +327,43 @@ impl Server {
                 app::Call::open(env, who, &config)
                     .and_then(|call| run(&call.stopped_by(&flight.stop), arguments)),
             ),
-            Run::Launch(run) => launch_once(launched, arguments, &flight.unheard, |args| {
-                Call::open(env, who, &config)
-                    .and_then(|mut call| run(&mut call, args, ops::LAUNCH_BUDGET))
-            }),
-            Run::AppLaunch(run) => launch_once(launched, arguments, &flight.unheard, |args| {
-                app::Call::open(env, who, &config)
-                    .and_then(|mut call| run(&mut call, args, ops::LAUNCH_BUDGET))
-            }),
+            Run::Launch(run) => {
+                let caller = OnceCell::new();
+                let asker = || {
+                    let caller = caller.get_or_init(|| ops::caller_for_sure(env, who));
+                    let by = caller.as_ref().map_err(Clone::clone)?.launched_by.as_str();
+                    Ok(self.asker(by.strip_prefix("terminal:"), who))
+                };
+                launch_once(
+                    launched,
+                    asker,
+                    &arguments,
+                    &flight.unheard,
+                    |args, before_worktree| {
+                        let mut call = Call::open(env, who, &config)?;
+                        call.caller = caller.get().and_then(|caller| caller.clone().ok());
+                        call.before_worktree = Some(before_worktree);
+                        run(&mut call, args, ops::LAUNCH_BUDGET)
+                    },
+                )
+            }
+            Run::AppLaunch(run) => {
+                let terminal = env
+                    .app
+                    .as_ref()
+                    .and_then(|app| app.caller_terminal.as_deref());
+                launch_once(
+                    launched,
+                    || Ok(self.asker(terminal, who)),
+                    &arguments,
+                    &flight.unheard,
+                    |args, before_worktree| {
+                        let mut call = app::Call::open(env, who, &config)?;
+                        call.before_worktree = Some(before_worktree);
+                        run(&mut call, args, ops::LAUNCH_BUDGET)
+                    },
+                )
+            }
         }
     }
 
@@ -356,36 +459,47 @@ impl Server {
     }
 }
 
-/// The lock is held for the whole launch, so a second call with a `request_id` still being
-/// launched waits for that launch and gets its result, and no two launches open a worktree off
-/// one checkout at the same moment.
+pub type BeforeWorktree<'a> = &'a dyn Fn(&str) -> Result<(), Failure>;
+
 fn launch_once(
-    launched: &Launches,
-    arguments: Value,
+    launches: &Launches,
+    asker: impl FnOnce() -> Result<[String; 2], Failure>,
+    arguments: &Value,
     unheard: &AtomicBool,
-    launch: impl FnOnce(&LaunchArgs) -> Result<Value, Failure>,
+    launch: impl FnOnce(&LaunchArgs, BeforeWorktree) -> Result<Value, Failure>,
 ) -> Result<Value, Failure> {
-    let args = LaunchArgs::decode(arguments)?;
-    let mut launched = held(launched);
-    if unheard.load(Ordering::Relaxed) {
-        return Err(Failure::new(
-            "cancelled",
-            "the client stopped listening before this launch began",
-        ));
+    let args = LaunchArgs::decode(arguments.clone())?;
+    let _one_at_a_time = held(&launches.one_at_a_time);
+    let unheard_of = || {
+        let gone = unheard.load(Ordering::Relaxed);
+        let cancelled = "the client stopped listening before this launch began";
+        gone.then(|| Failure::new("cancelled", cancelled))
+    };
+    if let Some(cancelled) = unheard_of() {
+        return Err(cancelled);
     }
-    if let Some(first) = args.request_id.as_ref().and_then(|id| launched.get(id)) {
-        return first.clone();
+    let Some(id) = &args.request_id else {
+        return launch(&args, &|_| Ok(()));
+    };
+    let [herdr, asker] = asker()?;
+    let key = [herdr.as_str(), asker.as_str(), id];
+    let claimed = launches
+        .ledger
+        .claim(key, arguments, ops::LAUNCH_BUDGET, unheard)?;
+    let first = match claimed {
+        Claim::Answered(first) => return first,
+        Claim::First(first) => first,
+    };
+    if let Some(cancelled) = unheard_of() {
+        first.done(None);
+        return Err(cancelled);
     }
-    let result = launch(&args);
+    let result = launch(&args, &|branch| first.asking_for_worktree(branch));
     let worktree_asked_for = result
         .as_ref()
         .err()
         .is_none_or(|failure| failure.detail.contains_key("branch"));
-    if let Some(id) = args.request_id
-        && worktree_asked_for
-    {
-        launched.insert(id, result.clone());
-    }
+    first.done(worktree_asked_for.then_some(&result));
     result
 }
 
@@ -631,12 +745,7 @@ fn serve_telling(
     output: impl Write + Send,
     progress_every: Duration,
 ) -> io::Result<()> {
-    let mut server = Server {
-        env,
-        client: "unknown".into(),
-        instance: ops::suffix().map_err(|failure| io::Error::other(failure.message))?,
-        launches_by_request_id: Launches::default(),
-    };
+    let mut server = Server::start(env)?;
     let mut client = mem::take(&mut server.client);
     let (server, flights) = (Arc::new(server), Flights::default());
     let (out, said) = mpsc::channel();
@@ -752,10 +861,29 @@ mod tests {
                                 "is_linked_worktree": true}}),
             json!({"workspace_id": "w3", "label": "notes", "tab_count": 1, "pane_count": 1}),
         ];
-        let (socket, state) = (fake.socket.clone(), fake.state_dir());
         let clock = Arc::new(AtomicI64::new(NOW));
-        let now = Arc::clone(&clock);
-        let env = Env {
+        let server = Server::start(env_over(&fake, caller_pane, &clock, None)).unwrap();
+        Rig {
+            fake,
+            server: Server {
+                client: "test-client".into(),
+                instance: "i1".into(),
+                ..server
+            },
+            next_id: 0,
+            clock,
+        }
+    }
+
+    fn env_over(
+        fake: &FakeHerdr,
+        caller_pane: Option<&str>,
+        clock: &Arc<AtomicI64>,
+        client_id: Option<&str>,
+    ) -> Env {
+        let (socket, state) = (fake.socket.clone(), fake.state_dir());
+        let now = Arc::clone(clock);
+        Env {
             socket: fake.socket.clone(),
             config: Some(fake.dir.path().join("mcp.yaml")),
             caller_pane: caller_pane.map(str::to_owned),
@@ -773,22 +901,24 @@ mod tests {
             }),
             app: None,
             transcripts: Roots::under(fake.dir.path()),
-        };
-        let server = Server {
-            env,
-            client: "test-client".into(),
-            instance: "i1".into(),
-            launches_by_request_id: Launches::default(),
-        };
-        Rig {
-            fake,
-            server,
-            next_id: 0,
-            clock,
+            state: fake.dir.path().join("mcp"),
+            client_id: client_id.map(str::to_owned),
         }
     }
 
     impl Rig {
+        fn restart(&mut self, client_id: Option<&str>) {
+            let env = env_over(&self.fake, None, &self.clock, client_id);
+            self.server = Server {
+                client: "test-client".into(),
+                ..Server::start(env).unwrap()
+            };
+        }
+
+        fn later_env(&self) -> Env {
+            env_over(&self.fake, None, &self.clock, None)
+        }
+
         fn request(&mut self, method: &str, params: Value) -> Value {
             self.next_id += 1;
             let mut request = json!({"jsonrpc": "2.0", "id": self.next_id, "method": method});
@@ -2132,10 +2262,375 @@ mod tests {
         assert_eq!(first, again);
         assert_eq!(rig.worktrees().len(), 1);
 
-        rig.server.env.socket = rig.fake.dir.path().join("herdr-gone.sock");
+        fs::remove_file(&rig.fake.socket).unwrap();
         let unreachable = rig.failure("herdr_threads", json!({}));
         assert_eq!(unreachable["code"], "herdr_unavailable");
         assert_eq!(rig.ok("herdr_launch", arguments), first);
+    }
+
+    #[test]
+    fn a_launch_retried_in_a_later_server_process_answers_with_the_first_and_opens_nothing() {
+        let mut rig = rig(vec![], None);
+        let arguments = json!({"project": "acme-api", "title": "Once", "request_id": "r1"});
+        let first = rig.ok("herdr_launch", arguments.clone());
+        rig.restart(None);
+        assert_eq!(rig.ok("herdr_launch", arguments), first);
+        assert_eq!(rig.worktrees().len(), 1);
+        assert_eq!(rig.fake.take("agent.start").len(), 1);
+    }
+
+    #[test]
+    fn a_later_server_process_repeats_the_failure_of_a_launch_that_left_a_worktree() {
+        let mut rig = rig(vec![], None);
+        rig.refuse("agent.start", "agent_start_failed");
+        let arguments = json!({"project": "acme-api", "title": "Broken", "request_id": "r1"});
+        let error = rig.failure("herdr_launch", arguments.clone());
+        rig.fake.stop_failing();
+        rig.restart(None);
+        assert_eq!(rig.failure("herdr_launch", arguments), error);
+        assert_eq!(rig.worktrees().len(), 1);
+    }
+
+    #[test]
+    fn a_launch_refused_before_its_worktree_is_not_kept_for_a_later_server_process() {
+        let mut rig = rig(vec![], None);
+        rig.config("default_harness: nope\n");
+        let arguments = json!({"project": "acme-api", "title": "Once", "request_id": "r1"});
+        let refused = rig.failure("herdr_launch", arguments.clone());
+        assert!(
+            !refused.as_object().unwrap().contains_key("branch"),
+            "{refused}"
+        );
+        rig.config("default_harness: pi\n");
+        rig.restart(None);
+        assert!(rig.ok("herdr_launch", arguments)["thread"].is_string());
+        assert_eq!(rig.worktrees().len(), 1);
+    }
+
+    #[test]
+    fn a_request_id_repeated_with_other_arguments_is_refused_and_launches_nothing() {
+        let mut rig = rig(vec![], None);
+        let first = json!({"project": "acme-api", "title": "Once", "request_id": "r1"});
+        rig.ok("herdr_launch", first.clone());
+        rig.restart(None);
+        let other = json!({"project": "acme-api", "title": "Another", "request_id": "r1"});
+        assert_eq!(
+            rig.failure("herdr_launch", other)["code"],
+            "request_id_reused"
+        );
+        let reordered = json!({"request_id": "r1", "title": "Once", "project": "acme-api"});
+        assert!(rig.ok("herdr_launch", reordered)["thread"].is_string());
+        assert_eq!(rig.worktrees().len(), 1);
+    }
+
+    #[test]
+    fn two_clients_that_pick_the_same_request_id_each_get_their_own_launch() {
+        let mut rig = rig(vec![], None);
+        let arguments = json!({"project": "acme-api", "title": "Once", "request_id": "r1"});
+        let first = rig.ok("herdr_launch", arguments.clone());
+        rig.restart(None);
+        rig.request(
+            "initialize",
+            json!({"clientInfo": {"name": "another-client"}}),
+        );
+        let second = rig.ok("herdr_launch", arguments);
+        assert_ne!(first["thread"], second["thread"]);
+        assert_eq!(rig.worktrees().len(), 2);
+    }
+
+    #[test]
+    fn a_retry_reaching_another_server_process_mid_launch_waits_for_that_launch() {
+        let rig = rig(vec![], None);
+        rig.fake.hold("worktree.create");
+        let hello = json!({"clientInfo": {"name": "test-client"}});
+        let launch = json!({"project": "acme-api", "title": "Once", "request_id": "r1"});
+        let mut dropped = Wire::open(rig.later_env());
+        dropped.request(1, "initialize", &hello);
+        dropped.hear();
+        dropped.call(2, "herdr_launch", &launch);
+        until("the launch reach Herdr", || rig.fake.holding() == 1);
+
+        let mut reconnected = Wire::open(rig.later_env());
+        reconnected.request(1, "initialize", &hello);
+        reconnected.hear();
+        reconnected.call(2, "herdr_launch", &launch);
+        reconnected.request(3, "ping", &json!({}));
+        assert_eq!(
+            reconnected.hear()["id"],
+            3,
+            "the wait holds up nothing else"
+        );
+
+        rig.fake.release();
+        let (first, retried) = (dropped.hear(), reconnected.hear());
+        assert!(content(&first)["thread"].is_string(), "{first}");
+        assert_eq!(first["result"], retried["result"]);
+        assert_eq!(rig.fake.take("worktree.create").len(), 1);
+        dropped.hang_up();
+        reconnected.hang_up();
+    }
+
+    fn ledger_at(dir: &Path, clock: &Arc<AtomicI64>) -> Launches {
+        let now = Arc::clone(clock);
+        Launches {
+            one_at_a_time: Mutex::default(),
+            ledger: Ledger::at(dir.to_owned(), move || now.load(Ordering::Relaxed)),
+        }
+    }
+
+    fn launch_r1(
+        launches: &Launches,
+        launch: impl FnOnce(&dyn Fn(&str) -> Result<(), Failure>) -> Result<Value, Failure>,
+    ) -> Result<Value, Failure> {
+        let arguments = json!({"title": "Once", "request_id": "r1"});
+        let unheard = AtomicBool::new(false);
+        launch_once(
+            launches,
+            || Ok(["herdr".into(), "client:c".into()]),
+            &arguments,
+            &unheard,
+            |_, asking| launch(asking),
+        )
+    }
+
+    #[test]
+    fn a_launch_whose_server_died_after_asking_for_a_worktree_is_reported_not_repeated() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let died = panic::catch_unwind(AssertUnwindSafe(|| {
+            launch_r1(&ledger_at(dir.path(), &clock), |asked| {
+                asked("once-1a2b").unwrap();
+                panic!("the server died here")
+            })
+        }));
+        assert!(died.is_err());
+
+        let later = ledger_at(dir.path(), &clock);
+        for _ in 0..2 {
+            let told = launch_r1(&later, |_| panic!("nothing is launched again")).unwrap_err();
+            assert_eq!(told.code, "launch_interrupted");
+            assert_eq!(told.detail["branch"], "once-1a2b");
+        }
+    }
+
+    #[test]
+    fn a_launch_whose_server_died_before_asking_for_a_worktree_is_launched_by_its_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let died = panic::catch_unwind(AssertUnwindSafe(|| {
+            launch_r1(&ledger_at(dir.path(), &clock), |_| {
+                panic!("the server died here")
+            })
+        }));
+        assert!(died.is_err());
+        let retried = launch_r1(&ledger_at(dir.path(), &clock), |_| {
+            Ok(json!({"thread": "t"}))
+        });
+        assert_eq!(retried, Ok(json!({"thread": "t"})));
+    }
+
+    #[test]
+    fn a_launch_that_outlasts_a_day_on_the_clock_is_still_waited_for_not_launched_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let (began, under_way) = mpsc::channel();
+        let (finish, finished) = mpsc::channel::<()>();
+        let (dir, clock) = (dir.path(), &clock);
+        thread::scope(|scope| {
+            let first = scope.spawn(move || {
+                launch_r1(&ledger_at(dir, clock), |asking| {
+                    asking("once-1a2b").unwrap();
+                    began.send(()).unwrap();
+                    finished.recv().unwrap();
+                    Ok(json!({"launch": 1}))
+                })
+            });
+            under_way.recv().unwrap();
+            clock.store(NOW + 2 * 24 * 60 * 60, Ordering::Relaxed);
+            let retry =
+                scope.spawn(|| launch_r1(&ledger_at(dir, clock), |_| panic!("launched twice")));
+            thread::sleep(Duration::from_millis(300));
+            finish.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), Ok(json!({"launch": 1})));
+            assert_eq!(retry.join().unwrap(), Ok(json!({"launch": 1})));
+        });
+    }
+
+    #[test]
+    fn a_launch_that_died_before_its_worktree_does_not_hold_its_retry_to_its_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let died = panic::catch_unwind(AssertUnwindSafe(|| {
+            launch_r1(&ledger_at(dir.path(), &clock), |_| {
+                panic!("the server died here")
+            })
+        }));
+        assert!(died.is_err());
+        let corrected = json!({"title": "Once, corrected", "request_id": "r1"});
+        let launches = ledger_at(dir.path(), &clock);
+        let retried = launch_once(
+            &launches,
+            || Ok(["herdr".into(), "client:c".into()]),
+            &corrected,
+            &AtomicBool::new(false),
+            |_, _| Ok(json!({"thread": "t"})),
+        );
+        assert_eq!(retried, Ok(json!({"thread": "t"})));
+    }
+
+    #[test]
+    fn a_client_whose_name_reads_like_anothers_id_gets_none_of_its_launches() {
+        let mut rig = rig(vec![], None);
+        rig.restart(Some("laptop"));
+        let arguments = json!({"project": "acme-api", "title": "Once", "request_id": "r1"});
+        let first = rig.ok("herdr_launch", arguments.clone());
+        rig.restart(None);
+        rig.request(
+            "initialize",
+            json!({"clientInfo": {"name": "test-client:id=laptop"}}),
+        );
+        let second = rig.ok("herdr_launch", arguments);
+        assert_ne!(first["thread"], second["thread"]);
+        assert_eq!(second["mine"], Value::Null);
+        assert_eq!(rig.worktrees().len(), 2);
+    }
+
+    #[test]
+    fn a_caller_in_a_herdr_pane_is_known_by_it_whatever_client_id_it_inherited() {
+        let fake = FakeHerdr::start(vec![resumable("w1:p1", "idle", 3)]);
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let env = env_over(&fake, Some("w1:p1"), &clock, Some("not an id"));
+        let server = Server::start(env).unwrap();
+        assert!(!server.instance.starts_with(GIVEN_ID));
+        assert_eq!(server.asker(Some("t1"), "c:i1")[1], "terminal:t1");
+        let named = env_over(&fake, Some("w1:p1"), &clock, Some("laptop"));
+        let named = Server::start(named).unwrap();
+        assert_eq!(
+            named.asker(Some("t1"), "c:id=laptop")[1],
+            "terminal:t1",
+            "two panes that inherited one id keep their launches apart"
+        );
+    }
+
+    #[test]
+    fn a_client_whose_pane_id_is_no_pane_of_this_herdr_still_goes_by_its_id() {
+        let mut rig = rig(vec![], None);
+        let stale = |rig: &Rig| {
+            let env = env_over(&rig.fake, Some("w9:p9"), &rig.clock, Some("laptop"));
+            Server {
+                client: "test-client".into(),
+                ..Server::start(env).unwrap()
+            }
+        };
+        rig.server = stale(&rig);
+        rig.refuse("pane.get", "pane_not_found");
+        let launch = json!({"project": "acme-api", "title": "Mine"});
+        let thread = rig.ok("herdr_launch", launch)["thread"].clone();
+        rig.server = stale(&rig);
+        let listed = rig.threads();
+        let row = listed.iter().find(|row| row["thread"] == thread).unwrap();
+        assert_eq!(row["mine"], true, "{row}");
+        assert_eq!(
+            rig.server.asker(None, "test-client:id=laptop")[1],
+            "named:laptop:test-client"
+        );
+    }
+
+    #[test]
+    fn a_retry_from_a_pane_herdr_cannot_be_asked_about_fails_instead_of_launching_again() {
+        let mut rig = rig(vec![resumable("w1:p1", "idle", 3)], Some("w1:p1"));
+        let arguments = json!({"title": "Once", "request_id": "r1"});
+        let first = rig.ok("herdr_launch", arguments.clone());
+        rig.fake.hold("pane.get");
+        let mut wire = Wire::open(env_over(&rig.fake, Some("w1:p1"), &rig.clock, None));
+        wire.call(1, "herdr_launch", &arguments);
+        until("the retry ask about its pane", || rig.fake.holding() == 1);
+        rig.fake.drop_held();
+        let unanswered = wire.hear();
+        let code = &content(&unanswered)["error"]["code"];
+        assert_eq!(code, "herdr_unavailable", "{unanswered}");
+        wire.call(2, "herdr_launch", &arguments);
+        assert_eq!(content(&wire.hear()), &first);
+        wire.hang_up();
+        assert_eq!(rig.worktrees().len(), 1);
+    }
+
+    #[test]
+    fn a_herdr_is_the_same_one_through_a_link_to_its_directory_up_or_down() {
+        let rig = rig(vec![], None);
+        let linked = rig.fake.dir.path().join("linked");
+        std::os::unix::fs::symlink(rig.fake.socket.parent().unwrap(), &linked).unwrap();
+        let through = |socket: PathBuf| Env {
+            socket,
+            ..rig.later_env()
+        };
+        let name = rig.fake.socket.file_name().unwrap();
+        let direct = rig.later_env().herdr_key();
+        assert_eq!(through(linked.join(name)).herdr_key(), direct);
+        fs::remove_file(&rig.fake.socket).unwrap();
+        assert_eq!(through(linked.join(name)).herdr_key(), direct);
+        assert_ne!(through(linked.join("another.sock")).herdr_key(), direct);
+    }
+
+    #[test]
+    fn a_remembered_launch_is_forgotten_after_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let launches = ledger_at(dir.path(), &clock);
+        let nth = |n: u64| move |_: &dyn Fn(&str) -> Result<(), Failure>| Ok(json!({"launch": n}));
+        assert_eq!(launch_r1(&launches, nth(1)), Ok(json!({"launch": 1})));
+        clock.store(NOW + 24 * 60 * 60, Ordering::Relaxed);
+        assert_eq!(launch_r1(&launches, nth(2)), Ok(json!({"launch": 1})));
+        clock.store(NOW + 24 * 60 * 60 + 1, Ordering::Relaxed);
+        assert_eq!(launch_r1(&launches, nth(3)), Ok(json!({"launch": 3})));
+        let kept = fs::read_to_string(dir.path().join("launches.json")).unwrap();
+        assert_eq!(
+            kept.matches("\"at\"").count(),
+            1,
+            "the old one is gone: {kept}"
+        );
+    }
+
+    #[test]
+    fn a_client_given_an_id_still_owns_its_threads_after_its_server_restarts() {
+        let mut rig = rig(vec![], None);
+        rig.restart(Some("laptop"));
+        let launch = json!({"project": "acme-api", "title": "Mine"});
+        let thread = rig.ok("herdr_launch", launch)["thread"].clone();
+        let mine = |rig: &mut Rig| {
+            let listed = rig.threads();
+            listed.iter().find(|row| row["thread"] == thread).unwrap()["mine"].clone()
+        };
+        rig.restart(Some("laptop"));
+        assert_eq!(mine(&mut rig), true);
+        rig.restart(Some("desktop"));
+        assert_eq!(mine(&mut rig), false, "another id is another client");
+        rig.restart(None);
+        assert_eq!(
+            mine(&mut rig),
+            false,
+            "a client with no id is nobody it was before"
+        );
+        rig.restart(Some("laptop"));
+        rig.request(
+            "initialize",
+            json!({"clientInfo": {"name": "another-client"}}),
+        );
+        assert_eq!(
+            mine(&mut rig),
+            false,
+            "another client that was given the same id"
+        );
+    }
+
+    #[test]
+    fn a_client_id_that_could_not_be_told_from_a_random_one_stops_the_server() {
+        let rig = rig(vec![], None);
+        for id in ["", "a b", "a:b", &"x".repeat(65)] {
+            let env = env_over(&rig.fake, None, &rig.clock, Some(id));
+            let refused = Server::start(env).err().expect(id).to_string();
+            assert!(refused.contains("HERDR_TRIAGE_CLIENT_ID"), "{refused}");
+        }
     }
 
     #[test]

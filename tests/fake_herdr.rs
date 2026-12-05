@@ -1542,3 +1542,147 @@ fn an_mcp_client_launches_into_a_checkout_no_workspace_has_open() {
     );
     assert_eq!(launched["ready"], true, "{launched}");
 }
+
+struct Client {
+    server: std::process::Child,
+    say: std::process::ChildStdin,
+    hear: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Client {
+    fn start(herdr: &FakeHerdr, id: &str) -> Self {
+        use std::process::Stdio;
+
+        let mut server = herdr
+            .command(&["mcp"])
+            .env("HERDR_TRIAGE_CLIENT_ID", id)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let say = server.stdin.take().unwrap();
+        let hear = std::io::BufReader::new(server.stdout.take().unwrap());
+        let mut client = Self { server, say, hear };
+        client.say(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                           "params": {"clientInfo": {"name": "test"}}}));
+        client.hear();
+        client
+    }
+
+    fn say(&mut self, message: &Value) {
+        use std::io::Write;
+
+        writeln!(self.say, "{message}").unwrap();
+    }
+
+    fn hear(&mut self) -> Value {
+        use std::io::BufRead;
+
+        let mut line = String::new();
+        self.hear.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn ask(&mut self, name: &str, arguments: &Value) {
+        self.say(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": name, "arguments": arguments}}));
+    }
+
+    fn tool(&mut self, name: &str, arguments: &Value) -> Value {
+        self.ask(name, arguments);
+        self.hear()["result"]["structuredContent"].take()
+    }
+
+    fn kill(mut self) {
+        self.server.kill().unwrap();
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.server.kill();
+        let _ = self.server.wait();
+    }
+}
+
+#[test]
+fn a_client_whose_server_was_killed_keeps_its_threads_and_its_launches_in_the_next_one() {
+    let herdr = FakeHerdr::start(vec![]);
+    let launch = json!({"project": "acme-api", "title": "Once", "request_id": "r1"});
+    let mut dropped = Client::start(&herdr, "laptop");
+    let first = dropped.tool("herdr_launch", &launch);
+    assert!(first["thread"].is_string(), "{first}");
+    dropped.kill();
+
+    let mut reconnected = Client::start(&herdr, "laptop");
+    assert_eq!(reconnected.tool("herdr_launch", &launch), first);
+    assert_eq!(herdr.take("worktree.create").len(), 1);
+    let listed = reconnected.tool("herdr_threads", &json!({}));
+    assert_eq!(
+        (
+            &listed["threads"][0]["thread"],
+            &listed["threads"][0]["mine"]
+        ),
+        (&first["thread"], &json!(true)),
+        "{listed}"
+    );
+    let mut another = Client::start(&herdr, "desktop");
+    let theirs = another.tool("herdr_threads", &json!({}));
+    assert_eq!(theirs["threads"][0]["mine"], false, "{theirs}");
+}
+
+#[test]
+fn a_server_killed_while_herdr_makes_the_worktree_leaves_word_for_the_retry() {
+    let herdr = FakeHerdr::start(vec![]);
+    herdr.hold("worktree.create");
+    let launch = json!({"project": "acme-api", "title": "Once", "request_id": "r1"});
+    let mut dropped = Client::start(&herdr, "laptop");
+    dropped.ask("herdr_launch", &launch);
+    let asked = std::time::Instant::now();
+    while herdr.holding() == 0 {
+        assert!(asked.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    dropped.kill();
+    herdr.release();
+
+    let mut reconnected = Client::start(&herdr, "laptop");
+    let told = reconnected.tool("herdr_launch", &launch);
+    assert_eq!(told["error"]["code"], "launch_interrupted", "{told}");
+    let asked = herdr.take("worktree.create");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(told["error"]["branch"], asked[0]["branch"]);
+    assert!(herdr.take("agent.start").is_empty());
+}
+
+#[test]
+fn two_server_processes_sending_together_to_one_agent_do_not_both_type() {
+    let herdr = FakeHerdr::start(vec![agent("w1:p1", "idle", 3)]);
+    herdr.hold("agent.get");
+    let (mut one, mut other) = (Client::start(&herdr, "one"), Client::start(&herdr, "other"));
+    let message = |message: &str| json!({"thread": "w1:p1", "message": message});
+    one.ask("herdr_send", &message("first"));
+    let asked = std::time::Instant::now();
+    while herdr.holding() == 0 {
+        assert!(asked.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    other.ask("herdr_send", &message("second"));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(
+        herdr.holding(),
+        1,
+        "the second looked before the first typed"
+    );
+    herdr.release();
+
+    let (sent, refused) = (one.hear(), other.hear());
+    let content = |reply: &Value| reply["result"]["structuredContent"].clone();
+    assert_eq!(content(&sent)["sent"], true, "{sent}");
+    assert_eq!(
+        content(&refused)["error"]["code"],
+        "agent_working",
+        "{refused}"
+    );
+    assert_eq!(herdr.take("agent.prompt").len(), 1);
+}
