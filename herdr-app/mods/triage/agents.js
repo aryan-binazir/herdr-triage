@@ -612,8 +612,7 @@ export class AgentList {
     const state = queuedAt < 0 ? word : word.slice(0, queuedAt);
     const inStatusColor = el => el.text_color(note ? t.accent : parked || shown === "idle" ? t.dim : t[shown])
       .when(!parked && shown !== "idle", el => el.font_semibold());
-    return h_flex().id(`agent-${a.address}`).h(44).px(8).gap(8).rounded(7).flex_none().items_center()
-      .border_l(3).border_color(cursor ? t.accent : "#00000000")
+    return h_flex().id(`agent-${a.address}`).h(44).pl(11).pr(8).gap(8).rounded(7).flex_none().items_center()
       // With the keyboard in the list, the row under the cursor is the one its keys act on.
       .when(cursor || (a.focused && !keyboard), el => el.bg(t.selected))
       .hover(s => s.bg(t.hover)).cursor_pointer()
@@ -754,8 +753,8 @@ export class AgentList {
       const here = keyboard && this.cursor === key;
       if (this.cursor === key) this.cursorRow = out.length;
       const urgent = members.reduce((most, { status }) => urgency(status) > urgency(most) ? status : most, null);
-      out.push(h_flex().id(`agent-${key}`).mt(4).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
-        .border_l(3).border_color(here ? t.accent : "#00000000").when(here, el => el.bg(t.selected))
+      out.push(h_flex().id(`agent-${key}`).mt(4).h(26).pl(11).pr(8).gap(7).flex_none().items_center().text_size(11.5)
+        .when(here, el => el.bg(t.selected))
         .text_color(id === "working" ? t.working : t.muted).rounded(7).hover(s => s.bg(t.hover)).cursor_pointer()
         .on_click((_e, cx) => { this.toggleSection(id); cx.notify(); })
         .child(div().font_medium().child(SECTIONS[id])).child(div().text_color(t.dim).child(String(members.length)))
