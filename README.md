@@ -504,7 +504,7 @@ reaches no network.
 
 | Key | Action |
 |---|---|
-| `j` / `k`, arrows | Move. `g` / `G` jump to the first and last row. The screen follows the cursor once it rests, while the list keeps the keyboard; a section row or a settled, snoozed or closed thread leaves it as it is, and a done one you rest on counts as read |
+| `j` / `k`, arrows | Move. `g` / `G` jump to the first and last row. The screen follows the cursor (a held key waits until it rests), while the list keeps the keyboard; a section row or a settled, snoozed or closed thread leaves it as it is, and a done one you rest on counts as read |
 | `enter` | Go to the thread, or fold the section under the cursor |
 | `s` | Settle: closes the agent's tab and keeps the thread to reopen (see below). On a settled thread: unsettle, reopening a closed one. On a working agent: settle it when its turn ends (`s` again calls it off) |
 | `z` | Snooze: `1`–`5` pick 1h, 3h, today 18:00, tomorrow 09:00 or next Mon 09:00. On a snoozed thread: wake |
