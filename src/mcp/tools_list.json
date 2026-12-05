@@ -258,14 +258,13 @@
     {
       "name": "herdr_organize",
       "title": "Triage a thread",
-      "description": "Change a thread's place in the user's triage list. settle / unsettle: done with it, or not after all. snooze / wake: hide it until `until` or for `minutes`. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). undo: take back the last change, by anyone; takes only `action`. forget: drop a closed thread for good, only when the user asks. An action already in effect changes nothing. Settling closes the agent's pane, and snoozing closes it when the agent can be reopened later and is neither working nor blocked; closing the last pane of a workspace leaves a blank tab there. Settling a working or blocked agent is refused.",
+      "description": "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze / wake: hide it until `until` or for `minutes`. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing; a snooze asked for again starts over. Snoozing closes the agent's pane when the agent can be reopened later and is neither working nor blocked; closing the last pane of a workspace leaves a blank tab there. Settling, forgetting and undo are herdr_retire's.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "action": {
             "type": "string",
             "enum": [
-              "settle",
               "unsettle",
               "snooze",
               "wake",
@@ -274,9 +273,7 @@
               "unpin",
               "mark_unread",
               "mark_read",
-              "rename",
-              "undo",
-              "forget"
+              "rename"
             ]
           },
           "thread": {
@@ -298,12 +295,45 @@
           }
         },
         "required": [
-          "action"
+          "action",
+          "thread"
         ],
         "additionalProperties": false
       },
       "annotations": {
         "title": "Triage a thread",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "herdr_retire",
+      "title": "Settle, forget or undo",
+      "description": "The triage changes that close or drop something, kept apart from herdr_organize so a client can ask the user before each. settle: done with the thread. It closes the agent's pane when the agent can be reopened later (herdr_organize's `unsettle` brings it back with its conversation); closing the last pane of a workspace leaves a blank tab there. Refused on a working or blocked agent; on a settled thread it changes nothing. forget: drop a closed thread from the list for good, only when the user asks. undo: take back the last triage change, whoever made it and on whichever thread; takes only `action`.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "settle",
+              "forget",
+              "undo"
+            ]
+          },
+          "thread": {
+            "type": "string",
+            "description": "For settle and forget: a thread id from herdr_threads or herdr_launch, or its pane id."
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Settle, forget or undo",
         "readOnlyHint": false,
         "destructiveHint": true,
         "openWorldHint": false

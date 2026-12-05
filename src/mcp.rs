@@ -30,7 +30,7 @@ then herdr_wait for its turn to end and herdr_read what it did. Reach for \
 threads marked `mine` (the ones you launched) unless the user names another. A thread whose state \
 is `blocked` is waiting on an approval or a question that is the user's to answer: report it, never \
 answer it. herdr_interrupt stops a turn that is going wrong; on a blocked thread it dismisses that \
-approval or question, so use it there only when the user asks. Use herdr_organize's `forget` only \
+approval or question, so use it there only when the user asks. Use herdr_retire's `forget` only \
 when the user asks for it.";
 
 const TURNED_OFF: &str = "\
@@ -1293,15 +1293,13 @@ mod tests {
             let (with_every, with_required_only) = match name {
                 "herdr_projects" | "herdr_capabilities" => (None, None),
                 "herdr_launch" => (Some("project_not_found"), Some("project_required")),
-                "herdr_send" | "herdr_read" | "herdr_interrupt" => {
-                    (Some("thread_not_found"), Some("thread_not_found"))
-                }
                 "herdr_wait" => (Some("invalid_arguments"), Some("invalid_arguments")),
                 "herdr_threads" => (Some("project_not_found"), None),
-                "herdr_organize" if required_only.get("thread").is_some() => {
-                    (Some("thread_not_found"), Some("thread_not_found"))
+                "herdr_retire" if required_only.get("thread").is_none() => {
+                    (Some("thread_not_found"), Some("invalid_arguments"))
                 }
-                "herdr_organize" => (Some("thread_not_found"), Some("invalid_arguments")),
+                "herdr_send" | "herdr_read" | "herdr_interrupt" | "herdr_organize"
+                | "herdr_retire" => (Some("thread_not_found"), Some("thread_not_found")),
                 other => panic!("say what {other} answers when its arguments are taken"),
             };
             for (arguments, expected) in [
@@ -1356,25 +1354,83 @@ mod tests {
     }
 
     #[test]
-    fn organize_takes_exactly_the_actions_it_lists() {
+    fn organize_and_retire_each_take_exactly_the_actions_they_list() {
         let mut rig = rig(vec![], None);
         let listed = rig.request("tools/list", json!({}));
         let tools = listed["result"]["tools"].as_array().unwrap();
-        let organize = tools.iter().find(|tool| tool["name"] == "herdr_organize");
-        let actions = &organize.unwrap()["inputSchema"]["properties"]["action"]["enum"];
-        let mut actions: Vec<&str> = actions
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|a| a.as_str().unwrap())
-            .collect();
-        actions.sort_unstable();
-        let error = rig.failure("herdr_organize", json!({"action": "not_listed"}));
-        assert_eq!(error["code"], "invalid_arguments");
+        for (name, lists) in [
+            (
+                "herdr_organize",
+                json!([
+                    "unsettle",
+                    "snooze",
+                    "wake",
+                    "reopen",
+                    "pin",
+                    "unpin",
+                    "mark_unread",
+                    "mark_read",
+                    "rename"
+                ]),
+            ),
+            ("herdr_retire", json!(["settle", "forget", "undo"])),
+        ] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            let actions = &tool["inputSchema"]["properties"]["action"]["enum"];
+            assert_eq!(actions, &lists, "{name}");
+            let mut actions: Vec<&str> = lists
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap())
+                .collect();
+            actions.sort_unstable();
+            let not_listed = json!({"action": "not_listed", "thread": "w1:p1"});
+            let error = rig.failure(name, not_listed);
+            assert_eq!(error["code"], "invalid_arguments", "{name}");
+            assert_eq!(
+                names_serde_takes(error["message"].as_str().unwrap()),
+                actions,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_tools_that_close_or_drop_something_are_marked_destructive() {
+        let mut rig = rig(vec![], None);
+        let listed = rig.request("tools/list", json!({}));
+        let marked = |hint: &str| -> Vec<&str> {
+            let tools = listed["result"]["tools"].as_array().unwrap().iter();
+            let marked = tools.filter(|tool| tool["annotations"][hint] == true);
+            marked.map(|tool| tool["name"].as_str().unwrap()).collect()
+        };
         assert_eq!(
-            names_serde_takes(error["message"].as_str().unwrap()),
-            actions
+            marked("destructiveHint"),
+            ["herdr_interrupt", "herdr_retire"]
         );
+        for tool in listed["result"]["tools"].as_array().unwrap() {
+            let hints = &tool["annotations"];
+            assert!(hints.get("idempotentHint").is_none(), "{tool}");
+        }
+    }
+
+    #[test]
+    fn organize_points_a_settle_forget_or_undo_at_retire_and_changes_nothing() {
+        let mut rig = rig(
+            vec![resumable("w1:p1", "idle", 3), resumable("w1:p2", "idle", 4)],
+            None,
+        );
+        for action in ["settle", "forget", "undo"] {
+            let arguments = json!({"action": action, "thread": key("w1:p1")});
+            let error = rig.failure("herdr_organize", arguments);
+            assert_eq!(error["code"], "invalid_arguments", "{action}");
+            let said = error["message"].as_str().unwrap();
+            assert!(said.contains(&format!("`{action}`")), "{said}");
+            assert!(said.contains("herdr_retire"), "{said}");
+        }
+        assert!(rig.fake.take("pane.close").is_empty());
+        assert_eq!(rig.threads()[0]["parked"], Value::Null);
     }
 
     #[test]
@@ -1853,7 +1909,7 @@ mod tests {
         let off_switch_unread = rig.failure("herdr_threads", json!({}));
         assert_eq!(off_switch_unread["code"], "bad_config");
         let listed = rig.request("tools/list", json!({}));
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 10);
     }
 
     #[test]
@@ -1876,7 +1932,7 @@ mod tests {
         let hello = rig.request("initialize", json!({}));
         assert_eq!(hello["result"]["instructions"], INSTRUCTIONS);
         let listed = rig.request("tools/list", json!({}));
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 10);
         assert_eq!(rig.threads().len(), 1);
     }
 
@@ -2379,7 +2435,7 @@ mod tests {
         rig.fake.agents.lock().unwrap()[1]["agent_status"] = json!("idle");
         let settled = key("w1:p3");
         rig.ok(
-            "herdr_organize",
+            "herdr_retire",
             json!({"action": "settle", "thread": settled}),
         );
         rig.fake.agents.lock().unwrap()[0]["agent_status"] = json!("working");
@@ -2683,7 +2739,7 @@ mod tests {
         );
         let thread = key("w1:p1");
         let settled = rig.ok(
-            "herdr_organize",
+            "herdr_retire",
             json!({"action": "settle", "thread": thread}),
         );
         assert_eq!(settled["thread"]["parked"], "settled");
@@ -2691,7 +2747,7 @@ mod tests {
         assert_eq!(rig.fake.take("pane.close"), [json!({"pane_id": "w1:p1"})]);
 
         let again = rig.ok(
-            "herdr_organize",
+            "herdr_retire",
             json!({"action": "settle", "thread": thread}),
         );
         assert_eq!(
@@ -2722,7 +2778,7 @@ mod tests {
             None,
         );
         let error = rig.failure(
-            "herdr_organize",
+            "herdr_retire",
             json!({"action": "settle", "thread": "w1:p1"}),
         );
         assert_eq!(error["code"], "refused");
@@ -2762,7 +2818,7 @@ mod tests {
         assert_eq!(until.unwrap().timestamp(), NOW + 1800);
         assert_eq!(organize("wake", json!({}))["parked"], Value::Null);
 
-        let undone = rig.ok("herdr_organize", json!({"action": "undo"}));
+        let undone = rig.ok("herdr_retire", json!({"action": "undo"}));
         assert_eq!(undone["thread"]["parked"], "snoozed");
     }
 
@@ -2832,23 +2888,17 @@ mod tests {
             "herdr_organize",
             json!({"action": "pin", "thread": "w1:p1"}),
         );
-        for extra in [
-            json!({"thread": "w1:p1"}),
-            json!({"minutes": 5}),
-            json!({"until": "2030-01-01T00:00:00Z"}),
-            json!({"title": "Login"}),
-        ] {
-            let mut arguments = json!({"action": "undo"});
-            arguments
-                .as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            let error = rig.failure("herdr_organize", arguments);
-            assert_eq!(error["code"], "invalid_arguments", "{extra}");
+        for thread in [json!("w1:p1"), Value::Null] {
+            let on_a_thread = json!({"action": "undo", "thread": thread});
+            let error = rig.failure("herdr_retire", on_a_thread);
+            assert_eq!(error["code"], "invalid_arguments", "{thread}");
             let said = error["message"].as_str().unwrap();
-            assert!(said.contains("undo takes only `action`"), "{extra}: {said}");
+            assert!(
+                said.contains("undo takes only `action`"),
+                "{thread}: {said}"
+            );
         }
-        let undone = rig.ok("herdr_organize", json!({"action": "undo"}));
+        let undone = rig.ok("herdr_retire", json!({"action": "undo"}));
         assert_eq!(undone["thread"]["pinned"], false);
     }
 
@@ -2860,16 +2910,16 @@ mod tests {
         );
         let thread = key("w1:p1");
         let live = rig.failure(
-            "herdr_organize",
+            "herdr_retire",
             json!({"action": "forget", "thread": thread}),
         );
         assert_eq!(live["message"], "only closed threads can be forgotten");
         rig.ok(
-            "herdr_organize",
+            "herdr_retire",
             json!({"action": "settle", "thread": thread}),
         );
         rig.ok(
-            "herdr_organize",
+            "herdr_retire",
             json!({"action": "forget", "thread": thread}),
         );
         assert!(
