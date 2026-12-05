@@ -5096,7 +5096,7 @@ exit 0
     }
 
     #[test]
-    fn the_app_tools_take_the_same_arguments_as_the_tuis() {
+    fn the_app_tools_take_the_tuis_arguments_and_organize_always_a_thread() {
         let schemas = |tools: Vec<Tool>| -> Vec<Value> {
             let mut schemas: Vec<Value> = tools
                 .iter()
