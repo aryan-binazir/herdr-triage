@@ -2656,7 +2656,8 @@ mod tests {
         let lines: Vec<String> = said
             .iter()
             .map(|(role, text)| {
-                json!({"type": role, "message": {"role": role, "content": text}}).to_string()
+                let message = json!({"role": role, "content": text});
+                json!({"type": role, "sessionId": SESSION, "message": message}).to_string()
             })
             .collect();
         let project = rig.server.env.transcripts.claude.join("projects/-src-acme");
@@ -2720,6 +2721,13 @@ mod tests {
         assert!(said.contains("source `transcript`"), "{said}");
     }
 
+    fn no_transcript(rig: &mut Rig, thread: &str) -> String {
+        let asked = json!({"thread": thread, "source": "transcript"});
+        let error = rig.failure("herdr_read", asked);
+        assert_eq!(error["code"], "transcript_unavailable", "{error}");
+        error["message"].as_str().unwrap().to_owned()
+    }
+
     #[test]
     fn a_thread_with_no_transcript_to_read_says_to_read_the_screen() {
         let mut rig = rig(
@@ -2730,20 +2738,16 @@ mod tests {
             ],
             None,
         );
-        let mut why = |thread: &str| {
-            let asked = json!({"thread": thread, "source": "transcript"});
-            let error = rig.failure("herdr_read", asked);
-            assert_eq!(error["code"], "transcript_unavailable", "{error}");
-            error["message"].as_str().unwrap().to_owned()
-        };
-        let sessionless = why("w1:p1");
+        let sessionless = no_transcript(&mut rig, "w1:p1");
         assert!(sessionless.contains("reported no session"), "{sessionless}");
         assert!(
             sessionless.contains("herdr_read without `source`"),
             "{sessionless}"
         );
-        assert!(why("w1:p2").contains("no session file"));
-        assert!(why("w3:p1").contains("Antigravity"));
+        assert!(no_transcript(&mut rig, "w1:p2").contains("no session file"));
+        assert!(no_transcript(&mut rig, "w3:p1").contains("Antigravity"));
+        claude_said(&rig, &[]);
+        assert!(no_transcript(&mut rig, "w1:p2").contains("nothing the user or the agent said"));
 
         claude_said(&rig, &[("assistant", "May I run it?")]);
         let read = rig.ok(

@@ -1441,7 +1441,7 @@ fn send_tool(call: &Call, arguments: Value) -> Done {
 /// The session of the agent running in `thread`, as the mod finds it (`session` in
 /// herdr-app/mods/triage/agents.js): Claude Code writes it to `sessions/<pid>.json`, and Codex
 /// run with `--no-daemon` keeps its rollout file open.
-fn session(call: &Call, thread: &Thread) -> Result<(&'static str, String), Unavailable> {
+fn session(call: &Call, thread: &Thread) -> Result<Kept, Unavailable> {
     let Place {
         space, terminal, ..
     } = thread.place;
@@ -1457,7 +1457,7 @@ fn session(call: &Call, thread: &Thread) -> Result<(&'static str, String), Unava
             let written = fs::read_to_string(file).unwrap_or_default();
             let written: Value = serde_json::from_str(&written).unwrap_or_default();
             match written["sessionId"].as_str() {
-                Some(id) if written["pid"] == pid => Ok(("claude", id.to_owned())),
+                Some(id) if written["pid"] == pid => Ok(Kept::ClaudeSession(id.to_owned())),
                 _ => Err(Unavailable(
                     "Claude Code has written no session for its process".into(),
                 )),
@@ -1471,26 +1471,27 @@ fn session(call: &Call, thread: &Thread) -> Result<(&'static str, String), Unava
                     "the files its Codex has open could not be listed ({why})"
                 ))
             };
-            let patience = call
-                .left(call.app.patience)
-                .map_err(|late| unlisted(&late.message))?;
-            let listed =
-                output_unless(lsof, patience, call.stop).map_err(|error| unlisted(&error))?;
+            let patience = call.left(call.app.patience);
+            let patience = patience.map_err(|late| unlisted(&late.message))?;
+            let listed = output_unless(lsof, patience, call.stop);
+            let listed = listed.map_err(|error| unlisted(&error))?;
+            if !listed.status.success() {
+                return Err(unlisted(&complaint(&listed)));
+            }
             let listed = String::from_utf8_lossy(&listed.stdout);
             let sessions = call.transcripts.codex.join("sessions");
-            let mut ids: Vec<&str> = listed
+            let mut open: Vec<&Path> = listed
                 .lines()
                 .filter_map(|line| line.strip_prefix('n'))
-                .filter(|file| Path::new(file).starts_with(&sessions))
-                .filter_map(|file| file.strip_suffix(".jsonl"))
-                .filter_map(|file| file.get(file.len().checked_sub(36)?..))
+                .map(Path::new)
+                .filter(|file| file.starts_with(&sessions))
                 .collect();
-            ids.sort_unstable();
-            ids.dedup();
-            match ids[..] {
-                [id] => Ok(("codex", id.to_owned())),
+            open.sort_unstable();
+            open.dedup();
+            match open[..] {
+                [rollout] => Ok(Kept::CodexRollout(rollout.to_owned())),
                 _ => Err(Unavailable(
-                    "its Codex holds no one rollout file open (one run without `--no-daemon` \
+                    "its Codex holds no one session file open (one run without `--no-daemon` \
                      holds none)"
                         .into(),
                 )),
@@ -1502,18 +1503,27 @@ fn session(call: &Call, thread: &Thread) -> Result<(&'static str, String), Unava
     }
 }
 
+enum Kept {
+    ClaudeSession(String),
+    CodexRollout(PathBuf),
+}
+
 fn read_tool(call: &Call, arguments: Value) -> Done {
     let args = ReadArgs::decode(arguments)?;
     let listing = call.listing()?;
     let thread = call.find(&listing, &args.thread)?;
     if args.transcript {
-        let read = session(call, &thread).and_then(|(agent, id)| {
-            let session = SessionRef {
-                source: format!("herdr:{agent}"),
-                kind: "id".into(),
-                value: id,
-            };
-            transcript::read(call.transcripts, agent, Some(&session), args.max_chars)
+        let roots = call.transcripts;
+        let read = session(call, &thread).and_then(|kept| match kept {
+            Kept::ClaudeSession(id) => {
+                let session = SessionRef {
+                    source: "herdr:claude".into(),
+                    kind: "id".into(),
+                    value: id,
+                };
+                transcript::read(roots, "claude", Some(&session), args.max_chars)
+            }
+            Kept::CodexRollout(file) => transcript::read_rollout(roots, &file, args.max_chars),
         });
         return transcript_read(thread.describe(), read);
     }
@@ -3827,8 +3837,8 @@ exit 0
         fs::write(claude.join("4242.json"), session.to_string()).unwrap();
         assert!(no_transcript(&rig).contains("no session file"));
 
-        let said = json!({"type": "assistant", "message": {"role": "assistant",
-            "content": [{"type": "text", "text": "All green."}]}});
+        let said = json!({"type": "assistant", "sessionId": SESSION, "message": {
+            "role": "assistant", "content": [{"type": "text", "text": "All green."}]}});
         let project = rig.dir("claude/projects/-src-alpha");
         fs::write(project.join(format!("{SESSION}.jsonl")), said.to_string()).unwrap();
         let read = transcript(&rig).unwrap();
@@ -3865,9 +3875,15 @@ exit 0
     fn a_transcript_read_finds_codexs_session_by_the_rollout_its_process_holds_open() {
         let rig = rig();
         one_agent(&rig, "codex", Some(std::process::id()));
-        assert!(no_transcript(&rig).contains("no one rollout file open"));
+        assert!(no_transcript(&rig).contains("no one session file open"));
 
         let day = rig.dir("codex/sessions/2026/12/01");
+        let notes = day.join("notes.jsonl");
+        fs::write(&notes, r#"{"type": "response_item"}"#).unwrap();
+        let held_open = fs::File::open(&notes).unwrap();
+        assert!(no_transcript(&rig).contains("not a Codex rollout"));
+        drop(held_open);
+
         let rollout = day.join(format!("rollout-2026-12-01T16-03-43-{SESSION}.jsonl"));
         let said = json!({"type": "response_item", "payload": {"type": "message",
             "role": "assistant", "content": [{"type": "output_text", "text": "Rebased."}]}});

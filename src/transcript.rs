@@ -28,10 +28,10 @@ pub struct Roots {
 impl Roots {
     pub fn of_process() -> Self {
         let set = |name: &str| {
-            let value = std::env::var_os(name).filter(|value| !value.is_empty());
-            value.map(PathBuf::from)
+            let value = std::env::var_os(name).map(PathBuf::from);
+            value.filter(|value| value.is_absolute())
         };
-        let home = set("HOME").unwrap_or_default();
+        let home = set("HOME").unwrap_or_else(|| "/".into());
         let data = set("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"));
         Self {
             claude: set("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")),
@@ -94,14 +94,29 @@ pub fn read(
             ))
         }
     };
-    let (messages, cut) = match (agent, session.source.as_str(), session.kind.as_str()) {
+    let found = match (agent, session.source.as_str(), session.kind.as_str()) {
         ("claude", "herdr:claude", "id") => {
-            let name = format!("{}.jsonl", id()?);
+            let id = id()?;
             let projects = entries(&roots.claude.join("projects"));
-            let files = projects.into_iter().map(|project| project.join(&name));
-            claude(&only(files.filter(|file| file.is_file()).collect())?)?
+            let files = projects
+                .iter()
+                .map(|project| project.join(format!("{id}.jsonl")));
+            claude(&only(files.filter(|file| regular(file)).collect())?, id)?
         }
-        ("codex", "herdr:codex", "id") => codex(&only(rollouts(&roots.codex, id()?))?)?,
+        ("codex", "herdr:codex", "id") => {
+            let id = id()?;
+            let mut folders = vec![roots.codex.join("sessions")];
+            for _year_month_day in 0..3 {
+                folders = folders.iter().flat_map(|dir| entries(dir)).collect();
+            }
+            let files = folders.iter().flat_map(|day| entries(day));
+            let rollout = only(
+                files
+                    .filter(|file| rollout_thread(file) == Some(id))
+                    .collect(),
+            )?;
+            codex(&rollout)?
+        }
         ("pi", "herdr:pi", "id") => {
             let id = id()?;
             let named = |file: &PathBuf| {
@@ -127,29 +142,57 @@ pub fn read(
             )));
         }
     };
-    Ok(bounded(messages, cut, max_chars))
+    bounded(found, max_chars)
 }
 
-fn bounded(mut messages: Vec<Message>, cut: bool, max_chars: usize) -> Transcript {
-    let (mut left, mut kept, mut shortened) = (max_chars, 0, false);
-    for message in messages.iter_mut().rev() {
-        if left == 0 {
-            break;
-        }
-        let chars = message.text.chars().count();
-        if chars > left {
-            message.text = message.text.chars().skip(chars - left).collect();
-            shortened = true;
-        }
-        left = left.saturating_sub(chars);
-        kept += 1;
+/// The end of the conversation in `rollout`, a Codex rollout file under `roots`.
+pub fn read_rollout(
+    roots: &Roots,
+    rollout: &Path,
+    max_chars: usize,
+) -> Result<Transcript, Unavailable> {
+    if !rollout.starts_with(roots.codex.join("sessions")) || rollout_thread(rollout).is_none() {
+        return Err(Unavailable("that file is not a Codex rollout".into()));
     }
-    let dropped = messages.len() - kept;
-    messages.drain(..dropped);
-    Transcript {
+    bounded(codex(rollout)?, max_chars)
+}
+
+/// The agent's last message is given room first, then the rest from the newest back.
+fn bounded(
+    (messages, cut): (Vec<Message>, bool),
+    max_chars: usize,
+) -> Result<Transcript, Unavailable> {
+    if messages.is_empty() {
+        return Err(Unavailable(
+            "its session holds nothing the user or the agent said that could be read".into(),
+        ));
+    }
+    let last_answer = messages
+        .iter()
+        .rposition(|message| message.role == "assistant");
+    let others = (0..messages.len())
+        .rev()
+        .filter(|at| Some(*at) != last_answer);
+    let (mut left, mut room) = (max_chars, vec![0; messages.len()]);
+    for at in last_answer.into_iter().chain(others) {
+        room[at] = messages[at].text.chars().count().min(left);
+        left -= room[at];
+    }
+    let mut truncated = cut;
+    let kept = messages
+        .into_iter()
+        .zip(room)
+        .filter_map(|(mut message, room)| {
+            let over = message.text.chars().count() - room;
+            truncated |= over > 0;
+            message.text = message.text.chars().skip(over).collect();
+            (room > 0).then_some(message)
+        });
+    let messages = kept.collect();
+    Ok(Transcript {
         messages,
-        truncated: cut || shortened || dropped > 0,
-    }
+        truncated,
+    })
 }
 
 fn entries(dir: &Path) -> Vec<PathBuf> {
@@ -159,34 +202,31 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
     entries
 }
 
-fn only(mut found: Vec<PathBuf>) -> Result<PathBuf, Unavailable> {
-    match (found.pop(), found.is_empty()) {
-        (Some(file), true) => Ok(file),
-        (Some(_), false) => Err(Unavailable(
-            "more than one session file carries its session id".into(),
-        )),
-        (None, _) => Err(Unavailable(
-            "no session file carries its session id on this machine".into(),
-        )),
-    }
+fn regular(file: &Path) -> bool {
+    fs::symlink_metadata(file).is_ok_and(|file| file.is_file())
 }
 
-/// `sessions/<year>/<month>/<day>/rollout-<19-character time>-<id>.jsonl`.
-fn rollouts(codex: &Path, id: &str) -> Vec<PathBuf> {
-    let named = |file: &PathBuf| {
-        let name = file.file_name().and_then(|name| name.to_str());
-        let stem = name.and_then(|name| name.strip_suffix(".jsonl"));
-        let timed = stem.and_then(|stem| stem.strip_prefix("rollout-"));
-        timed.is_some_and(|timed| {
-            timed.len() == 20 + id.len() && timed.get(19..) == Some(&format!("-{id}"))
-        })
+fn only(mut found: Vec<PathBuf>) -> Result<PathBuf, Unavailable> {
+    let said = match (found.pop(), found.is_empty()) {
+        (Some(file), true) if !regular(&file) => "its session is not kept in a plain file",
+        (Some(file), true) if file.extension().is_some_and(|zst| zst == "zst") => {
+            "its session file has been compressed"
+        }
+        (Some(file), true) => return Ok(file),
+        (Some(_), false) => "more than one session file carries its session id",
+        (None, _) => "no session file carries its session id on this machine",
     };
-    let mut folders = vec![codex.join("sessions")];
-    for _ in 0..3 {
-        folders = folders.iter().flat_map(|dir| entries(dir)).collect();
-    }
-    let files = folders.iter().flat_map(|day| entries(day));
-    files.filter(|file| named(file) && file.is_file()).collect()
+    Err(Unavailable(said.into()))
+}
+
+/// The thread a Codex rollout is of, by its name:
+/// `rollout-<19-character time>-<thread>[_<rollout>].jsonl[.zst]`.
+fn rollout_thread(file: &Path) -> Option<&str> {
+    let name = file.file_name()?.to_str()?;
+    let name = name.strip_suffix(".zst").unwrap_or(name);
+    let timed = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    let ids = timed.get(19..)?.strip_prefix('-')?;
+    Some(ids.split_once('_').map_or(ids, |(thread, _rollout)| thread))
 }
 
 fn unread(error: impl std::fmt::Display) -> Unavailable {
@@ -198,12 +238,18 @@ fn unread(error: impl std::fmt::Display) -> Unavailable {
 fn lines(path: &Path) -> Result<(Vec<Value>, bool), Unavailable> {
     let read = || -> io::Result<(Vec<u8>, bool)> {
         let mut file = File::open(path)?;
-        let from = file.metadata()?.len().saturating_sub(TAIL_BYTES);
+        let one_before = TAIL_BYTES + 1;
+        let from = file.metadata()?.len().saturating_sub(one_before);
         file.seek(SeekFrom::Start(from))?;
         let mut end = Vec::new();
-        file.take(TAIL_BYTES).read_to_end(&mut end)?;
+        file.take(one_before).read_to_end(&mut end)?;
         Ok((end, from > 0))
     };
+    if !regular(path) {
+        return Err(Unavailable(
+            "its session is not kept in a plain file".into(),
+        ));
+    }
     let (end, cut) = read().map_err(unread)?;
     let whole = match (cut, end.iter().position(|byte| *byte == b'\n')) {
         (true, Some(first_break)) => &end[first_break + 1..],
@@ -244,12 +290,13 @@ fn role(named: &Value) -> Option<&'static str> {
     }
 }
 
-fn claude(file: &Path) -> Found {
+fn claude(file: &Path, id: &str) -> Found {
     let (lines, cut) = lines(file)?;
     let mut messages = Vec::new();
     for line in &lines {
         let aside = ["isSidechain", "isMeta", "isCompactSummary"];
-        if line["type"] != line["message"]["role"] || aside.iter().any(|flag| line[flag] == true) {
+        let said_in_it = line["sessionId"] == id && line["type"] == line["message"]["role"];
+        if !said_in_it || aside.iter().any(|flag| line[flag] == true) {
             continue;
         }
         if let Some(role) = role(&line["type"]) {
@@ -285,6 +332,11 @@ fn codex(file: &Path) -> Found {
 
 /// Pi's entries form a tree: the conversation is the path from the last entry back to the first.
 fn pi(file: &Path, id: Option<&str>) -> Found {
+    if !regular(file) {
+        return Err(Unavailable(
+            "its session is not kept in a plain file".into(),
+        ));
+    }
     let header = || -> io::Result<Value> {
         let mut first = String::new();
         BufReader::new(File::open(file)?.take(1024 * 1024)).read_line(&mut first)?;
@@ -338,22 +390,25 @@ fn opencode(database: &Path, id: &str) -> Found {
             return Ok(None);
         }
         let newest_first = format!(
-            "SELECT message.type, message.data, (SELECT json_group_array(json(data)) FROM \
-             (SELECT data FROM session_part WHERE message_id = message.id ORDER BY ordinal)) \
+            "SELECT message.type, message.data, \
+             (SELECT json_group_array(json_extract(data, '$.text')) FROM (SELECT data \
+             FROM session_part WHERE message_id = message.id AND type = 'text' ORDER BY ordinal)) \
              FROM session_message AS message WHERE message.session_id = ?1 \
              AND message.type IN ('user', 'assistant') ORDER BY message.seq DESC \
-             LIMIT {OPENCODE_ROWS}"
+             LIMIT {}",
+            OPENCODE_ROWS + 1
         );
         let mut rows = connection.prepare(&newest_first)?;
         let rows = rows.query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         rows.collect::<rusqlite::Result<_>>().map(Some)
     };
-    let Some(rows) = rows().map_err(unread)? else {
+    let Some(mut rows) = rows().map_err(unread)? else {
         return Err(Unavailable(
             "OpenCode's database has no session with its id".into(),
         ));
     };
-    let cut = rows.len() == OPENCODE_ROWS;
+    let cut = rows.len() > OPENCODE_ROWS;
+    rows.truncate(OPENCODE_ROWS);
     let mut messages = Vec::new();
     for (kind, data, parts) in rows.iter().rev() {
         let data: Value = serde_json::from_str(data).unwrap_or_default();
@@ -361,8 +416,9 @@ fn opencode(database: &Path, id: &str) -> Found {
             say(&mut messages, "user", text(&data["text"], &[]));
             continue;
         }
-        let parts: Value = serde_json::from_str(parts).unwrap_or_default();
-        let said = [text(&parts, &["text"]), text(&data["content"], &["text"])];
+        let parts: Vec<Option<String>> = serde_json::from_str(parts).unwrap_or_default();
+        let parts: Vec<String> = parts.into_iter().flatten().collect();
+        let said = [parts.join("\n"), text(&data["content"], &["text"])];
         say(
             &mut messages,
             "assistant",
@@ -413,12 +469,8 @@ mod tests {
                 "agy" => "herdr:antigravity_cli".to_owned(),
                 agent => format!("herdr:{agent}"),
             };
-            read(
-                &self.roots,
-                agent,
-                Some(&session(&source, kind, value)),
-                60_000,
-            )
+            let reported = session(&source, kind, value);
+            read(&self.roots, agent, Some(&reported), 60_000)
         }
 
         fn said(&self, agent: &str, kind: &str, value: &str) -> Vec<(&'static str, String)> {
@@ -736,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_messages_are_kept_within_the_limit_and_the_oldest_kept_loses_its_start() {
+    fn the_agents_last_message_is_kept_first_then_the_newest_within_the_limit() {
         let rig = rig();
         write(
             &rig.claude_file("-src-acme", ID),
@@ -747,48 +799,139 @@ mod tests {
             ],
         );
         let reported = session("herdr:claude", "id", ID);
-        let within = |max| read(&rig.roots, "claude", Some(&reported), max).unwrap();
-        let texts = |transcript: &Transcript| -> Vec<String> {
-            let messages = transcript.messages.iter();
-            messages.map(|message| message.text.clone()).collect()
+        let within = |max| {
+            let read = read(&rig.roots, "claude", Some(&reported), max).unwrap();
+            let texts: Vec<String> = read.messages.into_iter().map(|m| m.text).collect();
+            (texts.join("|"), read.truncated)
         };
-        let all = within(34);
-        assert_eq!((all.messages.len(), all.truncated), (3, false));
-        let cut = within(12);
         assert_eq!(
-            (texts(&cut), cut.truncated),
-            (vec!["answer".into(), "thanks".into()], true)
+            within(34),
+            ("first question|ünïcödé answer|thanks".into(), false)
         );
-        let exact = within(6);
+        assert_eq!(within(26), ("estion|ünïcödé answer|thanks".into(), true));
+        assert_eq!(within(20), ("ünïcödé answer|thanks".into(), true));
+        assert_eq!(within(17), ("ünïcödé answer|nks".into(), true));
         assert_eq!(
-            (texts(&exact), exact.truncated),
-            (vec!["thanks".to_owned()], true)
+            within(6),
+            ("answer".into(), true),
+            "a later message does not crowd it out"
         );
+    }
+
+    #[test]
+    fn a_session_with_nothing_said_in_it_is_no_transcript() {
+        let rig = rig();
+        let tool_use = json!([{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]);
+        write(
+            &rig.claude_file("-src-acme", ID),
+            &[claude_line("assistant", tool_use)],
+        );
+        assert!(
+            rig.why("claude", "id", ID)
+                .contains("nothing the user or the agent said")
+        );
+        fs::write(rig.claude_file("-src-acme", ID), "not json\n").unwrap();
+        assert!(
+            rig.why("claude", "id", ID)
+                .contains("nothing the user or the agent said")
+        );
+    }
+
+    #[test]
+    fn a_file_named_for_the_session_that_holds_another_or_is_no_plain_file_is_not_read() {
+        let rig = rig();
+        let mut line = claude_line("assistant", json!("private"));
+        line["sessionId"] = OTHER.into();
+        let anothers = rig.claude_file("-src-other", OTHER);
+        write(&anothers, &[line]);
+        let named = rig.claude_file("-src-acme", ID);
+        fs::create_dir_all(named.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&anothers, &named).unwrap();
+        assert!(rig.why("claude", "id", ID).contains("no session file"));
+        fs::remove_file(&named).unwrap();
+        fs::copy(&anothers, &named).unwrap();
+        let why = rig.why("claude", "id", ID);
+        assert!(why.contains("nothing the user or the agent said"), "{why}");
+
+        let pipe = rig.dir.path().join("pipe.jsonl");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let why = rig.why("pi", "path", pipe.to_str().unwrap());
+        assert!(why.contains("not kept in a plain file"), "{why}");
+    }
+
+    #[test]
+    fn a_codex_thread_kept_in_more_than_one_rollout_or_a_compressed_one_is_not_read() {
+        let rig = rig();
+        let day = rig.roots.codex.join("sessions/2026/12/01");
+        let said = json!({"type": "response_item", "payload": {"type": "message",
+            "role": "assistant", "content": [{"type": "output_text", "text": "Reverted."}]}});
+        let reverted = day.join(format!("rollout-2026-12-01T17-00-00-{ID}_{OTHER}.jsonl"));
+        write(&reverted, std::slice::from_ref(&said));
+        assert_eq!(
+            rig.said("codex", "id", ID),
+            pairs(&[("assistant", "Reverted.")])
+        );
+        assert!(rig.why("codex", "id", OTHER).contains("no session file"));
+        assert_eq!(
+            read_rollout(&rig.roots, &reverted, 100).unwrap().messages[0].text,
+            "Reverted."
+        );
+        let elsewhere = rig.dir.path().join(reverted.file_name().unwrap());
+        fs::copy(&reverted, &elsewhere).unwrap();
+        for not_a_rollout in [&elsewhere, &day.join("notes.jsonl")] {
+            let why = read_rollout(&rig.roots, not_a_rollout, 100).unwrap_err().0;
+            assert!(why.contains("not a Codex rollout"), "{why}");
+        }
+
+        write(
+            &day.join(format!("rollout-2026-12-01T16-03-43-{ID}.jsonl")),
+            &[said],
+        );
+        assert!(rig.why("codex", "id", ID).contains("more than one"));
+        fs::remove_file(&reverted).unwrap();
+        let plain = day.join(format!("rollout-2026-12-01T16-03-43-{ID}.jsonl"));
+        fs::rename(&plain, plain.with_extension("jsonl.zst")).unwrap();
+        assert!(rig.why("codex", "id", ID).contains("compressed"));
     }
 
     #[test]
     fn a_long_session_is_read_from_its_end() {
         let rig = rig();
-        let filler = "x".repeat(usize::try_from(TAIL_BYTES).unwrap());
-        write(
-            &rig.claude_file("-src-acme", ID),
-            &[
-                claude_line("user", json!("long ago")),
-                claude_line("user", json!([{"type": "tool_result", "content": filler}])),
-                claude_line("assistant", json!("Done at last.")),
-            ],
-        );
-        let read = rig.read("claude", "id", ID).unwrap();
+        let last = claude_line("assistant", json!("Done at last."));
+        let in_reach = claude_line("user", json!("just in reach"));
+        let filler = |before_it: &[&Value]| {
+            let line = |line: &&Value| line.to_string().len() + 1;
+            let rest: usize = before_it.iter().map(line).sum::<usize>() + line(&&last);
+            json!("x".repeat(usize::try_from(TAIL_BYTES).unwrap() - rest - "\"\"\n".len()))
+        };
+        let read = |lines: &[Value]| {
+            write(&rig.claude_file("-src-acme", ID), lines);
+            let read = rig.read("claude", "id", ID).unwrap();
+            assert!(
+                read.truncated,
+                "the start was not read: older messages may be missing"
+            );
+            let said: Vec<String> = read.messages.into_iter().map(|m| m.text).collect();
+            said.join("|")
+        };
+        let long_ago = claude_line("user", json!("long ago"));
         assert_eq!(
-            read.messages,
-            [Message {
-                role: "assistant",
-                text: "Done at last.".into()
-            }]
+            read(&[long_ago, filler(&[]), last.clone()]),
+            "Done at last."
         );
-        assert!(
-            read.truncated,
-            "the start was not read, so older messages may be missing"
+        let starts_where_the_read_does = [
+            json!("old"),
+            in_reach.clone(),
+            filler(&[&in_reach]),
+            last.clone(),
+        ];
+        assert_eq!(
+            read(&starts_where_the_read_does),
+            "just in reach|Done at last."
         );
     }
 }

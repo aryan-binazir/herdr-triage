@@ -261,22 +261,24 @@ missing that you turned the server off.
 - **Reading with `source: "transcript"`** answers instead with `messages`: what the user and the
   agent said, newest last, each a `role` (`user` or `assistant`) and its `text`, read from the
   session file the agent's own program keeps. Tool calls, their results and reasoning are left
-  out. It needs no pane, so it also reads a closed thread. `max_chars` bounds it as it bounds the
-  screen: messages are kept from the newest back and the oldest one kept loses its start, with
-  `truncated` set when anything older was left out (`lines` is not used). A blocked thread's
+  out. It needs no pane, so it also reads a closed thread. `max_chars` bounds the messages' text as it bounds the
+  screen's: the agent's last message is given room first, then the rest from the newest back,
+  and a message that does not fit whole loses its start. `truncated` is set when anything was
+  left out (`lines` is not used). A blocked thread's
   answer carries a `next` pointing back at the screen. Only the session Herdr reported for the
   agent is read, and only from the one file that carries its id:
 
   | Agent | Read from |
   | --- | --- |
   | Claude Code | `projects/*/<id>.jsonl` under `$CLAUDE_CONFIG_DIR` or `~/.claude` |
-  | Codex | `sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl` under `$CODEX_HOME` or `~/.codex` |
-  | Pi | `sessions/*/<time>_<id>.jsonl` under `$PI_CODING_AGENT_DIR` or `~/.pi/agent`, or the session file Herdr names, along the branch the conversation ended on |
+  | Codex | `sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl` under `$CODEX_HOME` or `~/.codex`, while it is the thread's only rollout and not yet compressed (`.zst`) |
+  | Pi | `sessions/*/<time>_<id>.jsonl` under `$PI_CODING_AGENT_DIR` or `~/.pi/agent`, or the session file Herdr names, along the branch last written to |
   | OpenCode | its `session_message` and `session_part` rows in `opencode/opencode.db` under `$XDG_DATA_HOME` or `~/.local/share` |
 
   Anything else is refused with `transcript_unavailable` and a message saying to read the
   screen: an agent that has reported no session, no file or more than one for its id, a file
-  that cannot be read, and Antigravity, whose conversations are in a form the server does not
+  that cannot be read or is not a plain file, a session with nothing said in it yet, and
+  Antigravity, whose conversations are in a form the server does not
   read. Nothing is guessed at. A session file is read from its last 16 MB, and an OpenCode
   session from its last 500 messages. The server looks under its own environment's
   directories, so an agent started with another `CLAUDE_CONFIG_DIR` or `CODEX_HOME` than the
@@ -389,9 +391,9 @@ changes:
 - `herdr_read` with `source: "transcript"` reads Claude Code and Codex only, and only on this
   machine. The app reports no session, so the server finds it as the list does: Claude Code's
   from the `sessions/<pid>.json` its process writes, Codex's from the one rollout file its
-  process holds open (so only when run with `--no-daemon`; this takes `lsof`). Pi, OpenCode,
-  an agent on another machine and a thread whose pane the list closed are
-  `transcript_unavailable`.
+  process holds open (so only when run with `--no-daemon`; this takes `lsof`). Pi, OpenCode
+  and an agent on another machine are `transcript_unavailable`; a thread whose pane the list
+  closed is not listed here at all.
 - A message sent from inside a Herdr terminal arrives marked with the sender
   (`<hc from="t3">…</hc>`): that is the app's doing.
 - `mcp connect` writes the plugin's entry only; add `--app` to a client's entry by hand, as above.
