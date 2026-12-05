@@ -1900,7 +1900,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::mcp::tests::{Wire, until};
+    use crate::mcp::tests::{OFTEN, Wire, progress, until};
 
     const NOW_MS: i64 = 1_800_000_000_000;
 
@@ -4914,6 +4914,30 @@ exit 0
     fn alive(pid: &str) -> bool {
         let signalled = Command::new("kill").args(["-0", pid]).output().unwrap();
         signalled.status.success()
+    }
+
+    #[test]
+    fn a_send_the_app_is_slow_to_take_tells_its_progress_until_it_is_sent() {
+        let rig = rig();
+        three_agents(&rig);
+        rig.takes("t3");
+        let _slow = asleep(&rig, "hc send t3", "0.5");
+        let mut wire = Wire::telling_progress(rig.env(), OFTEN);
+        let message = json!({"thread": "t3", "message": "go"});
+        wire.call_tracked(1, "herdr_send", &message, &json!("send-1"));
+
+        let mut told = 0;
+        let sent = loop {
+            let heard = wire.hear();
+            if heard["id"] == 1 {
+                break heard;
+            }
+            told += 1;
+            assert_eq!(heard, progress(&json!("send-1"), told));
+        };
+        assert!(told >= 3, "told {told} times in half a second");
+        assert_eq!(sent["result"]["isError"], false, "{sent}");
+        assert_eq!(wire.hang_up(), [] as [Value; 0]);
     }
 
     #[test]
