@@ -98,6 +98,11 @@ async function core(a) {
   return JSON.parse(got.stdout);
 }
 
+async function busyInCore(a) {
+  const state = (await core(a)).status?.state;
+  return state === "working" || state === "blocked" ? state : null;
+}
+
 // The command that resumes an agent's conversation, or null when it has none: Claude Code writes
 // its session to sessions/<pid>.json, and Codex (run with --no-daemon) keeps its rollout file
 // open. Throws when it can't tell, so an agent is never closed for good on a failed read.
@@ -295,7 +300,9 @@ export class AgentList {
     if (stale.length) { for (const address of stale) delete choices[address]; saveHelperChoices(choices); }
   }
 
-  async carry(thread, steps, keepKeyboard = false) {
+  // `settling`: the steps park or close an agent that must not be busy. Core is asked once more
+  // right before the step that does it, after every wait: a turn can start during them.
+  async carry(thread, steps, keepKeyboard = false, settling = false) {
     const { address } = thread;
     const left = this.left;
     const earlier = this.flights.get(address);
@@ -305,6 +312,10 @@ export class AgentList {
       try {
         for (const [kind, ...step] of steps) {
           if (keepKeyboard && left === this.left) { this.holding = Date.now() + 600; this.glancing = false; }
+          if (settling && (kind === "close" || step[0] === "tab.settle")) {
+            const busy = await busyInCore(thread.agent);
+            if (busy) throw new Error(`can't settle a ${busy} agent`);
+          }
           if (kind === "run") run(...step);
           else if (kind === "close") this.closePane(thread, step[1]);
           else if (kind === "keep") this.keep(...step);
@@ -347,18 +358,17 @@ export class AgentList {
   async act(verb, thread, until) {
     const name = this.nameOf(thread);
     // A settle is refused while core has the agent busy, and whether it closes the pane turns
-    // on its session: both read as they are now. The agent may have moved on while they were.
+    // on its session: both read as they are now, and `carry` asks core again before it parks.
     const parks = verb === "settle" ? !settled(thread) : verb === "settle-open" || verb === "close";
     if (parks && !thread.closed && thread.status !== "working" && thread.status !== "blocked") {
-      // Core is asked last, after the slower session read, so its word is as fresh as it gets.
-      let resume = null, state;
+      let resume = null, busy;
       try {
-        if (verb === "settle") resume = await session(thread.agent);
-        state = (await core(thread.agent)).status?.state;
+        busy = await busyInCore(thread.agent);
+        if (!busy && verb === "settle") resume = await session(thread.agent);
       } catch (error) { return notify({ title: `can't read ${name}'s session: ${error?.message ?? error}`, level: "warning", timeout: 6000 }); }
       const fresh = this.threads().find(other => other.address === thread.address);
       if (!fresh) return;
-      thread = { ...fresh, resume, ...(state === "working" || state === "blocked" ? { status: state } : {}) };
+      thread = { ...fresh, resume, ...(busy ? { status: busy } : {}) };
     }
     const now = Date.now();
     // While the cursor shows another thread, the person is still on the one they came from.
@@ -379,7 +389,7 @@ export class AgentList {
       this.parked = { address: thread.address, until: now + 3000 };
     }
     const left = this.left;
-    this.carry(thread, steps, verb !== "open").then(failed => {
+    this.carry(thread, steps, verb !== "open", parks && !thread.closed).then(failed => {
       if (failed && undo && this.undo === undo) this.undo = prior;
       if (failed && verb === "open" && left === this.left && !this.glanced) this.glanced = glanced;
       if (!failed && verb === "close") notify({ title: `Closed ${name} for good`, body: "It had no session to resume.", timeout: 6000 });
