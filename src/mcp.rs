@@ -486,8 +486,8 @@ enum Out {
     Began(Value, JoinHandle<Ran>),
     /// The call with this id has its result and its thread is about to end.
     Ended(Value),
-    /// The call with this id asked for progress under this token.
-    Tracked(Value, Value, Arc<Flight>),
+    /// The call with this id, read at this time, asked for progress under this token.
+    Tracked(Value, Value, Arc<Flight>, Instant),
 }
 
 /// A call being told it is still running: `progress` counts the times it was told.
@@ -524,6 +524,10 @@ fn write(
         let now = Instant::now();
         tracked.retain(|_, told| !told.flight.stop.load(Ordering::Relaxed));
         for told in tracked.values_mut().filter(|told| told.next <= now) {
+            // Writing to the one before it may have taken long enough for this one to be stopped.
+            if told.flight.stop.load(Ordering::Relaxed) {
+                continue;
+            }
             told.times += 1;
             told.next = now + every;
             say(json!({"jsonrpc": "2.0", "method": "notifications/progress",
@@ -531,7 +535,7 @@ fn write(
         }
         let out = match tracked.values().map(|told| told.next).min() {
             None => said.recv().ok(),
-            Some(next) => match said.recv_timeout(next.saturating_duration_since(now)) {
+            Some(next) => match said.recv_timeout(next.saturating_duration_since(Instant::now())) {
                 Ok(out) => Some(out),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => None,
@@ -543,8 +547,8 @@ fn write(
                 say(reply);
                 continue;
             }
-            Out::Tracked(id, token, flight) => {
-                let (times, next) = (0, Instant::now() + every);
+            Out::Tracked(id, token, flight, read) => {
+                let (times, next) = (0, read + every);
                 tracked.insert(
                     id.to_string(),
                     Told {
@@ -682,9 +686,10 @@ fn serve_telling(
                     continue;
                 };
                 let token = &request["params"]["_meta"]["progressToken"];
-                if token.is_string() || token.is_i64() || token.is_u64() {
-                    let tracked = Out::Tracked(id.clone(), token.clone(), Arc::clone(&flight));
-                    drop(out.send(tracked));
+                let whole = |number: f64| number.fract() == 0.0;
+                if token.is_string() || token.as_f64().is_some_and(whole) {
+                    let (id, token, flight) = (id.clone(), token.clone(), Arc::clone(&flight));
+                    drop(out.send(Out::Tracked(id, token, flight, Instant::now())));
                 }
                 let server = Arc::clone(&server);
                 let work: Work = Box::new(move || {
@@ -1022,7 +1027,7 @@ mod tests {
         let message = json!({"thread": "w1:p1", "message": "go"});
         wire.call_tracked(1, "herdr_send", &message, &json!("first"));
         until("the first reach Herdr", || rig.fake.holding() == 1);
-        wire.call_tracked(2, "herdr_send", &message, &json!(7));
+        wire.call_tracked(2, "herdr_send", &message, &json!(7.0));
 
         let mut told = BTreeMap::<String, Vec<u64>>::new();
         while told.len() < 2 || told.values().any(|times| times.len() < 3) {
@@ -1038,7 +1043,7 @@ mod tests {
         }
         assert_eq!(
             told.keys().collect::<Vec<_>>(),
-            [r#""first""#, "7"],
+            [r#""first""#, "7.0"],
             "the one still waiting its turn is told too"
         );
         rig.fake.release();
@@ -1098,6 +1103,107 @@ mod tests {
         // One may have been on its way as the client hung up.
         assert!(last.iter().filter(told_after).count() <= 1, "{last:?}");
         assert_eq!(last.last().unwrap()["id"], 1, "{last:?}");
+    }
+
+    /// Takes what the server writes, holding the server up at each line until let go; once
+    /// nobody is left to let it go, it is held up no more.
+    struct SlowToTake {
+        taken: Arc<Mutex<Vec<u8>>>,
+        holding: mpsc::Sender<()>,
+        let_go: mpsc::Receiver<()>,
+    }
+
+    impl Write for SlowToTake {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            held(&self.taken).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let _ = self.holding.send(());
+            let _ = self.let_go.recv();
+            Ok(())
+        }
+    }
+
+    /// Two waits due their progress at once, the client slow to take the first's: what the
+    /// server wrote in all when `stopped` happens before the client takes it.
+    fn told_when_the_second_is_stopped_meanwhile(
+        stopped: impl FnOnce(&mut io::PipeWriter, &FakeHerdr),
+    ) -> Vec<Value> {
+        let rig = rig(
+            vec![
+                resumable("w1:p1", "working", 3),
+                resumable("w1:p2", "working", 4),
+            ],
+            None,
+        );
+        rig.fake.hold("agent.wait");
+        let (requests, mut say) = io::pipe().unwrap();
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let ((holding, held_up), (let_go, released)) = (mpsc::channel(), mpsc::channel());
+        let output = SlowToTake {
+            taken: Arc::clone(&taken),
+            holding,
+            let_go: released,
+        };
+        let env = rig.server.env;
+        let every = OFTEN * 5;
+        let serve = move || serve_telling(env, BufReader::new(requests), output, every);
+        let served = thread::spawn(serve);
+        for (id, pane) in [(1, "w1:p1"), (2, "w1:p2")] {
+            let wait = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+                "name": "herdr_wait", "arguments": {"thread": pane},
+                "_meta": {"progressToken": id}}});
+            writeln!(say, "{wait}").unwrap();
+        }
+        writeln!(say, r#"{{"jsonrpc":"2.0","id":0,"method":"ping"}}"#).unwrap();
+        held_up.recv_timeout(PROMPTLY).expect("the ping answered");
+        until("the waits reach Herdr", || rig.fake.holding() == 2);
+        thread::sleep(every * 2);
+        let_go.send(()).unwrap();
+        held_up.recv_timeout(PROMPTLY).expect("progress in time");
+        stopped(&mut say, &rig.fake);
+        drop(let_go);
+        rig.fake.release();
+        drop(say);
+        served.join().unwrap().unwrap();
+        let taken = String::from_utf8(held(&taken).clone()).unwrap();
+        let said = taken.lines().skip(1);
+        said.map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_call_cancelled_while_another_is_told_its_progress_is_told_none() {
+        let told = told_when_the_second_is_stopped_meanwhile(|say, _| {
+            let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                                "params": {"requestId": 2}});
+            writeln!(say, "{cancel}").unwrap();
+            thread::sleep(Duration::from_millis(300));
+        });
+        assert_eq!(told[0], progress(&json!(1), 1), "{told:?}");
+        let of_the_second = |said: &&Value| said["params"]["progressToken"] == 2 || said["id"] == 2;
+        assert_eq!(told.iter().find(of_the_second), None, "{told:?}");
+    }
+
+    #[test]
+    fn a_call_left_while_another_is_told_its_progress_is_told_none() {
+        let told = told_when_the_second_is_stopped_meanwhile(|say, fake| {
+            // An empty line is read and skipped; closing the requests is what the server sees.
+            let closed = mem::replace(say, io::pipe().unwrap().1);
+            drop(closed);
+            for _ in 0..2 {
+                assert!(fake.held_is_dropped(Duration::from_secs(1)));
+            }
+        });
+        assert_eq!(told[0], progress(&json!(1), 1), "{told:?}");
+        let cancelled = |reply: &Value| content(reply)["error"]["code"] == "cancelled";
+        assert_eq!(
+            (told.len(), told[1..].iter().all(cancelled)),
+            (3, true),
+            "{told:?}"
+        );
     }
 
     #[test]

@@ -287,8 +287,9 @@ missing that you turned the server off.
   is no `total` and no `message`, because the notifications say only that the server is alive,
   not how far along the call is. None follows the call's answer, none is sent for a call the
   client cancelled, and none once the client has closed its end. A client that resets its
-  timeout on progress no longer gives up on a long launch; one that does not still needs a
-  longer timeout, as `tool_timeout_sec` gives Codex.
+  timeout on progress no longer gives up on a long launch for want of hearing from it; one that
+  does not, or that also caps a call's whole time, still needs a longer timeout, as
+  `tool_timeout_sec` gives Codex.
 - **Interrupting** presses the key each agent documents for stopping a turn: Escape for Claude
   Code, Codex, Pi and Antigravity, and Escape twice for OpenCode, which arms on the first. It
   waits up to ten seconds and says whether the agent stopped (`interrupted`). What the turn was
