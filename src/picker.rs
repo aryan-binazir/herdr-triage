@@ -351,11 +351,7 @@ impl Picker {
             } else {
                 bound(
                     "s",
-                    if row.settle_pending {
-                        "cancel settle"
-                    } else {
-                        "settle"
-                    },
+                    "settle",
                     if row.can_close_for_good() {
                         Press::Ask(Ask::Close)
                     } else {

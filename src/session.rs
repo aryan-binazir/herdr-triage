@@ -235,10 +235,7 @@ impl Session {
         self.carry_out(|state, observed, now| {
             let key = current_key(observed, key);
             let agent = observed.iter().find(|agent| agent.key == key);
-            let after = match (action, state.apply(key, agent, action, now)?) {
-                (Action::Ensure(triage::Want::Unsettled), After::SettleCalledOff) => After::Nothing,
-                (_, after) => after,
-            };
+            let after = state.apply(key, agent, action, now)?;
             state.mark_left_if_elsewhere(key, observed);
             Ok((key.to_owned(), after))
         })
@@ -298,12 +295,6 @@ impl Session {
         let outcome = match after {
             Err(Refusal(refusal)) => Ok(Outcome::Refused(refusal)),
             Ok((key, After::Nothing)) => Ok(done(key, None)),
-            Ok((key, After::SettleQueued)) => {
-                Ok(done(key, Some("settles when its turn ends".into())))
-            }
-            Ok((key, After::SettleCalledOff)) => {
-                Ok(done(key, Some("won't settle when its turn ends".into())))
-            }
             Ok((key, After::ClosePane(close))) => {
                 self.close_session(&close).map(|notice| done(key, notice))
             }
@@ -1751,15 +1742,8 @@ mod tests {
             fake.agents.lock().unwrap()[0]["agent_status"] = json!(status);
             let (mut session, _) = connect(&fake);
             let settled = session.act(key, Action::ToggleSettle).unwrap();
-            assert_eq!(
-                matches!(settled, Outcome::Refused(_)),
-                status == "blocked",
-                "a working agent settles when its turn ends"
-            );
+            assert!(matches!(settled, Outcome::Refused(_)), "{status}");
             assert!(fake.take("pane.close").is_empty());
-            if status == "working" {
-                session.act(key, Action::ToggleSettle).unwrap();
-            }
             assert_eq!(
                 session.act(key, Action::Snooze(NOW + 3600)).unwrap(),
                 done(key)
@@ -1932,7 +1916,7 @@ mod tests {
     }
 
     #[test]
-    fn settling_a_working_agent_closes_its_pane_once_its_turn_ends() {
+    fn settling_a_working_agent_is_refused_and_its_pane_stays_once_its_turn_ends() {
         let fake = FakeHerdr::start(vec![
             resumable_agent("w1:p1", "working", 3),
             resumable_agent("w1:p2", "idle", 4),
@@ -1940,22 +1924,15 @@ mod tests {
         let (mut session, _) = connect(&fake);
         assert_eq!(
             session.act(KEY, Action::ToggleSettle).unwrap(),
-            Outcome::Done {
-                key: KEY.into(),
-                notice: Some("settles when its turn ends".into()),
-                wake_failed: None,
-            }
+            Outcome::Refused("can't settle a working agent".into())
         );
-        assert!(fake.take("pane.close").is_empty());
-        session.sync().unwrap();
-        assert!(fake.take("pane.close").is_empty());
         {
             let mut agents = fake.agents.lock().unwrap();
             agents[0]["agent_status"] = json!("done");
             agents[0]["state_change_seq"] = json!(5);
         }
         session.sync().unwrap();
-        assert_eq!(fake.take("pane.close"), [json!({"pane_id": "w1:p1"})]);
+        assert!(fake.take("pane.close").is_empty());
         let view = session.view().unwrap();
         let row = &view
             .items
@@ -1963,31 +1940,7 @@ mod tests {
             .find(|item| item.row.key == KEY)
             .unwrap()
             .row;
-        assert_eq!(row.status_text(NOW), "settled · closed");
-    }
-
-    #[test]
-    fn asking_for_a_waiting_settle_to_be_unsettled_calls_it_off_without_a_notice() {
-        let fake = FakeHerdr::start(vec![
-            resumable_agent("w1:p1", "working", 3),
-            resumable_agent("w1:p2", "idle", 4),
-        ]);
-        let (mut session, _) = connect(&fake);
-        session.act(KEY, Action::ToggleSettle).unwrap();
-        assert_eq!(
-            session
-                .act(KEY, Action::Ensure(triage::Want::Unsettled))
-                .unwrap(),
-            done(KEY)
-        );
-        let view = session.view().unwrap();
-        let row = &view
-            .items
-            .iter()
-            .find(|item| item.row.key == KEY)
-            .unwrap()
-            .row;
-        assert!(!row.settle_pending);
+        assert_eq!(row.park, None);
     }
 
     #[test]
@@ -2116,17 +2069,20 @@ mod tests {
     }
 
     #[test]
-    fn settles_landing_together_open_one_tab_for_the_workspace_they_empty() {
+    fn snooze_closes_landing_together_open_one_tab_for_the_workspace_they_empty() {
+        let mut elsewhere = resumable_agent("w2:p1", "idle", 5);
+        elsewhere["focused"] = json!(true);
         let fake = FakeHerdr::start(vec![
             resumable_agent("w1:p1", "working", 3),
             resumable_agent("w1:p2", "working", 4),
+            elsewhere,
         ]);
         let (mut session, _) = connect(&fake);
-        session.act(KEY, Action::ToggleSettle).unwrap();
+        session.act(KEY, Action::Snooze(NOW + 3600)).unwrap();
         session
-            .act("session:claude:id:id-w1:p2", Action::ToggleSettle)
+            .act("session:claude:id:id-w1:p2", Action::Snooze(NOW + 3600))
             .unwrap();
-        for agent in fake.agents.lock().unwrap().iter_mut() {
+        for agent in fake.agents.lock().unwrap().iter_mut().take(2) {
             agent["agent_status"] = json!("idle");
             agent["state_change_seq"] = json!(9);
         }
@@ -2168,19 +2124,18 @@ mod tests {
     }
 
     #[test]
-    fn a_landed_settle_closes_its_pane_even_when_publishing_fails() {
-        let fake = FakeHerdr::start(vec![
-            resumable_agent("w1:p1", "working", 3),
-            resumable_agent("w1:p2", "idle", 4),
-        ]);
+    fn a_landed_snooze_close_closes_its_pane_even_when_publishing_fails() {
+        let mut elsewhere = resumable_agent("w1:p2", "idle", 4);
+        elsewhere["focused"] = json!(true);
+        let fake = FakeHerdr::start(vec![resumable_agent("w1:p1", "working", 3), elsewhere]);
         let (mut session, _) = connect(&fake);
-        session.act(KEY, Action::ToggleSettle).unwrap();
+        session.act(KEY, Action::Snooze(NOW + 3600)).unwrap();
         {
             let mut agents = fake.agents.lock().unwrap();
             agents[0]["agent_status"] = json!("idle");
             agents[0]["state_change_seq"] = json!(9);
         }
-        fake.fail("pane.report_metadata");
+        fake.fail("agent.view.set");
         assert!(session.sync().is_err());
         fake.stop_failing();
         assert_eq!(fake.take("pane.close"), [json!({"pane_id": "w1:p1"})]);
@@ -2246,13 +2201,12 @@ mod tests {
     }
 
     #[test]
-    fn a_settled_agent_whose_pane_will_not_close_says_so() {
-        let fake = FakeHerdr::start(vec![
-            resumable_agent("w1:p1", "working", 3),
-            resumable_agent("w1:p2", "idle", 4),
-        ]);
+    fn a_snoozed_agent_whose_pane_will_not_close_says_so() {
+        let mut elsewhere = resumable_agent("w1:p2", "idle", 4);
+        elsewhere["focused"] = json!(true);
+        let fake = FakeHerdr::start(vec![resumable_agent("w1:p1", "working", 3), elsewhere]);
         let (mut session, _) = connect(&fake);
-        session.act(KEY, Action::ToggleSettle).unwrap();
+        session.act(KEY, Action::Snooze(NOW + 3600)).unwrap();
         {
             let mut agents = fake.agents.lock().unwrap();
             agents[0]["agent_status"] = json!("idle");
@@ -2385,7 +2339,6 @@ mod tests {
             changed_at: None,
             seq_changed_at: None,
             status: triage::Status::Idle,
-            settle_pending: false,
             close_pending: false,
             title: None,
             launched_by: None,

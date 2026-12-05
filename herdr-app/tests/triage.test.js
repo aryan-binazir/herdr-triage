@@ -7,7 +7,7 @@ const NOW = new Date(2026, 0, 5, 12, 0).getTime();
 const HOUR = 3600000;
 const thread = (address, more = {}) => ({
   address, tab: `tab-${address}`, pane: `pane-${address}`, status: "idle", pinned: false, settled: false, until: null,
-  unread: 0, queued: false, seen: null, at: null, changed: 0, turn: 3, resume: null, ...more,
+  unread: 0, seen: null, at: null, changed: 0, turn: 3, resume: null, ...more,
 });
 const addresses = list => list.map(t => t.address);
 
@@ -66,42 +66,36 @@ test("a thread shows as blocked or working first, then woke, unread, done, idle"
   assert.equal(shown({}), "idle");
 });
 
-test("the second line names the park, counts a snooze down and says a settle is queued", () => {
+test("the second line names the park, and counts a snooze down", () => {
   const said = more => words(thread("t1", more), NOW);
   assert.deepEqual(said({ settled: true, changed: NOW - 1000 }), { word: "settled", aside: "<1m" });
   assert.deepEqual(said({ settled: true, until: NOW + 45 * 60000 }), { word: "snoozed", aside: "45m" });
   assert.deepEqual(said({ settled: true, until: NOW + 45 * 60000 + 1000 }), { word: "snoozed", aside: "46m" });
   assert.deepEqual(said({ settled: true, until: NOW + 26 * HOUR }), { word: "snoozed", aside: "1d" });
-  assert.deepEqual(said({ status: "working", queued: true, changed: NOW - 3 * 60000 }),
-    { word: "working · settles when done", aside: "3m" });
+  assert.deepEqual(said({ status: "working", changed: NOW - 3 * 60000 }), { word: "working", aside: "3m" });
   assert.deepEqual(said({ status: "done", unread: 1, changed: NOW - 2 * HOUR }), { word: "unread", aside: "2h" });
 });
 
 test("settling an agent with no session to resume asks; kept open, it is read, unpinned and its tab put away", () => {
   assert.deepEqual(plan("settle", thread("t1"), NOW), { steps: [], ask: "close" });
-  assert.deepEqual(steps("settle-open"), [label("triage.until=", "triage.unread=", "triage.settle="), settle]);
+  assert.deepEqual(steps("settle-open"), [label("triage.until=", "triage.unread="), settle]);
   assert.deepEqual(steps("close"), [["close", "t1", { pane: "pane-t1", tab: "tab-t1", space: undefined, kept: null }]], "closed for good: nothing kept");
   assert.equal(refused("close", { status: "working" }), "can't close a working agent");
   assert.deepEqual(steps("settle-open", { status: "done", pinned: true, unread: 1 }),
-    [unpin, label("triage.until=", "triage.unread=", "triage.settle=", "herdr.seen=3"), settle]);
+    [unpin, label("triage.until=", "triage.unread=", "herdr.seen=3"), settle]);
 });
 
-test("settling a working agent waits for its turn to end, and s again calls it off", () => {
-  assert.deepEqual(steps("settle", { status: "working" }), [label("triage.settle=1")]);
-  assert.deepEqual(steps("settle", { status: "working", queued: true }), [label("triage.settle=")]);
-  assert.deepEqual(steps("settle", { status: "working", settled: true, until: NOW + HOUR }), [label("triage.settle=1")],
-    "a snoozed agent mid-turn is settled when the turn ends too");
-  const turn = more => upkeep(thread("t1", { queued: true, ...more }), NOW, {});
-  assert.deepEqual(turn({ status: "done", resume: ["claude", "--resume", "s1"] }).steps,
-    [["close", "t1", { pane: "pane-t1", tab: "tab-t1", space: undefined, kept: { settled: true, until: null, at: null, unread: 0, pinned: false } }]],
-    "one with a session to resume closes when its turn ends");
-  assert.equal(turn({ status: "done", resume: undefined }), null, "it waits until its session is looked up");
-  assert.deepEqual(turn({ status: "idle", until: NOW + HOUR }).steps,
-    [label("triage.until=", "triage.unread=", "triage.settle="), settle], "the queued settle takes the snooze's place");
-  assert.equal(turn({ status: "working" }), null);
-  assert.deepEqual(turn({ status: "done", pinned: true }).steps,
-    [unpin, label("triage.until=", "triage.unread=", "triage.settle=", "herdr.seen=3"), settle]);
-  assert.deepEqual(turn({ status: "blocked" }).steps, [label("triage.settle=")]);
+test("settling a working agent is refused, and its turn ending settles nothing", () => {
+  assert.equal(refused("settle", { status: "working" }), "can't settle a working agent");
+  assert.equal(refused("settle", { status: "working", resume: ["claude", "--resume", "s1"] }), "can't settle a working agent");
+  assert.equal(refused("settle-open", { status: "working" }), "can't settle a working agent");
+  assert.equal(refused("settle", { status: "working", settled: true, until: NOW + HOUR }), "can't settle a working agent",
+    "a snoozed agent mid-turn too");
+  assert.deepEqual(steps("settle", { status: "working" }), []);
+  assert.equal(upkeep(thread("t1", { status: "done", resume: ["claude", "--resume", "s1"] }), NOW, {}), null);
+  for (const status of ["working", "blocked"]) {
+    assert.deepEqual(steps("settle", { status, settled: true }), [unsettle], `a settled ${status} one can still be brought back`);
+  }
 });
 
 test("settle and unread are refused while an agent is busy, in the plugin's words", () => {
@@ -115,19 +109,19 @@ test("settle and unread are refused while an agent is busy, in the plugin's word
 test("s takes a settle back, and turns a snooze into a settle", () => {
   assert.deepEqual(steps("settle", { settled: true }), [unsettle]);
   assert.deepEqual(steps("settle-open", { settled: true, until: NOW + HOUR }),
-    [label("triage.until=", "triage.unread=", "triage.settle=")]);
+    [label("triage.until=", "triage.unread=")]);
   assert.deepEqual(plan("settle", thread("t1", { settled: true, until: NOW + HOUR }), NOW), { steps: [], ask: "close" });
 });
 
 test("snooze puts the tab away until a time, in any state, and z on a snoozed thread wakes it", () => {
   assert.deepEqual(steps("snooze", { status: "blocked" }, NOW + HOUR),
-    [settle, label(`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=", "triage.settle=")]);
+    [settle, label(`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=")]);
   assert.deepEqual(steps("snooze", { settled: true }, NOW + HOUR),
-    [label(`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=", "triage.settle=")]);
+    [label(`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=")]);
   assert.deepEqual(steps("snooze", { settled: true, until: NOW + HOUR }), [unsettle, label("triage.until=")]);
   assert.deepEqual(steps("snooze", {}), []);
   assert.deepEqual(steps("snooze", { status: "done" }, NOW + HOUR),
-    [settle, label(`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=", "triage.settle=", "herdr.seen=3")], "a snooze reads it");
+    [settle, label(`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=", "herdr.seen=3")], "a snooze reads it");
 });
 
 test("a snoozed thread wakes early only when it blocks or you go to it", () => {
@@ -163,12 +157,10 @@ test("an agent that is asking is not left in a tab that was put away", () => {
   assert.equal(plan("settle", thread("t1", { status: "done" }), NOW, { held: true }).refused, "can't settle: another agent in this tab is blocked");
   assert.equal(plan("settle", thread("t1", { status: "done", resume: ["claude"] }), NOW, { held: true }).refused, undefined,
     "closing its pane leaves the tab to the other");
-  assert.equal(plan("settle", thread("t1", { status: "working" }), NOW, { held: true }).refused, "can't settle: another agent in this tab is blocked");
+  assert.equal(plan("settle", thread("t1", { status: "working" }), NOW, { held: true }).refused, "can't settle a working agent");
   assert.deepEqual(steps("settle", { settled: true }, undefined, undefined, true), [unsettle], "bringing one back is not held");
-  assert.equal(upkeep(thread("t1", { queued: true, status: "done" }), NOW, { held: true }), null, "a queued settle waits for it");
-  assert.deepEqual(upkeep(thread("t1", { queued: true, status: "blocked" }), NOW, { held: true }).steps, [label("triage.settle=")]);
   assert.deepEqual(steps("snooze", {}, NOW + HOUR, undefined, true),
-    [label(`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=", "triage.settle=")], "snoozed, its tab stays for the other");
+    [label(`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=")], "snoozed, its tab stays for the other");
 });
 
 test("a snooze that comes due brings the tab back marked woke, until you look at it", () => {
@@ -208,15 +200,12 @@ test("pin and settle exclude each other", () => {
     [["run", "terminal.pin", { terminal: "t1", pinned: true }], unsettle, label("triage.until=")]);
   assert.deepEqual(steps("pin", { pinned: true, settled: true }), [unsettle],
     "p on a parked thread brings it back pinned, also when it was pinned already");
-  assert.deepEqual(steps("pin", { status: "working", queued: true }),
-    [["run", "terminal.pin", { terminal: "t1", pinned: true }], label("triage.settle=")], "a pin calls a queued settle off");
 });
 
 test("going to a thread reads it and ends its snooze", () => {
   const focus = ["run", "pane.focus", { pane: "pane-t1" }];
   assert.deepEqual(steps("open"), [focus]);
   assert.deepEqual(steps("open", { unread: 1, until: NOW - 1 }), [label("triage.until=", "triage.unread="), focus]);
-  assert.deepEqual(steps("open", { status: "working", queued: true }), [focus], "a queued settle stays queued");
   assert.deepEqual(steps("open", { unread: 1 }, undefined, "t1"), [focus], "you never left it: still unread");
 });
 
@@ -296,8 +285,6 @@ test("undo puts back what the key changed, once, and leaves what has changed sin
   const first = undoOf("settle-open", { status: "done", seen: 0 });
   assert.deepEqual(restore(first, thread("t1", { settled: true, seen: 3 })), [label("herdr.seen=0"), unsettle],
     "a turn count of 0 is a mark like any other");
-  const queued = undoOf("settle", { status: "working" });
-  assert.deepEqual(restore(queued, thread("t1", { status: "working", queued: true })), [label("triage.settle=")]);
 });
 
 test("a tab stays out for an agent in it that is blocked, or at rest and unseen with no snooze running", () => {
@@ -322,9 +309,8 @@ test("settling an agent with a session to resume closes its pane and keeps the t
   const closing = kept => [["close", "t1", { pane: "pane-t1", tab: "tab-t1", space: "sp1", kept }]];
   const kept = { settled: true, until: null, at: null, unread: 0, pinned: false };
   assert.deepEqual(steps("settle", { status: "done", pinned: true, resume, space: "sp1" }), closing(kept));
-  assert.deepEqual(steps("settle", { status: "working", resume }), [label("triage.settle=1")], "working: when its turn ends");
   assert.deepEqual(steps("snooze", { resume }, NOW + HOUR),
-    [settle, label(`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=", "triage.settle=")], "a snooze puts the tab away, as before");
+    [settle, label(`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=")], "a snooze puts the tab away, as before");
   assert.deepEqual(upkeep(thread("t1", { until: NOW + HOUR, resume, status: "done" }), NOW, {})?.steps, [settle],
     "nor does upkeep close a snoozed agent");
 });
@@ -365,26 +351,21 @@ test("between the MCP server's commands, upkeep leaves the thread alone or takes
   });
   const asleep = { settled: true, until: NOW + HOUR, at: NOW - HOUR };
 
-  assert.deepEqual(between(asleep, [label("triage.until=", "triage.settle="), unsettle]), [null], "wake");
-  assert.deepEqual(between(asleep, [unsettle, label("triage.until=", "triage.settle=")]), [[settle]],
+  assert.deepEqual(between(asleep, [label("triage.until="), unsettle]), [null], "wake");
+  assert.deepEqual(between(asleep, [unsettle, label("triage.until=")]), [[settle]],
     "the other way round, a tab that is back and still snoozed is put away again");
 
   assert.deepEqual(between(asleep, [label("triage.until="), pin, unsettle]), [null, null], "pin");
-  assert.deepEqual(between({ ...asleep, queued: true, resume: ["agent"] }, [label("triage.until=", "triage.settle="), pin, unsettle]),
-    [null, null], "pin, a settle queued: called off before the list can land it");
   assert.deepEqual(between({ settled: true }, [pin, unsettle]), [null], "pin, settled");
 
   assert.deepEqual(between(asleep, [label("triage.unread=1", "triage.until="), unsettle]), [null], "mark unread");
-  assert.deepEqual(between({ ...asleep, queued: true, resume: ["agent"] }, [label("triage.unread=1", "triage.until=", "triage.settle="), unsettle]),
-    [null], "mark unread, a settle queued: called off in the same write");
   assert.deepEqual(between(asleep, [label("triage.unread=1"), unsettle, label("triage.until=")]), [null, [settle]],
     "in three steps, the tab is put away again before the snooze ends");
 
-  assert.deepEqual(between({ pinned: true, unread: 1, queued: true, resume: ["agent"] },
-    [label("triage.until=", "triage.unread=", "triage.settle="), unpin, settle]), [null, null], "settle");
-  assert.deepEqual(between({ settled: true, queued: true, status: "working" }, [label("triage.settle="), unsettle]), [null], "unsettle");
+  assert.deepEqual(between({ pinned: true, unread: 1, resume: ["agent"] },
+    [label("triage.until=", "triage.unread="), unpin, settle]), [null, null], "settle");
 
-  const later = [`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread=", "triage.settle="];
+  const later = [`triage.until=${NOW + HOUR}`, `triage.at=${NOW}`, "triage.unread="];
   const snoozing = more => ({ ...more, at: NOW });
   assert.deepEqual(between(snoozing({}), [label(...later), settle]), [[settle]],
     "snooze: the list would put the tab away, as the server does next");

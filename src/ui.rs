@@ -1471,14 +1471,13 @@ mod tests {
             NOW,
             &[
                 ("p1", "done and pinned", Status::Done),
-                ("p2", "settling", Status::Working),
+                ("p2", "working", Status::Working),
                 ("p3", "blocked", Status::Blocked),
                 ("p4", "closed", Status::Idle),
                 ("p5", "idle", Status::Idle),
             ],
         )
         .act("p1", Action::TogglePin)
-        .act("p2", Action::ToggleSettle)
         .act("p4", Action::ToggleUnread)
         .close("p4")
         .act("p4", Action::ToggleUnread);
@@ -1492,35 +1491,24 @@ mod tests {
                 (key('p'), Some("unpin"), applies("p1", Action::TogglePin)),
             ],
         );
-        let cancels = applies("p2", Action::ToggleSettle);
-        assert_keys(
-            &items,
-            "settling",
-            &[
-                (key('s'), Some("cancel settle"), cancels),
-                (
-                    key('u'),
-                    None,
-                    Pressed::Says("can't mark unread a working agent"),
-                ),
-            ],
-        );
-        assert_keys(
-            &items,
-            "blocked",
-            &[
-                (
-                    key('s'),
-                    None,
-                    Pressed::Says("can't settle a blocked agent"),
-                ),
-                (
-                    key('u'),
-                    None,
-                    Pressed::Says("can't mark unread a blocked agent"),
-                ),
-            ],
-        );
+        for (busy, settle, unread) in [
+            (
+                "working",
+                "can't settle a working agent",
+                "can't mark unread a working agent",
+            ),
+            (
+                "blocked",
+                "can't settle a blocked agent",
+                "can't mark unread a blocked agent",
+            ),
+        ] {
+            let refused = [
+                (key('s'), None, Pressed::Says(settle)),
+                (key('u'), None, Pressed::Says(unread)),
+            ];
+            assert_keys(&items, busy, &refused);
+        }
         assert_keys(
             &items,
             "closed",

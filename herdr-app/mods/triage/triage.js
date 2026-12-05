@@ -1,4 +1,4 @@
-// A thread: { address, space, tab, pane, status, turn, pinned, settled, until, at, unread, queued, seen, changed,
+// A thread: { address, space, tab, pane, status, turn, pinned, settled, until, at, unread, seen, changed,
 //   resume, closed }.
 //   settled: its tab is put away (the app's tab.settle). The app brings the tab back by
 //            itself when an agent in it finishes or blocks, or when it is shown. On a closed
@@ -6,13 +6,12 @@
 //   until:   label triage.until, the time in ms a snooze ends, or null.
 //   at:      label triage.at, the time in ms that snooze was made. It outlives the snooze.
 //   unread:  label triage.unread: 1 marked unread, 2 marked and you have gone elsewhere since.
-//   queued:  label triage.settle: settle it when its turn ends.
 //   seen:    the app's own label herdr.seen, the turn you have seen: it shows an agent
 //            that finished a later one as done.
 //   changed: when its status last changed, in ms.
 //   resume:  the command that brings its conversation back in a new tab, null when it has no
-//            session to resume, undefined while that is not known yet. A settle closes the pane
-//            of an agent that has one.
+//            session to resume; read when a settle asks. A settle closes the pane of an agent
+//            that has one.
 //   closed:  its pane is gone: the thread is kept (the mod's store) until it is reopened.
 
 export const snoozed = (thread, now) => thread.until != null && thread.until > now;
@@ -66,7 +65,7 @@ export function words(thread, now) {
   const tail = thread.closed ? " · closed" : "";
   if (snoozed(thread, now)) return { word: `snoozed${tail}`, aside: age(thread.until - now + 59000) };
   const word = (settled(thread) ? "settled" : display(thread, now)) + tail;
-  return { word: thread.queued ? `${word} · settles when done` : word, aside: thread.changed ? age(now - thread.changed) : "" };
+  return { word, aside: thread.changed ? age(now - thread.changed) : "" };
 }
 
 export function needsYou(threads, now, current = null) {
@@ -83,7 +82,7 @@ function tools(thread) {
   const seen = thread.status === "done" && thread.turn != null ? [`herdr.seen=${thread.turn}`] : [];
   const settleNow = [
     ...(thread.pinned ? [pin(false)] : []),
-    label("triage.until=", "triage.unread=", "triage.settle=", ...seen),
+    label("triage.until=", "triage.unread=", ...seen),
     ...(thread.settled ? [] : [tab("tab.settle")]),
   ];
   // Its pane goes; `kept` is the thread as it is kept closed (null: closed for good).
@@ -135,10 +134,8 @@ export function plan(verb, thread, now, { until, on, held = false } = {}) {
     switch (verb) {
       case "settle":
         if (settled(thread)) return back;
-        if (thread.queued) return [label("triage.settle=")];
-        if (thread.status === "blocked") return refuse("settle");
+        if (busy) return refuse("settle");
         if (held && !thread.resume) return { steps: [], refused: "can't settle: another agent in this tab is blocked" };
-        if (thread.status === "working") return [label("triage.settle=1")];
         return thread.resume ? shelveSettled : { steps: [], ask: "close" };
       case "settle-open":
         if (busy) return refuse("settle");
@@ -152,18 +149,16 @@ export function plan(verb, thread, now, { until, on, held = false } = {}) {
       case "snooze":
         if (until == null) return snoozed(thread, now) ? back : [];
         return [...(thread.settled || held ? [] : [tab("tab.settle")]),
-          label(`triage.until=${until}`, `triage.at=${now}`, "triage.unread=", "triage.settle=", ...seen)];
+          label(`triage.until=${until}`, `triage.at=${now}`, "triage.unread=", ...seen)];
       case "unread": {
         if (busy) return refuse("mark unread");
         const up = woke(thread, now);
         if (!up && !thread.unread && thread.status !== "done") return [label("triage.unread=1"), ...back];
         return [...labels(...(up ? awake : []), ...(thread.unread ? ["triage.unread="] : []), ...seen), ...(up ? unsettle : [])];
       }
-      case "pin": {
-        const off = thread.queued ? ["triage.settle="] : [];
-        if (!parked(thread, now)) return [pin(!thread.pinned), ...labels(...off)];
-        return [...(thread.pinned ? [] : [pin(true)]), ...unsettle, ...labels(...awake, ...off)];
-      }
+      case "pin":
+        if (!parked(thread, now)) return [pin(!thread.pinned)];
+        return [...(thread.pinned ? [] : [pin(true)]), ...unsettle, ...labels(...awake)];
       case "open":
         return [...labels(...awake, ...(thread.unread && on !== thread.address ? ["triage.unread="] : [])),
           ["run", "pane.focus", { pane: thread.pane }]];
@@ -175,18 +170,10 @@ export function plan(verb, thread, now, { until, on, held = false } = {}) {
 // What keeping a thread's state true takes right now, with no key pressed; null for nothing.
 // `on` is the agent whose terminal holds the keyboard and `tab` its tab (none while the list
 // holds it), `wasTab` the tab that held it the time before. `awake`: another agent in the
-// thread's tab holds it out (`holdsTab`); `held`: one is asking.
-// A queued settle waits until it is known whether the agent can be resumed.
-export function upkeep(thread, now, { on = null, tab = null, wasTab = null, awake = false, held = false } = {}) {
+// thread's tab holds it out (`holdsTab`).
+export function upkeep(thread, now, { on = null, tab = null, wasTab = null, awake = false } = {}) {
   if (thread.closed) return null;
-  const { tab: turn, label, settleNow, shelveSettled } = tools(thread);
-  if (thread.queued && thread.status !== "working") {
-    if (thread.status === "blocked") return { steps: [label("triage.settle=")] };
-    if (thread.resume === undefined) return null;
-    if (thread.resume) return { steps: shelveSettled };
-    if (held) return null;
-    return { steps: settleNow };
-  }
+  const { tab: turn, label } = tools(thread);
   const wants = asking(thread, now);
   if (wants && thread.settled) return { steps: [...(thread.until != null ? [label("triage.until=")] : []), turn("tab.unsettle")] };
   if (thread.until != null) {
@@ -220,13 +207,12 @@ export function reversal(steps) {
   return steps.filter(([kind, name]) => kind === "run" && back[name]).map(([, name, args]) => back[name](args)).reverse();
 }
 
-export const snapshot = ({ pinned, settled, until, unread, queued, seen }) =>
-  ({ pinned, settled, until, unread: unread ? 1 : 0, queued, seen });
+export const snapshot = ({ pinned, settled, until, unread, seen }) =>
+  ({ pinned, settled, until, unread: unread ? 1 : 0, seen });
 
 export function outcome(thread, steps) {
   const next = snapshot(thread);
-  const set = { "triage.until": v => { next.until = Number(v) || null; }, "triage.unread": v => { next.unread = v ? 1 : 0; },
-    "triage.settle": v => { next.queued = Boolean(v); }, "herdr.seen": v => { next.seen = v === "" ? null : Number(v); } };
+  const set = { "triage.until": v => { next.until = Number(v) || null; }, "triage.unread": v => { next.unread = v ? 1 : 0; }, "herdr.seen": v => { next.seen = v === "" ? null : Number(v); } };
   for (const [kind, name, ...rest] of steps) {
     if (kind === "keep") Object.assign(next, Object.fromEntries(Object.entries(rest[0]).filter(([field]) => field in next)));
     else if (kind === "label") for (const pair of rest) set[pair.slice(0, pair.indexOf("="))]?.(pair.slice(pair.indexOf("=") + 1));
@@ -252,7 +238,6 @@ export function restore({ before, after, at }, thread, { held = false } = {}) {
     ...(park && mine("until") ? [`triage.until=${before.until ?? ""}`] : []),
     ...(mine("unread") && (!moved || before.unread) ? [`triage.unread=${before.unread || ""}`] : []),
     ...(!moved && mine("seen") ? [`herdr.seen=${before.seen ?? ""}`] : []),
-    ...(!moved && mine("queued") ? [`triage.settle=${before.queued ? 1 : ""}`] : []),
   ];
   return [
     ...(mine("pinned") ? [pin(before.pinned)] : []),

@@ -145,8 +145,6 @@ export class AgentList {
     this.moves = 0;
     this.glancing = false;
     this.reclaimed = false;
-    this.sessions = new Map();
-    this.looking = new Set();
     // Tabs a close just took, until the app's listing shows them gone.
     this.closedTabs = new Map();
     // Which list a right-click menu answers to.
@@ -168,7 +166,7 @@ export class AgentList {
     const closing = new Set(this.shelf.filter(record => now - record.closedAt < 15000).map(record => record.from));
     const closed = this.shelf.map(record => ({ address: record.key, closed: true, space: record.space, tab: null, pane: null,
       status: "idle", turn: null, pinned: Boolean(record.pinned), settled: Boolean(record.settled), until: record.until ?? null,
-      at: record.at ?? null, unread: record.unread || 0, queued: false, seen: null, changed: record.changed ?? 0, cwd: record.cwd,
+      at: record.at ?? null, unread: record.unread || 0, seen: null, changed: record.changed ?? 0, cwd: record.cwd,
       resume: record.resume, machine: record.machine ?? null,
       agent: { address: record.key, pane: null, space: record.space, space_name: record.space_name, tab_name: record.tab_name,
         status: "idle", program: record.program, app: record.app, title: record.label, pinned: Boolean(record.pinned), focused: false },
@@ -179,25 +177,10 @@ export class AgentList {
       return { address: a.address, space: a.space, tab: a.tab, pane: a.pane, status: a.status, turn: terminal?.turn, pinned: a.pinned,
         settled: Boolean(tabs.get(a.tab)?.settled), until: Number(own["triage.until"]) || null,
         at: Number(own["triage.at"]) || null,
-        unread: own["triage.unread"] ? Number(own["triage.unread"]) || 1 : 0, queued: Boolean(own["triage.settle"]),
+        unread: own["triage.unread"] ? Number(own["triage.unread"]) || 1 : 0,
         seen: own["herdr.seen"] == null ? null : Number(own["herdr.seen"]), changed: a.since ?? 0, cwd: terminal?.cwd, agent: a,
-        resume: this.sessions.has(a.address) ? this.sessions.get(a.address).resume : undefined,
         ...expected(a.address) };
     }), ...closed];
-  }
-
-  async resolve(a) {
-    const resume = await lookup(a);
-    this.sessions.set(a.address, { resume, at: Date.now() });
-    return resume;
-  }
-
-  // Keeps the session of an agent a queued settle will close known.
-  refresh(a) {
-    const known = this.sessions.get(a.address);
-    if (this.looking.has(a.address) || (known && Date.now() - known.at < 20000)) return;
-    this.looking.add(a.address);
-    this.resolve(a).catch(() => {}).finally(() => this.looking.delete(a.address));
   }
 
   get shelf() {
@@ -287,16 +270,14 @@ export class AgentList {
           action: thread.closed ? { name: "triage.focus" } : { name: "pane.focus", args: { pane: thread.pane } } });
       }
       if (thread.closed || this.busy.has(thread.address)) continue;
-      if (thread.queued) this.refresh(a);
       const mates = threads.filter(other => other !== thread && !other.closed && other.tab === thread.tab);
       const due = upkeep(thread, now, { on: at?.agent ?? null, tab, wasTab: this.wasTab,
-        awake: mates.some(other => holdsTab(other, now)), held: mates.some(other => asking(other, now)) });
+        awake: mates.some(other => holdsTab(other, now)) });
       if (due) this.carry(thread, due.steps);
     }
     if (tab) this.wasTab = tab;
     if (!this.persist) return;
     const live = new Set(agents().map(a => a.address));
-    for (const address of this.sessions.keys()) if (!live.has(address)) this.sessions.delete(address);
     // Kept, unless untouched for long, or its pane outlived the close (it did not land).
     const shelf = this.shelf;
     const kept = shelf.filter(record => (record.pinned || now - (record.touched ?? 0) < KEPT_FOR)
@@ -361,9 +342,9 @@ export class AgentList {
     const name = this.nameOf(thread);
     // Whether a settle closes the pane turns on its session, read as it is now; the agent may
     // have moved on while it was read.
-    if (verb === "settle" && !thread.closed && !thread.queued && thread.status !== "working" && thread.status !== "blocked") {
+    if (verb === "settle" && !thread.closed && thread.status !== "working" && thread.status !== "blocked") {
       let resume;
-      try { resume = await this.resolve(thread.agent); }
+      try { resume = await lookup(thread.agent); }
       catch (error) { return notify({ title: `can't read ${name}'s session: ${error?.message ?? error}`, level: "warning", timeout: 6000 }); }
       const fresh = this.threads().find(other => other.address === thread.address);
       if (!fresh) return;
@@ -439,9 +420,9 @@ export class AgentList {
     this.cursor = `thread-${thread.address}`;
     this.pointed = Date.now() + 1500;
     this.holding = 0;
-    const { address, closed, status, pinned, settled, until, queued, unread } = thread;
+    const { address, closed, status, pinned, settled, until, unread } = thread;
     openOverlay({ mod: "triage", kind: "popup", width: 216, height: 430,
-      props: { menu: "thread", owner: this.id, thread: { address, closed: Boolean(closed), status, pinned, settled, until, queued, unread } } });
+      props: { menu: "thread", owner: this.id, thread: { address, closed: Boolean(closed), status, pinned, settled, until, unread } } });
   }
 
   held(thread, now) {
@@ -608,8 +589,6 @@ export class AgentList {
     const helperStatus = members.reduce((top, kid) => urgency(kid.status) > urgency(top) ? kid.status : top, null);
     const parked = word === "settled" || word === "snoozed";
     const quiet = parked || (shown === "idle" && !a.focused);
-    const queuedAt = thread.queued ? word.lastIndexOf(" · ") : -1;
-    const state = queuedAt < 0 ? word : word.slice(0, queuedAt);
     const inStatusColor = el => el.text_color(note ? t.accent : parked || shown === "idle" ? t.dim : t[shown])
       .when(!parked && shown !== "idle", el => el.font_semibold());
     return h_flex().id(`agent-${a.address}`).h(44).pl(10).pr(7).gap(8).rounded(7).flex_none().items_center()
@@ -634,10 +613,9 @@ export class AgentList {
         .child(h_flex().min_w(0).mt(2).items_center().gap(6).text_size(11.5)
           .when(Boolean(pic), el => el.child(div().id(`agent-icon-${a.address}`).flex_none().child(pic)
             .when(members.length > 0 && !forced, icon => icon.on_click(toggle))))
-          .when(detail ? !pic : !thread.queued, el => el.child((detail ? div().flex_none() : div().min_w(0).truncate()).text_color(t.muted).child(harness)))
+          .when(!detail || !pic, el => el.child((detail ? div().flex_none() : div().min_w(0).truncate()).text_color(t.muted).child(harness)))
           .when(Boolean(detail), el => el.child(div().min_w(0).truncate().text_color(t.muted).child(detail)))
-          .child(inStatusColor(div().flex_none()).child(state))
-          .when(queuedAt >= 0, el => el.child(inStatusColor(div().min_w(0).truncate()).child(word.slice(queuedAt + 1))))))
+          .child(inStatusColor(div().flex_none()).child(word))))
       .when(members.length > 0, el => el.child(h_flex().id(`helper-fold-${a.address}`).gap(2).flex_none().items_center()
         .text_size(11.5).text_color(folded ? t[helperStatus] ?? t.dim : t.dim)
         .when(!forced, btn => btn.h(18).px(3).rounded(4).cursor_pointer()
