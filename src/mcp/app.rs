@@ -14,13 +14,15 @@ use super::Env;
 use super::config::{Config, HARNESSES};
 use super::ops::{
     Awaited, Done, Failure, GONE, KEY_GAP, LIST_DEFAULT, LaunchArgs, NEVER_STOPPED, NOT_MID_TURN,
-    READ_DEFAULT_CHARS, READ_DEFAULT_LINES, READ_MAX_CHARS, READ_MAX_LINES, Run, SENT, Tool,
-    WAIT_DEFAULT_MS, WAIT_MAX_MS, WaitArgs, after_interrupt, after_launch, after_wait, cancelled,
-    capabilities, decode, interrupt_keys, moved_to_retire, one_line, out_of_time, own_thread,
-    rfc3339, selection_json, slug, snooze_until, stopped_thread, suffix, typeable, wait_threads,
+    ReadArgs, Run, SENT, Tool, WAIT_DEFAULT_MS, WAIT_MAX_MS, WaitArgs, after_interrupt,
+    after_launch, after_wait, cancelled, capabilities, decode, interrupt_keys, moved_to_retire,
+    one_line, out_of_time, own_thread, read_properties, rfc3339, selection_json, slug,
+    snooze_until, stopped_thread, suffix, transcript_read, typeable, wait_threads,
     waited_for_several,
 };
 use crate::herdr::compact_screen;
+use crate::transcript::{self, Roots, Unavailable};
+use crate::triage::SessionRef;
 
 pub const INSTRUCTIONS: &str = "\
 Starts and drives coding agents in the user's Herdr app. Each agent is a thread the user sees in \
@@ -77,6 +79,7 @@ pub struct Call<'a> {
     app: &'a Desktop,
     config: &'a Config,
     config_file: Option<&'a PathBuf>,
+    transcripts: &'a Roots,
     caller: String,
     deadline: Option<Instant>,
     /// Set, the app's programs this call runs are killed and it ends with `cancelled`.
@@ -99,6 +102,7 @@ impl<'a> Call<'a> {
             app,
             config,
             config_file: env.config.as_ref(),
+            transcripts: &env.transcripts,
             caller,
             deadline: None,
             stop: &NEVER_STOPPED,
@@ -872,13 +876,9 @@ fn thread_tools() -> Vec<Tool> {
         },
         Tool {
             name: "herdr_read",
-            title: "Read an agent's screen",
-            description: "The most recent text on a thread's terminal, newest last, with the thread's state. It is the screen, not a transcript: ask for more `lines` to see further back.",
-            properties: json!({
-                "thread": thread,
-                "lines": {"type": "integer", "minimum": 0, "description": format!("Rows to read. Default {READ_DEFAULT_LINES}; kept between 1 and {READ_MAX_LINES}.")},
-                "max_chars": {"type": "integer", "minimum": 0, "description": format!("Keep this much of the end. Default {READ_DEFAULT_CHARS}; kept between 1 and {READ_MAX_CHARS}.")},
-            }),
+            title: "Read an agent's screen or transcript",
+            description: "The most recent text on a thread's terminal, newest last, with the thread's state. It is the screen, not a transcript: ask for more `lines` to see further back. To get what the agent said without the terminal around it, pass `source: \"transcript\"`: the user's and the agent's recent messages, newest last, without tool calls, for Claude Code and for Codex run with `--no-daemon` on this machine. Approval and question dialogs and an agent that failed to start show only on the screen. `transcript_unavailable` means read the screen.",
+            properties: read_properties(&thread),
             required: &["thread"],
             read_only: true,
             destructive: false,
@@ -1438,38 +1438,124 @@ fn send_tool(call: &Call, arguments: Value) -> Done {
     }))
 }
 
-fn read_tool(call: &Call, arguments: Value) -> Done {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Args {
-        thread: String,
-        lines: Option<u64>,
-        max_chars: Option<usize>,
+/// Claude Code writes its session to `sessions/<pid>.json`, and Codex run with `--no-daemon`
+/// keeps its rollout file open.
+fn session(call: &Call, thread: &Thread) -> Result<Kept, Unavailable> {
+    let Place {
+        space, terminal, ..
+    } = thread.place;
+    if space.machine.is_some() || terminal.address.contains('/') {
+        return Err(Unavailable("its agent runs on another machine".into()));
     }
-    let args: Args = decode(arguments)?;
+    let Some(pid) = thread.got["foreground"]["pid"].as_u64() else {
+        return Err(Unavailable("the app names no process for its agent".into()));
+    };
+    match terminal.app.as_deref() {
+        Some("claude-code") => {
+            let file = call.transcripts.claude.join(format!("sessions/{pid}.json"));
+            let plain = transcript::regular(&file).then(|| fs::read_to_string(file).ok());
+            let written = plain.flatten().unwrap_or_default();
+            let written: Value = serde_json::from_str(&written).unwrap_or_default();
+            let Some(id) = written["sessionId"]
+                .as_str()
+                .filter(|_| written["pid"] == pid)
+            else {
+                return Err(Unavailable(
+                    "Claude Code has written no session for its process".into(),
+                ));
+            };
+            // A process id comes round again, and only Linux gives the start time in the form
+            // Claude Code writes as `procStart`.
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let after_comm = stat.rsplit_once(')').map_or("", |(_, after)| after);
+            let start_time = after_comm.split_whitespace().nth(19);
+            match (start_time, written["procStart"].as_str()) {
+                (Some(started), Some(written)) if started == written => {
+                    Ok(Kept::ClaudeSession(id.to_owned()))
+                }
+                _ => Err(Unavailable(
+                    "the session Claude Code wrote for that process id cannot be shown to be \
+                     this process's"
+                        .into(),
+                )),
+            }
+        }
+        Some("codex") => {
+            let mut lsof = Command::new("lsof");
+            lsof.args(["-p", &pid.to_string(), "-Fn"]);
+            let unlisted = |why: &dyn std::fmt::Display| {
+                Unavailable(format!(
+                    "the files its Codex has open could not be listed ({why})"
+                ))
+            };
+            let patience = call.left(call.app.patience);
+            let patience = patience.map_err(|late| unlisted(&late.message))?;
+            let listed = output_unless(lsof, patience, call.stop);
+            let listed = listed.map_err(|error| unlisted(&error))?;
+            if !listed.status.success() {
+                return Err(unlisted(&complaint(&listed)));
+            }
+            let listed = String::from_utf8_lossy(&listed.stdout);
+            let mut open: Vec<&Path> = listed
+                .lines()
+                .filter_map(|line| line.strip_prefix('n'))
+                .map(Path::new)
+                .filter(|file| transcript::is_rollout(call.transcripts, file))
+                .collect();
+            open.sort_unstable();
+            open.dedup();
+            match open[..] {
+                [rollout] => Ok(Kept::CodexRollout(rollout.to_owned())),
+                _ => Err(Unavailable(
+                    "its Codex holds no one session file open (one run without `--no-daemon` \
+                     holds none)"
+                        .into(),
+                )),
+            }
+        }
+        _ => Err(Unavailable(
+            "the app knows a session only for Claude Code and Codex".into(),
+        )),
+    }
+}
+
+enum Kept {
+    ClaudeSession(String),
+    CodexRollout(PathBuf),
+}
+
+fn read_tool(call: &Call, arguments: Value) -> Done {
+    let args = ReadArgs::decode(arguments)?;
     let listing = call.listing()?;
     let thread = call.find(&listing, &args.thread)?;
-    let lines = args
-        .lines
-        .unwrap_or(READ_DEFAULT_LINES)
-        .clamp(1, READ_MAX_LINES);
+    if args.transcript {
+        let roots = call.transcripts;
+        let read = session(call, &thread).and_then(|kept| match kept {
+            Kept::ClaudeSession(id) => {
+                let session = SessionRef {
+                    source: "herdr:claude".into(),
+                    kind: "id".into(),
+                    value: id,
+                };
+                transcript::read(roots, "claude", Some(&session), args.max_chars)
+            }
+            Kept::CodexRollout(file) => transcript::read_rollout(roots, &file, args.max_chars),
+        });
+        return transcript_read(thread.describe(), read);
+    }
     let read = call.hc(&[
         "read",
         &args.thread,
         "--json",
         "--lines",
-        &lines.to_string(),
+        &args.lines.to_string(),
     ])?;
     // Core counts `--lines` above the visible screen: it answers with more rows than asked.
     let text = compact_screen(read["text"].as_str().unwrap_or_default());
     let rows: Vec<&str> = text.lines().collect();
-    let asked = usize::try_from(lines).unwrap_or(usize::MAX);
+    let asked = usize::try_from(args.lines).unwrap_or(usize::MAX);
     let text = rows[rows.len().saturating_sub(asked)..].join("\n");
-    let max = args
-        .max_chars
-        .unwrap_or(READ_DEFAULT_CHARS)
-        .clamp(1, READ_MAX_CHARS);
-    let cut = text.chars().count().saturating_sub(max);
+    let cut = text.chars().count().saturating_sub(args.max_chars);
     let kept: String = text.chars().skip(cut).collect();
     let mut result = thread.describe();
     result["text"] = kept.into();
@@ -2027,6 +2113,7 @@ exit 0
                 config: Some(self.at("mcp.yaml")),
                 caller_pane: None,
                 session: Box::new(|| Err(io::Error::other("the app has no session"))),
+                transcripts: Roots::under(&self.dir.path().canonicalize().unwrap()),
                 app: Some(Desktop {
                     hc: self.at("hc"),
                     herdr_app: self.at("herdr-app"),
@@ -3721,6 +3808,143 @@ exit 0
                 "{action} {thread}: core is asked once, of no other agent, and nothing changed"
             );
         }
+    }
+
+    const SESSION: &str = "5e55104d-0000-4000-8000-000000000002";
+
+    fn one_agent(rig: &Rig, app: &str, pid: Option<u32>) {
+        let mut running = agent("t1", "idle");
+        running["app"] = app.into();
+        let tabs = json!([tab("tb1", "1", false, json!([running]))]);
+        rig.shows(&json!([space("sp1", "alpha", "/src/alpha", tabs)]));
+        let mut got = json!({"address": "t1", "cwd": "/src/alpha", "labels": {}, "state": "live",
+            "status": {"app": app, "state": "idle"}, "status_ms": STATUS_MS, "turn": 2});
+        if let Some(pid) = pid {
+            got["foreground"] = json!({"pid": pid, "argv": [app]});
+        }
+        rig.says("hc get t1", &got);
+    }
+
+    fn transcript(rig: &Rig) -> Result<Value, Value> {
+        rig.tool(
+            "herdr_read",
+            json!({"thread": "t1", "source": "transcript"}),
+        )
+    }
+
+    fn no_transcript(rig: &Rig) -> String {
+        let error = transcript(rig).unwrap_err();
+        assert_eq!(error["code"], "transcript_unavailable", "{error}");
+        let said = error["message"].as_str().unwrap();
+        assert!(said.contains("herdr_read without `source`"), "{said}");
+        assert_eq!(rig.ran(), ["herdr-app ls", "hc get t1 --json"]);
+        said.to_owned()
+    }
+
+    fn claude_wrote(rig: &Rig, pid: u32, entry: &Value) {
+        let said = json!({"type": "assistant", "sessionId": SESSION, "message": {
+            "role": "assistant", "content": [{"type": "text", "text": "All green."}]}});
+        let project = rig.dir("claude/projects/-src-alpha");
+        fs::write(project.join(format!("{SESSION}.jsonl")), said.to_string()).unwrap();
+        let entries = rig.dir("claude/sessions");
+        fs::write(entries.join(format!("{pid}.json")), entry.to_string()).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_transcript_read_finds_claude_codes_session_by_the_process_in_the_terminal() {
+        let rig = rig();
+        let pid = std::process::id();
+        one_agent(&rig, "claude-code", Some(pid));
+        assert!(no_transcript(&rig).contains("written no session"));
+
+        let stat = fs::read_to_string("/proc/self/stat").unwrap();
+        let started = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19);
+        let entry = json!({"pid": pid, "sessionId": SESSION, "procStart": started.unwrap()});
+        claude_wrote(&rig, pid, &entry);
+        let read = transcript(&rig).unwrap();
+        assert_eq!(
+            read["messages"],
+            json!([{"role": "assistant", "text": "All green."}])
+        );
+        assert_eq!(
+            (&read["source"], &read["thread"], &read["state"]),
+            (&json!("transcript"), &json!("t1"), &json!("idle"))
+        );
+        assert_eq!(
+            rig.ran(),
+            ["herdr-app ls", "hc get t1 --json"],
+            "no screen is read"
+        );
+    }
+
+    #[test]
+    fn a_session_entry_left_by_another_process_with_that_id_is_not_trusted() {
+        let rig = rig();
+        let pid = std::process::id();
+        one_agent(&rig, "claude-code", Some(pid));
+        let entry = |pid: u32, started: &str| json!({"pid": pid, "sessionId": SESSION, "procStart": started});
+        claude_wrote(&rig, pid, &entry(pid, "1"));
+        assert!(no_transcript(&rig).contains("cannot be shown to be this process's"));
+        claude_wrote(&rig, pid, &json!({"pid": pid, "sessionId": SESSION}));
+        assert!(no_transcript(&rig).contains("cannot be shown to be this process's"));
+        claude_wrote(&rig, pid, &entry(7, "1"));
+        assert!(no_transcript(&rig).contains("written no session"));
+
+        let entries = rig.dir("claude/sessions");
+        fs::remove_file(entries.join(format!("{pid}.json"))).unwrap();
+        let pipe = Command::new("mkfifo")
+            .arg(entries.join(format!("{pid}.json")))
+            .status();
+        assert!(pipe.unwrap().success());
+        assert!(no_transcript(&rig).contains("written no session"));
+    }
+
+    #[test]
+    fn a_transcript_read_finds_codexs_session_by_the_rollout_its_process_holds_open() {
+        let rig = rig();
+        one_agent(&rig, "codex", Some(std::process::id()));
+        assert!(no_transcript(&rig).contains("no one session file open"));
+
+        let day = rig.dir("codex/sessions/2026/12/01");
+        let notes = day.join("rollout-2026-12-01T16-03-43-notes.jsonl");
+        fs::write(&notes, r#"{"type": "response_item"}"#).unwrap();
+        let _beside_it = fs::File::open(&notes).unwrap();
+        assert!(no_transcript(&rig).contains("no one session file open"));
+
+        let rollout = day.join(format!("rollout-2026-12-01T16-03-43-{SESSION}.jsonl"));
+        let meta = json!({"type": "session_meta", "payload": {"id": SESSION}});
+        let said = json!({"type": "response_item", "payload": {"type": "message",
+            "role": "assistant", "content": [{"type": "output_text", "text": "Rebased."}]}});
+        fs::write(&rollout, format!("{meta}\n{said}\n")).unwrap();
+        let held_open = fs::File::open(&rollout).unwrap();
+        let read = transcript(&rig).unwrap();
+        assert_eq!(
+            read["messages"],
+            json!([{"role": "assistant", "text": "Rebased."}])
+        );
+        drop(held_open);
+    }
+
+    #[test]
+    fn the_app_has_no_transcript_for_an_agent_whose_session_it_cannot_tell() {
+        let rig = rig();
+        one_agent(&rig, "pi", Some(4242));
+        assert!(no_transcript(&rig).contains("only for Claude Code and Codex"));
+        one_agent(&rig, "claude-code", None);
+        assert!(no_transcript(&rig).contains("names no process"));
+
+        one_agent(&rig, "claude-code", Some(4242));
+        let running = json!([agent("t1", "idle")]);
+        let mut far = space(
+            "sp1",
+            "far",
+            "/src/alpha",
+            json!([tab("tb1", "1", false, running)]),
+        );
+        far["machine"] = "box".into();
+        rig.shows(&json!([far]));
+        assert!(no_transcript(&rig).contains("another machine"));
     }
 
     #[test]

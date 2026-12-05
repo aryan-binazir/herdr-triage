@@ -5,6 +5,7 @@ mod picker;
 mod screen;
 mod session;
 mod store;
+mod transcript;
 mod triage;
 mod ui;
 mod wakers;

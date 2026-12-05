@@ -129,8 +129,8 @@
     },
     {
       "name": "herdr_read",
-      "title": "Read an agent's screen",
-      "description": "The most recent text on an open thread's terminal, newest last, with the thread's state. It is the screen, not a transcript: ask for more `lines` to see further back.",
+      "title": "Read an agent's screen or transcript",
+      "description": "The most recent text on an open thread's terminal, newest last, with the thread's state. It is the screen, not a transcript: ask for more `lines` to see further back. To get what the agent said without the terminal around it, pass `source: \"transcript\"`: the user's and the agent's recent messages, newest last, without tool calls, and for a closed thread too. Approval and question dialogs and an agent that failed to start show only on the screen. `transcript_unavailable` means read the screen.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -138,10 +138,18 @@
             "type": "string",
             "description": "A thread id from herdr_threads or herdr_launch, or its pane id."
           },
+          "source": {
+            "type": "string",
+            "enum": [
+              "screen",
+              "transcript"
+            ],
+            "description": "`screen` (the default): the terminal's rows as `text`. `transcript`: what the user and the agent last said as `messages`, read from the agent's own session file."
+          },
           "lines": {
             "type": "integer",
             "minimum": 0,
-            "description": "Rows to read. Default 100; kept between 1 and 2000."
+            "description": "Rows of the screen to read. Default 100; kept between 1 and 2000."
           },
           "max_chars": {
             "type": "integer",
@@ -155,7 +163,7 @@
         "additionalProperties": false
       },
       "annotations": {
-        "title": "Read an agent's screen",
+        "title": "Read an agent's screen or transcript",
         "readOnlyHint": true,
         "destructiveHint": false,
         "openWorldHint": false
