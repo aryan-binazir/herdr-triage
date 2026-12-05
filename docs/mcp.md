@@ -278,6 +278,19 @@ missing that you turned the server off.
   its answer dropped; a cancelled launch is still there for a retry with the same
   `request_id`. When the client hangs up, waits end `cancelled` and the server exits once the
   other calls have finished.
+- **A call that asks for progress is told it is still running.** A client that sends a
+  `progressToken` with a tool call (`_meta.progressToken`, a string or an integer; a number
+  written as `7.0` or `7e0` is not taken) gets a
+  `notifications/progress` for it every five seconds from the moment the call is read, time
+  spent waiting behind another call included, until the call is answered. That covers a launch
+  (up to four minutes), a wait, an interrupt and a slow send alike; a call answered inside five
+  seconds is told nothing. `progress` counts the notifications sent (1, 2, 3 and so on); there
+  is no `total` and no `message`, because the notifications say only that the server is alive,
+  not how far along the call is. None follows the call's answer, none is sent for a call the
+  client cancelled, and none once the client has closed its end. A client that resets its
+  timeout on progress no longer gives up on a long launch for want of hearing from it; one that
+  does not, or that also caps a call's whole time, still needs a longer timeout, as
+  `tool_timeout_sec` gives Codex.
 - **Interrupting** presses the key each agent documents for stopping a turn: Escape for Claude
   Code, Codex, Pi and Antigravity, and Escape twice for OpenCode, which arms on the first. It
   waits up to ten seconds and says whether the agent stopped (`interrupted`). What the turn was
@@ -307,7 +320,8 @@ this one another name, as above, to have both; the tools are named the same in e
 
 `mcp --app` offers the same ten tools over `hc` and `herdr-app`, with the app open, and reads
 and writes the [app's triage state](app.md#how-it-differs-from-the-terminal-plugin), so the list and
-the server agree. Waits, launches and cancellation behave as in the terminal. What changes:
+the server agree. Waits, launches, cancellation and progress behave as in the terminal. What
+changes:
 
 - A thread's id is its terminal (`t7`).
 - `herdr_launch` makes the worktree itself, under the app's `worktrees.directory`, and opens it

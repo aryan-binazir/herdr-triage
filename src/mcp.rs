@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -22,6 +23,9 @@ use ops::{Call, Failure, LaunchArgs, Run, Tool};
 /// Revisions without JSON-RPC batches, which this server does not take.
 const PROTOCOLS: [&str; 2] = [NEWEST_PROTOCOL, "2024-11-05"];
 const NEWEST_PROTOCOL: &str = "2025-06-18";
+
+/// Well inside the 60 seconds after which several clients give up on a call that says nothing.
+const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 
 const INSTRUCTIONS: &str = "\
 Starts and drives coding agents in the user's Herdr terminal session. Each agent is a thread the \
@@ -482,11 +486,28 @@ enum Out {
     Began(Value, JoinHandle<Ran>),
     /// The call with this id has its result and its thread is about to end.
     Ended(Value),
+    /// The call with this id, read at this time, asked for progress under this token.
+    Tracked(Value, Value, Arc<Flight>, Instant),
+}
+
+/// A call being told it is still running.
+struct Told {
+    token: Value,
+    flight: Arc<Flight>,
+    times: u64,
+    next: Instant,
 }
 
 /// Writes each reply whole, and the reply of a call on a thread of its own only once that thread
 /// is gone, so that a client with every answer it asked for sees a server with nothing running.
-fn write(mut output: impl Write, said: mpsc::Receiver<Out>, flights: &Flights) -> io::Result<()> {
+/// Progress is written from here too, so none can follow its call's reply or split a line. A
+/// call the client cancelled, or one left when the client hung up, is told nothing more.
+fn write(
+    mut output: impl Write,
+    said: &mpsc::Receiver<Out>,
+    flights: &Flights,
+    every: Duration,
+) -> io::Result<()> {
     let mut failed = None;
     let mut say = |reply: Value| {
         if failed.is_some() {
@@ -498,10 +519,43 @@ fn write(mut output: impl Write, said: mpsc::Receiver<Out>, flights: &Flights) -
         }
     };
     let (mut running, mut ended) = (BTreeMap::new(), BTreeSet::new());
-    for out in said {
+    let mut tracked = BTreeMap::<String, Told>::new();
+    loop {
+        let now = Instant::now();
+        let still_wanted = |told: &Told| !told.flight.stop.load(Ordering::Relaxed);
+        let due = |told: &&mut Told| told.next <= now && still_wanted(told);
+        for told in tracked.values_mut().filter(due) {
+            told.times += 1;
+            told.next = now + every;
+            say(json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                       "params": {"progressToken": told.token, "progress": told.times}}));
+        }
+        tracked.retain(|_, told| still_wanted(told));
+        let out = match tracked.values().map(|told| told.next).min() {
+            None => said.recv().ok(),
+            Some(next) => match said.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                Ok(out) => Some(out),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            },
+        };
+        let Some(out) = out else { break };
         let (id, ran) = match out {
             Out::Say(reply) => {
                 say(reply);
+                continue;
+            }
+            Out::Tracked(id, token, flight, read) => {
+                let (times, next) = (0, read + every);
+                tracked.insert(
+                    id.to_string(),
+                    Told {
+                        token,
+                        flight,
+                        times,
+                        next,
+                    },
+                );
                 continue;
             }
             Out::Done(id, ran) => (id, ran),
@@ -520,6 +574,7 @@ fn write(mut output: impl Write, said: mpsc::Receiver<Out>, flights: &Flights) -
                 (id, thread.join().and_then(|ran| ran))
             }
         };
+        tracked.remove(&id.to_string());
         if flights.end(&id) {
             let stopped = |_| json!({"code": -32603, "message": "the tool stopped unexpectedly"});
             say(reply(&id, ran.map(tool_result).map_err(stopped)));
@@ -564,6 +619,15 @@ fn take_turns(
 /// but for the two that take long: a wait runs beside everything from the moment it is read,
 /// and a launch from its turn on, so neither holds up what is sent after it.
 pub fn serve(env: Env, input: impl BufRead, output: impl Write + Send) -> io::Result<()> {
+    serve_telling(env, input, output, PROGRESS_EVERY)
+}
+
+fn serve_telling(
+    env: Env,
+    input: impl BufRead,
+    output: impl Write + Send,
+    progress_every: Duration,
+) -> io::Result<()> {
     let mut server = Server {
         env,
         client: "unknown".into(),
@@ -574,7 +638,8 @@ pub fn serve(env: Env, input: impl BufRead, output: impl Write + Send) -> io::Re
     let (server, flights) = (Arc::new(server), Flights::default());
     let (out, said) = mpsc::channel();
     thread::scope(|scope| {
-        let writer = scope.spawn(|| write(output, said, &flights));
+        let flying = &flights;
+        let writer = scope.spawn(move || write(output, &said, flying, progress_every));
         let (in_turn, turns) = mpsc::channel();
         let (told, flying) = (out.clone(), &flights);
         scope.spawn(move || take_turns(turns, &told, flying));
@@ -618,6 +683,12 @@ pub fn serve(env: Env, input: impl BufRead, output: impl Write + Send) -> io::Re
                     refuse(&id, -32600, "a request with this `id` is still in progress");
                     continue;
                 };
+                let token = &request["params"]["_meta"]["progressToken"];
+                // A number written with a fraction or an exponent may not be echoed digit for digit.
+                if token.is_string() || token.is_i64() || token.is_u64() {
+                    let (id, token, flight) = (id.clone(), token.clone(), Arc::clone(&flight));
+                    drop(out.send(Out::Tracked(id, token, flight, Instant::now())));
+                }
                 let server = Arc::clone(&server);
                 let work: Work = Box::new(move || {
                     let run = || server.call(&who, run, arguments, &flight);
@@ -647,7 +718,6 @@ mod tests {
     use std::fs;
     use std::io::BufReader;
     use std::sync::atomic::AtomicI64;
-    use std::time::{Duration, Instant};
 
     use chrono::DateTime;
     use serde_json::{Value, json};
@@ -783,12 +853,19 @@ mod tests {
         served: mpsc::Receiver<io::Result<()>>,
     }
 
+    pub(crate) const OFTEN: Duration = Duration::from_millis(40);
+
     impl Wire {
         pub(crate) fn open(env: Env) -> Self {
+            Self::telling_progress(env, PROGRESS_EVERY)
+        }
+
+        pub(crate) fn telling_progress(env: Env, every: Duration) -> Self {
             let (requests, say) = io::pipe().unwrap();
             let (replies, reply) = io::pipe().unwrap();
             let (ended, served) = mpsc::channel();
-            thread::spawn(move || ended.send(serve(env, BufReader::new(requests), reply)));
+            let serve = move || serve_telling(env, BufReader::new(requests), reply, every);
+            thread::spawn(move || ended.send(serve()));
             let (hear, heard) = mpsc::channel();
             thread::spawn(move || {
                 for line in BufReader::new(replies).lines() {
@@ -814,6 +891,18 @@ mod tests {
                 "tools/call",
                 &json!({"name": name, "arguments": arguments}),
             );
+        }
+
+        pub(crate) fn call_tracked(
+            &mut self,
+            id: u64,
+            name: &str,
+            arguments: &Value,
+            token: &Value,
+        ) {
+            let params = json!({"name": name, "arguments": arguments,
+                                "_meta": {"progressToken": token}});
+            self.request(id, "tools/call", &params);
         }
 
         pub(crate) fn cancel(&mut self, id: u64) {
@@ -877,6 +966,261 @@ mod tests {
             (&json!(1), &json!(false))
         );
         assert_eq!(wire.hang_up(), [] as [Value; 0]);
+    }
+
+    pub(crate) fn progress(token: &Value, progress: u64) -> Value {
+        json!({"jsonrpc": "2.0", "method": "notifications/progress",
+               "params": {"progressToken": token, "progress": progress}})
+    }
+
+    #[test]
+    fn a_call_that_asked_for_progress_is_told_it_is_running_until_its_reply() {
+        let rig = rig(vec![], None);
+        rig.fake.hold("worktree.create");
+        let mut wire = Wire::telling_progress(rig.server.env, OFTEN);
+        let launch = json!({"project": "acme-api", "title": "Slow"});
+        wire.call_tracked(1, "herdr_launch", &launch, &json!("launch-1"));
+
+        for told in 1..=3 {
+            assert_eq!(wire.hear(), progress(&json!("launch-1"), told));
+        }
+        rig.fake.release();
+        let mut told = 4;
+        let launched = loop {
+            let heard = wire.hear();
+            if heard["id"] == 1 {
+                break heard;
+            }
+            assert_eq!(heard, progress(&json!("launch-1"), told));
+            told += 1;
+        };
+        assert!(content(&launched)["thread"].is_string(), "{launched}");
+        thread::sleep(OFTEN * 4);
+        assert_eq!(wire.hang_up(), [] as [Value; 0]);
+    }
+
+    #[test]
+    fn a_call_that_asked_for_no_progress_is_told_none() {
+        let rig = rig(vec![resumable("w1:p1", "working", 3)], None);
+        rig.fake.hold("agent.wait");
+        let mut wire = Wire::telling_progress(rig.server.env, OFTEN);
+        wire.call(1, "herdr_wait", &json!({"thread": "w1:p1"}));
+        for (id, no_token) in [(2, json!(7.0)), (3, json!(null)), (4, json!(["t"]))] {
+            wire.call_tracked(id, "herdr_wait", &json!({"thread": "w1:p1"}), &no_token);
+        }
+        until("the waits reach Herdr", || rig.fake.holding() == 4);
+        thread::sleep(OFTEN * 4);
+
+        rig.fake.release();
+        let answered: BTreeSet<u64> = (0..4).filter_map(|_| wire.hear()["id"].as_u64()).collect();
+        assert_eq!(answered, (1..=4).collect());
+        assert_eq!(wire.hang_up(), [] as [Value; 0]);
+    }
+
+    #[test]
+    fn calls_running_together_are_each_told_under_their_own_token() {
+        let rig = rig(vec![resumable("w1:p1", "idle", 3)], None);
+        rig.fake.hold("agent.get");
+        let mut wire = Wire::telling_progress(rig.server.env, OFTEN);
+        let message = json!({"thread": "w1:p1", "message": "go"});
+        wire.call_tracked(1, "herdr_send", &message, &json!("first"));
+        until("the first reach Herdr", || rig.fake.holding() == 1);
+        wire.call_tracked(2, "herdr_send", &message, &json!(7));
+
+        let mut told = BTreeMap::<String, Vec<u64>>::new();
+        while told.len() < 2 || told.values().any(|times| times.len() < 3) {
+            let heard = wire.hear();
+            assert_eq!(heard["method"], "notifications/progress", "{heard}");
+            let params = &heard["params"];
+            let times = told.entry(params["progressToken"].to_string()).or_default();
+            times.push(params["progress"].as_u64().unwrap());
+        }
+        for (token, times) in &told {
+            let counted: Vec<u64> = (1..).take(times.len()).collect();
+            assert_eq!((token, times), (token, &counted));
+        }
+        assert_eq!(
+            told.keys().collect::<Vec<_>>(),
+            [r#""first""#, "7"],
+            "the one still waiting its turn is told too"
+        );
+        rig.fake.release();
+        wire.hang_up();
+    }
+
+    fn heard_before_a_ping(wire: &mut Wire, id: u64) -> Vec<Value> {
+        wire.request(id, "ping", &json!({}));
+        let mut before = Vec::new();
+        loop {
+            match wire.hear() {
+                pinged if pinged["id"] == id => return before,
+                other => before.push(other),
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_call_is_told_nothing_more() {
+        let rig = rig(vec![], None);
+        rig.fake.hold("worktree.create");
+        let mut wire = Wire::telling_progress(rig.server.env, OFTEN);
+        let launch = json!({"project": "acme-api", "title": "Slow"});
+        wire.call_tracked(1, "herdr_launch", &launch, &json!("launch-1"));
+        assert_eq!(wire.hear(), progress(&json!("launch-1"), 1));
+
+        wire.cancel(1);
+        heard_before_a_ping(&mut wire, 2);
+        thread::sleep(OFTEN * 4);
+        assert_eq!(heard_before_a_ping(&mut wire, 3), [] as [Value; 0]);
+        rig.fake.release();
+        until("the launch finish", || {
+            rig.fake.counts().contains_key("agent.start")
+        });
+        assert_eq!(wire.hang_up(), [] as [Value; 0]);
+    }
+
+    #[test]
+    fn a_call_left_running_when_the_client_hangs_up_is_told_nothing_more() {
+        let rig = rig(vec![], None);
+        rig.fake.hold("worktree.create");
+        let mut wire = Wire::telling_progress(rig.server.env, OFTEN);
+        let launch = json!({"project": "acme-api", "title": "Slow"});
+        wire.call_tracked(1, "herdr_launch", &launch, &json!("launch-1"));
+        assert_eq!(wire.hear(), progress(&json!("launch-1"), 1));
+        heard_before_a_ping(&mut wire, 2);
+
+        let last = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(OFTEN * 6);
+                rig.fake.release();
+            });
+            wire.hang_up()
+        });
+        let told_after = |heard: &&Value| heard["method"] == "notifications/progress";
+        let on_their_way_at_the_hang_up = last.iter().filter(told_after).count();
+        assert!(on_their_way_at_the_hang_up <= 1, "{last:?}");
+        assert_eq!(last.last().unwrap()["id"], 1, "{last:?}");
+    }
+
+    struct SlowToTake {
+        taken: Arc<Mutex<Vec<u8>>>,
+        holding: mpsc::Sender<()>,
+        let_go: mpsc::Receiver<()>,
+    }
+
+    impl Write for SlowToTake {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            held(&self.taken).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let _ = self.holding.send(());
+            let _ = self.let_go.recv();
+            Ok(())
+        }
+    }
+
+    fn told_when_the_second_is_stopped_meanwhile(
+        stopped: impl FnOnce(&mut io::PipeWriter, &FakeHerdr),
+    ) -> Vec<Value> {
+        let rig = rig(
+            vec![
+                resumable("w1:p1", "working", 3),
+                resumable("w1:p2", "working", 4),
+            ],
+            None,
+        );
+        rig.fake.hold("agent.wait");
+        let (requests, mut say) = io::pipe().unwrap();
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let ((holding, held_up), (let_go, released)) = (mpsc::channel(), mpsc::channel());
+        let output = SlowToTake {
+            taken: Arc::clone(&taken),
+            holding,
+            let_go: released,
+        };
+        let env = rig.server.env;
+        let every = OFTEN * 5;
+        let serve = move || serve_telling(env, BufReader::new(requests), output, every);
+        let served = thread::spawn(serve);
+        for (id, pane) in [(1, "w1:p1"), (2, "w1:p2")] {
+            let wait = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+                "name": "herdr_wait", "arguments": {"thread": pane},
+                "_meta": {"progressToken": id}}});
+            writeln!(say, "{wait}").unwrap();
+        }
+        writeln!(say, r#"{{"jsonrpc":"2.0","id":0,"method":"ping"}}"#).unwrap();
+        held_up.recv_timeout(PROMPTLY).expect("the ping answered");
+        until("the waits reach Herdr", || rig.fake.holding() == 2);
+        thread::sleep(every * 2);
+        let_go.send(()).unwrap();
+        held_up.recv_timeout(PROMPTLY).expect("progress in time");
+        stopped(&mut say, &rig.fake);
+        drop(let_go);
+        rig.fake.release();
+        drop(say);
+        served.join().unwrap().unwrap();
+        let taken = String::from_utf8(held(&taken).clone()).unwrap();
+        let said = taken.lines().skip(1);
+        said.map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_call_cancelled_while_another_is_told_its_progress_is_told_none() {
+        let told = told_when_the_second_is_stopped_meanwhile(|say, _| {
+            let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                                "params": {"requestId": 2}});
+            writeln!(say, "{cancel}").unwrap();
+            thread::sleep(Duration::from_millis(300));
+        });
+        assert_eq!(told[0], progress(&json!(1), 1), "{told:?}");
+        let of_the_second = |said: &&Value| said["params"]["progressToken"] == 2 || said["id"] == 2;
+        assert_eq!(told.iter().find(of_the_second), None, "{told:?}");
+    }
+
+    #[test]
+    fn a_call_left_while_another_is_told_its_progress_is_told_none() {
+        let told = told_when_the_second_is_stopped_meanwhile(|say, fake| {
+            let closed = mem::replace(say, io::pipe().unwrap().1);
+            drop(closed);
+            for _ in 0..2 {
+                assert!(fake.held_is_dropped(Duration::from_secs(1)));
+            }
+        });
+        assert_eq!(told[0], progress(&json!(1), 1), "{told:?}");
+        let cancelled = |reply: &Value| content(reply)["error"]["code"] == "cancelled";
+        assert_eq!(
+            (told.len(), told[1..].iter().all(cancelled)),
+            (3, true),
+            "{told:?}"
+        );
+    }
+
+    #[test]
+    fn progress_no_client_takes_ends_the_waits_like_a_reply_would() {
+        let rig = rig(vec![resumable("w1:p1", "working", 3)], None);
+        rig.fake.hold("agent.wait");
+        let (requests, mut say) = io::pipe().unwrap();
+        let (replies, reply) = io::pipe().unwrap();
+        let env = rig.server.env;
+        let serve = move || serve_telling(env, BufReader::new(requests), reply, OFTEN * 5);
+        let served = thread::spawn(serve);
+        let wait = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "herdr_wait", "arguments": {"thread": "w1:p1"},
+            "_meta": {"progressToken": 1}}});
+        writeln!(say, "{wait}").unwrap();
+        until("the wait reach Herdr", || rig.fake.holding() == 1);
+        drop(replies);
+
+        assert!(
+            rig.fake.held_is_dropped(Duration::from_secs(1)),
+            "the wait went on with no client to tell"
+        );
+        drop(say);
+        let ended = served.join().unwrap();
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]
