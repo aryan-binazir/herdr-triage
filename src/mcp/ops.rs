@@ -18,7 +18,7 @@ use crate::picker::Item;
 use crate::session::{Outcome, Session};
 use crate::triage::{Action, Display, Park, Status, Want};
 
-/// Inside the five minutes the README tells Codex to allow (it allows 60 by default).
+/// Inside the five minutes docs/mcp.md tells Codex to allow (it allows 60 by default).
 pub const LAUNCH_BUDGET: Duration = Duration::from_secs(240);
 const RESERVED_AFTER_CHECKOUT: Duration = Duration::from_secs(60);
 const START_TIMEOUT: Duration = Duration::from_secs(40);
