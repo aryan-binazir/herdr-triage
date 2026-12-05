@@ -301,7 +301,8 @@ export class AgentList {
   }
 
   // `settling`: the steps park or close an agent that must not be busy. Core is asked once more
-  // right before the step that does it, after every wait: a turn can start during them.
+  // before each of them, after every wait: a turn can start during any, and a label alone can
+  // settle a tab that is already put away.
   async carry(thread, steps, keepKeyboard = false, settling = false) {
     const { address } = thread;
     const left = this.left;
@@ -312,7 +313,7 @@ export class AgentList {
       try {
         for (const [kind, ...step] of steps) {
           if (keepKeyboard && left === this.left) { this.holding = Date.now() + 600; this.glancing = false; }
-          if (settling && (kind === "close" || step[0] === "tab.settle")) {
+          if (settling) {
             const busy = await busyInCore(thread.agent);
             if (busy) throw new Error(`can't settle a ${busy} agent`);
           }
@@ -364,7 +365,10 @@ export class AgentList {
       let resume = null, busy;
       try {
         busy = await busyInCore(thread.agent);
-        if (!busy && verb === "settle") resume = await session(thread.agent);
+        if (!busy && verb === "settle") {
+          resume = await session(thread.agent);
+          busy = await busyInCore(thread.agent);
+        }
       } catch (error) { return notify({ title: `can't read ${name}'s session: ${error?.message ?? error}`, level: "warning", timeout: 6000 }); }
       const fresh = this.threads().find(other => other.address === thread.address);
       if (!fresh) return;
