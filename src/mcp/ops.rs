@@ -489,7 +489,7 @@ fn triage_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_organize",
             title: "Triage a thread",
-            description: "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze / wake: hide it until `until` or for `minutes`. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing, though a snooze given in `minutes` counts from the call. Snoozing closes the agent's pane when the agent can be reopened later and is neither working nor blocked; closing the last pane of a workspace leaves a blank tab there. Settling, forgetting and undo are herdr_retire's.",
+            description: "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze / wake: hide it until `until` or for `minutes`. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing; a snooze asked for again starts over. Snoozing closes the agent's pane when the agent can be reopened later and is neither working nor blocked; closing the last pane of a workspace leaves a blank tab there. Settling, forgetting and undo are herdr_retire's.",
             properties: json!({
                 "action": {"type": "string", "enum": Verb::LISTED},
                 "thread": thread,
@@ -500,13 +500,13 @@ fn triage_tools() -> Vec<Tool> {
             required: &["action", "thread"],
             read_only: false,
             destructive: false,
-            idempotent: true,
+            idempotent: false,
             run: Run::Plain(organize_tool),
         },
         Tool {
             name: "herdr_retire",
             title: "Settle, forget or undo",
-            description: "The triage changes that close or drop something, kept apart from herdr_organize so a client can ask the user before each. settle: done with the thread. It closes the agent's pane (herdr_organize's `unsettle` brings the agent back with its conversation); closing the last pane of a workspace leaves a blank tab there. Refused on a working or blocked agent; on a settled thread it changes nothing. forget: drop a closed thread from the list for good, only when the user asks. undo: take back the last triage change, whoever made it and on whichever thread; takes only `action`.",
+            description: "The triage changes that close or drop something, kept apart from herdr_organize so a client can ask the user before each. settle: done with the thread. It closes the agent's pane when the agent can be reopened later (herdr_organize's `unsettle` brings it back with its conversation); closing the last pane of a workspace leaves a blank tab there. Refused on a working or blocked agent; on a settled thread it changes nothing. forget: drop a closed thread from the list for good, only when the user asks. undo: take back the last triage change, whoever made it and on whichever thread; takes only `action`.",
             properties: json!({
                 "action": {"type": "string", "enum": Retire::LISTED},
                 "thread": {"type": "string", "description": "For settle and forget: a thread id from herdr_threads or herdr_launch, or its pane id."},
@@ -1582,8 +1582,7 @@ impl Retire {
     const LISTED: [Retire; 3] = [Retire::Settle, Retire::Forget, Retire::Undo];
 }
 
-/// Says where an action `herdr_organize` does not take is taken, when `herdr_retire` takes it.
-pub(super) fn retires(arguments: &Value, retired: &[&str]) -> Result<(), Failure> {
+pub(super) fn moved_to_retire(arguments: &Value, retired: &[&str]) -> Result<(), Failure> {
     match arguments["action"].as_str() {
         Some(action) if retired.contains(&action) => Err(Failure::new(
             "invalid_arguments",
@@ -1626,7 +1625,7 @@ pub(super) fn snooze_until(
 }
 
 fn organize_tool(call: &mut Call, arguments: Value) -> Done {
-    retires(&arguments, &["settle", "forget", "undo"])?;
+    moved_to_retire(&arguments, &["settle", "forget", "undo"])?;
     let args: OrganizeArgs = decode(arguments)?;
     let action = match args.action {
         Verb::Rename => None,
@@ -1665,25 +1664,25 @@ fn retire_tool(call: &mut Call, arguments: Value) -> Done {
         action: Retire,
         thread: Option<String>,
     }
+    let names_a_thread = arguments.get("thread").is_some();
     let args: Args = decode(arguments)?;
     let invalid = |message: &str| Failure::new("invalid_arguments", message);
-    let outcome = match (args.action, args.thread.as_deref()) {
-        (Retire::Undo, None) => call.session.undo()?,
-        (Retire::Undo, Some(_)) => {
+    let (action, id) = match (args.action, args.thread.as_deref()) {
+        (Retire::Undo, _) if names_a_thread => {
             return Err(invalid(
                 "undo takes only `action`: it takes back the last change, whichever thread it was on",
             ));
         }
-        (_, None) => return Err(invalid("`thread` is required for every action but undo")),
-        (action, Some(id)) => {
-            let action = match action {
-                Retire::Forget => Action::Forget,
-                _ => Action::Ensure(Want::Settled),
-            };
-            let key = call.threads()?.find(id)?.row.key.clone();
-            call.session.act(&key, action)?
+        (Retire::Undo, _) => {
+            let undone = call.session.undo()?;
+            return triaged(call, undone);
         }
+        (_, None) => return Err(invalid("`thread` is required for every action but undo")),
+        (Retire::Settle, Some(id)) => (Action::Ensure(Want::Settled), id),
+        (Retire::Forget, Some(id)) => (Action::Forget, id),
     };
+    let key = call.threads()?.find(id)?.row.key.clone();
+    let outcome = call.session.act(&key, action)?;
     triaged(call, outcome)
 }
 

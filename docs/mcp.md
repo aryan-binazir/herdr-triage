@@ -238,12 +238,11 @@ missing that you turned the server off.
   refused, since the terminal would act on them as keys.
 - **Triage is two tools**, so a client can let an agent pin, snooze and rename without asking
   and still ask you before it settles, forgets or undoes. `herdr_retire` is marked destructive
-  (`destructiveHint`) and `herdr_organize` is not; `herdr_organize` is also marked safe to
-  repeat (`idempotentHint`), as an action already in effect changes nothing. Two repeats do
-  leave a mark: a snooze given in `minutes` counts from the later call, and a rename to the same
-  title still counts as the last change, the one `undo` takes back. A snooze can still close an agent's pane, as below;
-  the agent comes back with its conversation when it wakes. Asked for `settle`, `forget` or
-  `undo`, `herdr_organize` changes nothing and names `herdr_retire`.
+  (`destructiveHint`) and `herdr_organize` is not. Neither is marked safe to repeat
+  (`idempotentHint`): an action already in effect changes nothing, but a snooze asked for again
+  starts over, and a repeated `undo` could take back a newer change. A snooze can still close an
+  agent's pane, as below, and the thread stays in the list to reopen. Asked for `settle`,
+  `forget` or `undo`, `herdr_organize` changes nothing and names `herdr_retire`.
 - **Triage follows the [triage rules](plugin.md#triage-rules)**, with one difference: the caller names the state it wants, so
   settling a settled thread changes nothing where the picker's key would unsettle it. Settling or
   snoozing can close an agent's pane; settling a working or blocked agent is refused and snoozing
@@ -326,7 +325,7 @@ the server agree. Waits, launches and cancellation behave as in the terminal. Wh
 - `herdr_organize` has no `reopen` and its `rename` names the tab; `herdr_retire` has `settle`
   alone, with no `forget` or `undo`, and always takes a `thread`. Settling there puts a tab away
   with its agent still running and closes nothing, so neither tool is marked destructive, and
-  both are marked safe to repeat. As in
+  `herdr_retire` is marked safe to repeat. As in
   the plugin, settling a working or blocked agent and marking one unread are refused, and an
   action already in effect changes nothing. Here the refusal is `agent_working` or
   `agent_blocked`, where the plugin's is `refused`. One action that looks in effect and is

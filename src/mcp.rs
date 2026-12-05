@@ -1409,11 +1409,9 @@ mod tests {
             marked("destructiveHint"),
             ["herdr_interrupt", "herdr_retire"]
         );
-        assert_eq!(marked("idempotentHint"), ["herdr_organize"]);
         for tool in listed["result"]["tools"].as_array().unwrap() {
             let hints = &tool["annotations"];
-            let told = hints.get("idempotentHint").is_some();
-            assert_eq!(told, tool["name"] == "herdr_organize", "{tool}");
+            assert!(hints.get("idempotentHint").is_none(), "{tool}");
         }
     }
 
@@ -2890,11 +2888,16 @@ mod tests {
             "herdr_organize",
             json!({"action": "pin", "thread": "w1:p1"}),
         );
-        let on_a_thread = json!({"action": "undo", "thread": "w1:p1"});
-        let error = rig.failure("herdr_retire", on_a_thread);
-        assert_eq!(error["code"], "invalid_arguments");
-        let said = error["message"].as_str().unwrap();
-        assert!(said.contains("undo takes only `action`"), "{said}");
+        for thread in [json!("w1:p1"), Value::Null] {
+            let on_a_thread = json!({"action": "undo", "thread": thread});
+            let error = rig.failure("herdr_retire", on_a_thread);
+            assert_eq!(error["code"], "invalid_arguments", "{thread}");
+            let said = error["message"].as_str().unwrap();
+            assert!(
+                said.contains("undo takes only `action`"),
+                "{thread}: {said}"
+            );
+        }
         let undone = rig.ok("herdr_retire", json!({"action": "undo"}));
         assert_eq!(undone["thread"]["pinned"], false);
     }

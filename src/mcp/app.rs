@@ -16,8 +16,8 @@ use super::ops::{
     Awaited, Done, Failure, GONE, KEY_GAP, LIST_DEFAULT, LaunchArgs, NEVER_STOPPED, NOT_MID_TURN,
     READ_DEFAULT_CHARS, READ_DEFAULT_LINES, READ_MAX_CHARS, READ_MAX_LINES, Run, SENT, Tool,
     WAIT_DEFAULT_MS, WAIT_MAX_MS, WaitArgs, after_interrupt, after_launch, after_wait, cancelled,
-    capabilities, decode, interrupt_keys, one_line, out_of_time, own_thread, retires, rfc3339,
-    selection_json, slug, snooze_until, stopped_thread, suffix, typeable, wait_threads,
+    capabilities, decode, interrupt_keys, moved_to_retire, one_line, out_of_time, own_thread,
+    rfc3339, selection_json, slug, snooze_until, stopped_thread, suffix, typeable, wait_threads,
     waited_for_several,
 };
 use crate::herdr::compact_screen;
@@ -936,7 +936,7 @@ fn triage_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_organize",
             title: "Triage a thread",
-            description: "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze / wake: hide it until `until` or for `minutes`. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing, though a snooze given in `minutes` counts from the call. Snoozing puts the thread's tab away without closing it: its agent keeps running, and the app brings the tab back when the agent finishes or blocks. Pinning a put-away thread, or marking it unread, brings it back too. Marking a working or blocked agent unread is refused with `agent_working` or `agent_blocked`. Settling is herdr_retire's.",
+            description: "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze / wake: hide it until `until` or for `minutes`. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing; a snooze asked for again starts over. Snoozing puts the thread's tab away without closing it: its agent keeps running, and the app brings the tab back when the agent finishes or blocks. Pinning a put-away thread, or marking it unread, brings it back too. Marking a working or blocked agent unread is refused with `agent_working` or `agent_blocked`. Settling is herdr_retire's.",
             properties: json!({
                 "action": {"type": "string", "enum": Verb::LISTED},
                 "thread": thread.clone(),
@@ -947,7 +947,7 @@ fn triage_tools() -> Vec<Tool> {
             required: &["action", "thread"],
             read_only: false,
             destructive: false,
-            idempotent: true,
+            idempotent: false,
             run: Run::App(organize_tool),
         },
         Tool {
@@ -970,7 +970,6 @@ fn triage_tools() -> Vec<Tool> {
 #[derive(Deserialize, serde::Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Verb {
-    /// `herdr_retire`'s: `herdr_organize` does not take it.
     #[serde(skip_deserializing)]
     Settle,
     Unsettle,
@@ -1780,7 +1779,7 @@ impl Organize {
 }
 
 fn organize_tool(call: &Call, arguments: Value) -> Done {
-    retires(&arguments, &["settle"])?;
+    moved_to_retire(&arguments, &["settle"])?;
     triage(call, &decode(arguments)?)
 }
 
@@ -4117,7 +4116,7 @@ exit 0
     }
 
     #[test]
-    fn the_apps_settle_closes_nothing_so_no_app_triage_tool_is_marked_destructive() {
+    fn the_apps_settle_closes_nothing_and_is_safe_to_repeat() {
         let rig = rig();
         let listed = rig.request("tools/list", json!({}));
         let marked = |hint: &str| -> Vec<&str> {
@@ -4126,7 +4125,7 @@ exit 0
             marked.map(|tool| tool["name"].as_str().unwrap()).collect()
         };
         assert_eq!(marked("destructiveHint"), ["herdr_interrupt"]);
-        assert_eq!(marked("idempotentHint"), ["herdr_organize", "herdr_retire"]);
+        assert_eq!(marked("idempotentHint"), ["herdr_retire"]);
     }
 
     fn three_spaces(rig: &Rig) -> (PathBuf, PathBuf, PathBuf) {
