@@ -1,8 +1,8 @@
-use std::collections::BTreeSet;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -106,12 +106,13 @@ pub struct Call<'a> {
     herdr: Herdr,
     session: Session,
     config: &'a Config,
-    caller: Option<Caller>,
+    pub(super) caller: Option<Caller>,
+    pub(super) before_worktree: Option<super::BeforeWorktree<'a>>,
 }
 
 #[derive(Clone)]
-struct Caller {
-    launched_by: String,
+pub(super) struct Caller {
+    pub(super) launched_by: String,
     workspace: Option<String>,
 }
 
@@ -156,6 +157,7 @@ impl<'a> Call<'a> {
             herdr,
             session: (env.session)()?.for_tool_caller(env.caller_pane.clone()),
             caller: None,
+            before_worktree: None,
         })
     }
 
@@ -238,6 +240,28 @@ impl<'a> Call<'a> {
         }
         Ok(workspaces)
     }
+}
+
+pub(super) fn caller_for_sure(env: &Env, client: &str) -> Result<Caller, Failure> {
+    let outside = Caller {
+        launched_by: format!("client:{client}"),
+        workspace: None,
+    };
+    let Some(pane) = &env.caller_pane else {
+        return Ok(outside);
+    };
+    let mut herdr = Herdr::at(&env.socket)?;
+    let pane = match herdr.request("pane.get", &json!({"pane_id": pane}), QUICK)? {
+        Ok(mut found) => found["pane"].take(),
+        Err(_refused) => return Ok(outside),
+    };
+    Ok(match pane["terminal_id"].as_str() {
+        Some(terminal) => Caller {
+            launched_by: format!("terminal:{terminal}"),
+            workspace: pane["workspace_id"].as_str().map(str::to_owned),
+        },
+        None => outside,
+    })
 }
 
 pub fn config(env: &Env) -> Result<Config, Failure> {
@@ -398,7 +422,7 @@ fn starting_tools() -> Vec<Tool> {
                 "branch": {"type": "string", "description": "The new worktree's branch. An existing one is checked out as it is, ignoring `base`."},
                 "base": {"type": "string", "description": "The ref the new branch starts from, such as origin/main."},
                 "label": {"type": "string", "description": "The new workspace's name in Herdr. Left out: the branch's name, without the random suffix of one named after the title."},
-                "request_id": {"type": "string", "description": "Any unique string. Repeat it when retrying a launch whose answer you did not get, so it is not started twice. Remembered only until this server restarts: after that, the same id starts a new launch."},
+                "request_id": {"type": "string", "description": "Any unique string. Repeat it, with the same arguments, when retrying a launch whose answer you did not get, so it is not started twice. A launch that got as far as its worktree is remembered for a day, across restarts of this server; repeated with other arguments it is refused."},
             }),
             required: &["title"],
             read_only: false,
@@ -828,6 +852,8 @@ pub fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done
     if checkout.is_zero() {
         return Err(out_of_time());
     }
+    call.before_worktree
+        .map_or(Ok(()), |before| before(&branch))?;
     let opened = open_worktree(
         call,
         config,
@@ -1014,37 +1040,50 @@ fn detail(fields: &[(&str, Value)]) -> Map<String, Value> {
 /// One sender at a time at a pane's prompt. A launch types its first message beside other calls:
 /// a message sent to the new thread meanwhile waits, finds the agent in the turn that started,
 /// and is refused rather than typed into it.
-struct Typing(String);
-
-static TYPING: (Mutex<BTreeSet<String>>, Condvar) = (Mutex::new(BTreeSet::new()), Condvar::new());
+struct Typing(fs::File);
 
 impl Typing {
-    fn at(pane: &str) -> Self {
-        let (typing, done) = &TYPING;
-        let mut typing = typing.lock().unwrap_or_else(PoisonError::into_inner);
-        while typing.contains(pane) {
-            typing = done.wait(typing).unwrap_or_else(PoisonError::into_inner);
+    fn at(env: &Env, pane: &str, deadline: Instant) -> Result<Self, Failure> {
+        let dir = env.state.join("typing");
+        fs::create_dir_all(&dir)?;
+        let at = format!("{}\0{pane}", env.herdr_key());
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(format!("{:016x}.lock", crate::store::fnv1a(at.as_bytes()))))?;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(Self(lock)),
+                Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(Failure::new(
+                        "agent_working",
+                        "another server is still typing a message into it: herdr_wait for the \
+                         turn that starts, then send.",
+                    ));
+                }
+            }
         }
-        typing.insert(pane.to_owned());
-        Self(pane.to_owned())
     }
 }
 
+/// A child spawned meanwhile shares the file until it execs, so closing alone may not release it.
 impl Drop for Typing {
     fn drop(&mut self) {
-        let (typing, done) = &TYPING;
-        typing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.0);
-        done.notify_all();
+        let _ = self.0.unlock();
     }
 }
 
 /// Herdr's `agent.prompt` wait counts a turn already running, so a message to an agent mid-turn
 /// is refused before it goes.
 fn prompt(call: &mut Call, pane: &str, text: &str, deadline: Instant) -> Result<(), Failure> {
-    let _typing = Typing::at(pane);
+    let another_senders_turn = QUICK + Duration::from_millis(TURN_START_MS) + MARGIN;
+    let until = deadline.min(Instant::now() + another_senders_turn);
+    let _typing = Typing::at(call.env, pane, until)?;
     let status = call.ask("agent.get", &json!({"target": pane}), QUICK)?;
     if status["agent"]["agent_status"] == "working" {
         return Err(Failure::new(

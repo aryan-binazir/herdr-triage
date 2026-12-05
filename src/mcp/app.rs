@@ -84,6 +84,7 @@ pub struct Call<'a> {
     deadline: Option<Instant>,
     /// Set, the app's programs this call runs are killed and it ends with `cancelled`.
     stop: &'a AtomicBool,
+    pub(super) before_worktree: Option<super::BeforeWorktree<'a>>,
 }
 
 impl<'a> Call<'a> {
@@ -106,6 +107,7 @@ impl<'a> Call<'a> {
             caller,
             deadline: None,
             stop: &NEVER_STOPPED,
+            before_worktree: None,
         })
     }
 
@@ -849,7 +851,7 @@ fn starting_tools() -> Vec<Tool> {
                 "branch": {"type": "string", "description": "The new worktree's branch. An existing one is checked out as it is, ignoring `base`."},
                 "base": {"type": "string", "description": "The ref the new branch starts from, such as origin/main."},
                 "label": {"type": "string", "description": "The new space's name in the app. Left out: the branch's name, without the random suffix of one named after the title."},
-                "request_id": {"type": "string", "description": "Any unique string. Repeat it when retrying a launch whose answer you did not get, so it is not started twice. Remembered only until this server restarts: after that, the same id starts a new launch."},
+                "request_id": {"type": "string", "description": "Any unique string. Repeat it, with the same arguments, when retrying a launch whose answer you did not get, so it is not started twice. A launch that got as far as its worktree is remembered for a day, across restarts of this server; repeated with other arguments it is refused."},
             }),
             required: &["title"],
             read_only: false,
@@ -1127,6 +1129,10 @@ fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done {
         &branch,
         base,
         call.deadline,
+        || {
+            call.before_worktree
+                .map_or(Ok(()), |before| before(&branch))
+        },
     )?;
 
     let left = |mut failure: Failure| {
@@ -1343,6 +1349,7 @@ fn add_worktree(
     branch: &str,
     base: Option<&str>,
     until: Option<Instant>,
+    before_worktree: impl FnOnce() -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let asked = [
         "rev-parse",
@@ -1358,7 +1365,7 @@ fn add_worktree(
         let (of, top) = (dir(), dir());
         let here = fs::canonicalize(path).ok();
         if of.as_deref() == Some(repository) && top == here && said.next() == Some(branch) {
-            return Ok(());
+            return before_worktree();
         }
     }
     let known = format!("refs/heads/{branch}");
@@ -1379,6 +1386,7 @@ fn add_worktree(
     // Naming the branch has a retry answered with this failure, so one that began nothing names
     // none.
     let patience = git_patience(until).ok_or_else(out_of_time)?;
+    before_worktree()?;
     let asked = |failure: Failure| {
         failure
             .with("branch", branch)
@@ -2112,6 +2120,8 @@ exit 0
                 socket: self.at("no-herdr.sock"),
                 config: Some(self.at("mcp.yaml")),
                 caller_pane: None,
+                state: self.at("state"),
+                client_id: None,
                 session: Box::new(|| Err(io::Error::other("the app has no session"))),
                 transcripts: Roots::under(&self.dir.path().canonicalize().unwrap()),
                 app: Some(Desktop {
@@ -5236,6 +5246,18 @@ exit 0
         let answers = rig.calls(&[launch.clone(), launch.clone()]);
         assert_eq!(answers[0].as_ref().unwrap()["thread"], "t4");
         assert_eq!(answers[0], answers[1]);
+        assert_eq!(rig.started().len(), 1);
+        assert_eq!(worktrees(&acme), 3);
+    }
+
+    #[test]
+    fn a_launch_retried_in_a_later_server_process_answers_with_the_first_and_opens_nothing() {
+        let rig = rig();
+        let (acme, ..) = launching(&rig);
+        let launch = json!({"project": "acme-api", "title": "Once", "request_id": "r1"});
+        let first = rig.tool("herdr_launch", launch.clone());
+        assert_eq!(first.as_ref().unwrap()["thread"], "t4");
+        assert_eq!(rig.tool("herdr_launch", launch), first);
         assert_eq!(rig.started().len(), 1);
         assert_eq!(worktrees(&acme), 3);
     }

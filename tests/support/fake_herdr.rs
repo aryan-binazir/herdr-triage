@@ -192,6 +192,12 @@ impl FakeHerdr {
         }
     }
 
+    #[allow(dead_code, reason = "only the unit tests hold a request open")]
+    pub fn drop_held(&self) {
+        *self.held_method.lock().unwrap() = None;
+        self.held.lock().unwrap().clear();
+    }
+
     /// Whether the caller of the one held request hangs up within `patience`.
     #[allow(dead_code, reason = "only the unit tests hold a request open")]
     pub fn held_is_dropped(&self, patience: std::time::Duration) -> bool {
