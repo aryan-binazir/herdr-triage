@@ -314,7 +314,8 @@ the server agree. Waits, launches and cancellation behave as in the terminal. Wh
   thread it made (`agent_prompt_stalled` when the first message was being typed, which may have
   gone in). A client started outside a Herdr terminal
   has to pass `project`, and a space on another machine takes no launch.
-- `herdr_organize` has no `reopen`, `undo` or `forget`, and its `rename` names the tab. As in
+- `herdr_organize` has no `reopen`, `undo` or `forget`, so every action takes a `thread` and
+  its schema requires one. Its `rename` names the tab. As in
   the plugin, it refuses to settle a working or blocked agent and to mark one unread, and an
   action already in effect changes nothing. Here the refusal is `agent_working` or
   `agent_blocked`, where the plugin's is `refused`. One action that looks in effect and is

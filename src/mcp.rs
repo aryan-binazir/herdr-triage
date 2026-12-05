@@ -1298,6 +1298,9 @@ mod tests {
                 }
                 "herdr_wait" => (Some("invalid_arguments"), Some("invalid_arguments")),
                 "herdr_threads" => (Some("project_not_found"), None),
+                "herdr_organize" if required_only.get("thread").is_some() => {
+                    (Some("thread_not_found"), Some("thread_not_found"))
+                }
                 "herdr_organize" => (Some("thread_not_found"), Some("invalid_arguments")),
                 other => panic!("say what {other} answers when its arguments are taken"),
             };

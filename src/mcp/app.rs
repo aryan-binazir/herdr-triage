@@ -929,7 +929,7 @@ fn thread_tools() -> Vec<Tool> {
                 "minutes": {"type": "integer", "minimum": 1, "description": "For snooze: how long from now."},
                 "title": {"type": "string", "description": "For rename."},
             }),
-            required: &["action"],
+            required: &["action", "thread"],
             read_only: false,
             destructive: false,
             run: Run::App(organize_tool),
@@ -1731,7 +1731,7 @@ fn keep_up(call: &Call, threads: &mut [Thread]) {
 #[serde(deny_unknown_fields)]
 struct Organize {
     action: Verb,
-    thread: Option<String>,
+    thread: String,
     until: Option<String>,
     minutes: Option<i64>,
     title: Option<String>,
@@ -1750,10 +1750,7 @@ impl Organize {
 
 fn organize_tool(call: &Call, arguments: Value) -> Done {
     let args: Organize = decode(arguments)?;
-    let id = args
-        .thread
-        .as_deref()
-        .ok_or_else(|| Failure::new("invalid_arguments", "`thread` is required"))?;
+    let id = args.thread.as_str();
     let snooze = args.snooze_labels((call.app.now_ms)())?;
     let listing = call.listing()?;
     let thread = call.find(&listing, id)?;
@@ -4031,14 +4028,6 @@ exit 0
             let said = error["message"].as_str().unwrap();
             assert!(said.contains("expected one of `settle`, `unsettle`, `snooze`, `wake`, `pin`, `unpin`, `mark_unread`, `mark_read`, `rename`"), "{said}");
         }
-        let error = rig.failure("herdr_organize", json!({"action": "pin"}));
-        assert_eq!(error["code"], "invalid_arguments");
-        assert!(
-            error["message"]
-                .as_str()
-                .unwrap()
-                .contains("`thread` is required")
-        );
         assert!(rig.ran().is_empty());
     }
 
@@ -5125,7 +5114,12 @@ exit 0
             }
             schemas
         };
-        assert_eq!(schemas(tools()), schemas(crate::mcp::ops::tools()));
+        let mut the_tuis = schemas(crate::mcp::ops::tools());
+        let organize = the_tuis.iter_mut().find(|tool| tool[0] == "herdr_organize");
+        let required = &mut organize.unwrap()[1]["required"];
+        assert_eq!(*required, json!(["action"]), "its undo takes no thread");
+        *required = json!(["action", "thread"]);
+        assert_eq!(schemas(tools()), the_tuis);
     }
 
     #[test]
