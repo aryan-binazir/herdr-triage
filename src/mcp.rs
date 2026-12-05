@@ -2711,7 +2711,7 @@ mod tests {
         );
         assert_eq!(end["truncated"], true);
 
-        rig.ok("herdr_organize", json!({"thread": id, "action": "settle"}));
+        rig.ok("herdr_retire", json!({"thread": id, "action": "settle"}));
         let closed = rig.ok("herdr_read", asked);
         assert_eq!(closed["open"], false);
         assert_eq!(closed["messages"][1]["text"], "Fixed: it raced.");
