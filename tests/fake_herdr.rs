@@ -1480,7 +1480,7 @@ fn an_mcp_client_reopens_a_thread_with_the_options_its_agent_was_started_with() 
     let herdr = FakeHerdr::start(vec![codex, agent("w1:p2", "idle", 4)]);
     let thread = "session:codex:id:id-1";
     let settled = herdr.mcp_tool(
-        "herdr_organize",
+        "herdr_retire",
         &json!({"action": "settle", "thread": thread}),
     );
     assert_eq!(settled["thread"]["open"], false, "{settled}");
@@ -1493,6 +1493,25 @@ fn an_mcp_client_reopens_a_thread_with_the_options_its_agent_was_started_with() 
         herdr.take("pane.send_input")[0]["text"],
         "command codex -m gpt --sandbox workspace-write resume id-1"
     );
+}
+
+#[test]
+fn an_mcp_client_settles_then_forgets_a_thread_through_the_retire_tool() {
+    let mut claude = agent("w1:p1", "idle", 3);
+    claude["agent_session"] = json!({
+        "source": "herdr:claude", "agent": "claude", "kind": "id", "value": "id-1"
+    });
+    let herdr = FakeHerdr::start(vec![claude, agent("w1:p2", "idle", 4)]);
+    let thread = "session:claude:id:id-1";
+    let retire = |action: &str| json!({"action": action, "thread": thread});
+    let settled = herdr.mcp_tool("herdr_retire", &retire("settle"));
+    assert_eq!(settled["thread"]["open"], false, "{settled}");
+    assert_eq!(herdr.take("pane.close").len(), 1);
+
+    herdr.mcp_tool("herdr_retire", &retire("forget"));
+    let listed = herdr.mcp_tool("herdr_threads", &json!({"include_settled": true}));
+    let kept: Vec<&Value> = listed["threads"].as_array().unwrap().iter().collect();
+    assert!(kept.iter().all(|kept| kept["thread"] != thread), "{listed}");
 }
 
 #[test]

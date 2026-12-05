@@ -16,7 +16,7 @@ use super::ops::{
     Awaited, Done, Failure, GONE, KEY_GAP, LIST_DEFAULT, LaunchArgs, NEVER_STOPPED, NOT_MID_TURN,
     READ_DEFAULT_CHARS, READ_DEFAULT_LINES, READ_MAX_CHARS, READ_MAX_LINES, Run, SENT, Tool,
     WAIT_DEFAULT_MS, WAIT_MAX_MS, WaitArgs, after_interrupt, after_launch, after_wait, cancelled,
-    capabilities, decode, interrupt_keys, one_line, out_of_time, own_thread, rfc3339,
+    capabilities, decode, interrupt_keys, one_line, out_of_time, own_thread, retires, rfc3339,
     selection_json, slug, snooze_until, stopped_thread, suffix, typeable, wait_threads,
     waited_for_several,
 };
@@ -803,6 +803,7 @@ fn find_project<'l>(
 pub fn tools() -> Vec<Tool> {
     let mut tools = starting_tools();
     tools.extend(thread_tools());
+    tools.extend(triage_tools());
     tools
 }
 
@@ -816,6 +817,7 @@ fn starting_tools() -> Vec<Tool> {
             required: &[],
             read_only: true,
             destructive: false,
+            idempotent: false,
             run: Run::App(projects_tool),
         },
         Tool {
@@ -826,6 +828,7 @@ fn starting_tools() -> Vec<Tool> {
             required: &[],
             read_only: true,
             destructive: false,
+            idempotent: false,
             run: Run::App(capabilities_tool),
         },
         Tool {
@@ -847,6 +850,7 @@ fn starting_tools() -> Vec<Tool> {
             required: &["title"],
             read_only: false,
             destructive: false,
+            idempotent: false,
             run: Run::AppLaunch(launch_tool),
         },
     ]
@@ -863,6 +867,7 @@ fn thread_tools() -> Vec<Tool> {
             required: &["thread", "message"],
             read_only: false,
             destructive: false,
+            idempotent: false,
             run: Run::App(send_tool),
         },
         Tool {
@@ -877,6 +882,7 @@ fn thread_tools() -> Vec<Tool> {
             required: &["thread"],
             read_only: true,
             destructive: false,
+            idempotent: false,
             run: Run::App(read_tool),
         },
         Tool {
@@ -891,6 +897,7 @@ fn thread_tools() -> Vec<Tool> {
             required: &[],
             read_only: true,
             destructive: false,
+            idempotent: false,
             run: Run::AppWait(wait_tool),
         },
         Tool {
@@ -901,6 +908,7 @@ fn thread_tools() -> Vec<Tool> {
             required: &["thread"],
             read_only: false,
             destructive: true,
+            idempotent: false,
             run: Run::App(interrupt_tool),
         },
         Tool {
@@ -916,15 +924,22 @@ fn thread_tools() -> Vec<Tool> {
             required: &[],
             read_only: true,
             destructive: false,
+            idempotent: false,
             run: Run::App(threads_tool),
         },
+    ]
+}
+
+fn triage_tools() -> Vec<Tool> {
+    let thread = json!({"type": "string", "description": "A thread id from herdr_threads or herdr_launch: its agent's terminal, such as t7."});
+    vec![
         Tool {
             name: "herdr_organize",
             title: "Triage a thread",
-            description: "Change a thread's place in the user's triage list. settle / unsettle: done with it, or not after all. snooze / wake: hide it until `until` or for `minutes`. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing. Settling and snoozing put the thread's tab away without closing it: its agent keeps running, and the app brings the tab back when the agent finishes or blocks. Pinning a put-away thread, or marking it unread, brings it back too. Settling a working or blocked agent, or marking one unread, is refused with `agent_working` or `agent_blocked`.",
+            description: "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze / wake: hide it until `until` or for `minutes`. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing, though a snooze given in `minutes` counts from the call. Snoozing puts the thread's tab away without closing it: its agent keeps running, and the app brings the tab back when the agent finishes or blocks. Pinning a put-away thread, or marking it unread, brings it back too. Marking a working or blocked agent unread is refused with `agent_working` or `agent_blocked`. Settling is herdr_retire's.",
             properties: json!({
                 "action": {"type": "string", "enum": Verb::LISTED},
-                "thread": thread,
+                "thread": thread.clone(),
                 "until": {"type": "string", "description": "For snooze: an RFC 3339 time with its offset."},
                 "minutes": {"type": "integer", "minimum": 1, "description": "For snooze: how long from now."},
                 "title": {"type": "string", "description": "For rename."},
@@ -932,7 +947,22 @@ fn thread_tools() -> Vec<Tool> {
             required: &["action", "thread"],
             read_only: false,
             destructive: false,
+            idempotent: true,
             run: Run::App(organize_tool),
+        },
+        Tool {
+            name: "herdr_retire",
+            title: "Settle a thread",
+            description: "Say you are done with a thread; `settle` is the one action here. It puts the thread's tab away without closing it, unpinned and read: its agent keeps running, and the app brings the tab back when the agent finishes or blocks, as herdr_organize's `unsettle` does at once. Settling a settled thread changes nothing. Refused on a working or blocked agent with `agent_working` or `agent_blocked`.",
+            properties: json!({
+                "action": {"type": "string", "enum": [Verb::Settle]},
+                "thread": thread,
+            }),
+            required: &["action", "thread"],
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            run: Run::App(retire_tool),
         },
     ]
 }
@@ -940,6 +970,8 @@ fn thread_tools() -> Vec<Tool> {
 #[derive(Deserialize, serde::Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Verb {
+    /// `herdr_retire`'s: `herdr_organize` does not take it.
+    #[serde(skip_deserializing)]
     Settle,
     Unsettle,
     Snooze,
@@ -952,8 +984,7 @@ enum Verb {
 }
 
 impl Verb {
-    const LISTED: [Verb; 9] = [
-        Verb::Settle,
+    const LISTED: [Verb; 8] = [
         Verb::Unsettle,
         Verb::Snooze,
         Verb::Wake,
@@ -1749,7 +1780,35 @@ impl Organize {
 }
 
 fn organize_tool(call: &Call, arguments: Value) -> Done {
-    let args: Organize = decode(arguments)?;
+    retires(&arguments, &["settle"])?;
+    triage(call, &decode(arguments)?)
+}
+
+fn retire_tool(call: &Call, arguments: Value) -> Done {
+    #[derive(Deserialize, Clone, Copy)]
+    #[serde(rename_all = "snake_case")]
+    enum Action {
+        Settle,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        #[serde(rename = "action")]
+        _action: Action,
+        thread: String,
+    }
+    let Args { thread, .. } = decode(arguments)?;
+    let settle = Organize {
+        action: Verb::Settle,
+        thread,
+        until: None,
+        minutes: None,
+        title: None,
+    };
+    triage(call, &settle)
+}
+
+fn triage(call: &Call, args: &Organize) -> Done {
     let id = args.thread.as_str();
     let snooze = args.snooze_labels((call.app.now_ms)())?;
     let listing = call.listing()?;
@@ -2128,7 +2187,7 @@ exit 0
             let extra = extra.as_object().unwrap().clone();
             arguments.as_object_mut().unwrap().extend(extra);
             self.ran();
-            let done = self.ok("herdr_organize", arguments);
+            let done = self.ok(tool_taking(action), arguments);
             assert_eq!(done["done"], true);
             assert_eq!(done["thread"]["thread"], thread);
             assert_eq!(done["notes"], json!([]));
@@ -2143,8 +2202,15 @@ exit 0
         }
     }
 
+    fn tool_taking(action: &str) -> &'static str {
+        match action {
+            "settle" => "herdr_retire",
+            _ => "herdr_organize",
+        }
+    }
+
     #[test]
-    fn a_client_is_told_it_drives_the_app_and_offered_the_same_nine_tools() {
+    fn a_client_is_told_it_drives_the_app_and_offered_the_same_ten_tools() {
         let rig = rig();
         let hello = rig.request("initialize", json!({}));
         let instructions = hello["instructions"].as_str().unwrap();
@@ -2170,9 +2236,12 @@ exit 0
                 "herdr_wait",
                 "herdr_interrupt",
                 "herdr_threads",
-                "herdr_organize"
+                "herdr_organize",
+                "herdr_retire"
             ]
         );
+        let plugins: Vec<&str> = crate::mcp::ops::tools().iter().map(|t| t.name).collect();
+        assert_eq!(names, plugins, "the same tools by the same names");
         assert!(rig.ran().is_empty(), "listing asks the app nothing");
     }
 
@@ -2646,7 +2715,7 @@ exit 0
         rig.has("t4", &snoozed(0));
 
         let settle = json!({"action": "settle", "thread": "t1"});
-        let error = rig.failure("herdr_organize", settle);
+        let error = rig.failure("herdr_retire", settle);
         assert_eq!(error["code"], "refused");
         assert_eq!(
             error["message"],
@@ -3560,7 +3629,7 @@ exit 0
             ),
         ] {
             let arguments = json!({"action": action, "thread": thread});
-            let error = rig.failure("herdr_organize", arguments);
+            let error = rig.failure(tool_taking(action), arguments);
             assert_eq!(error["code"], code, "{action} {thread}");
             assert_eq!(error["message"], why);
             assert_eq!(
@@ -3644,7 +3713,7 @@ exit 0
         ] {
             rig.ran();
             let arguments = json!({"action": action, "thread": thread});
-            let error = rig.failure("herdr_organize", arguments);
+            let error = rig.failure(tool_taking(action), arguments);
             assert_eq!(error["code"], code, "{action} {thread}");
             assert_eq!(error["message"], why);
             assert_eq!(
@@ -3744,10 +3813,7 @@ exit 0
     fn an_agent_core_says_is_at_rest_is_settled_and_sent_to_though_the_listing_lags() {
         let rig = rig();
         lagging(&rig);
-        rig.ok(
-            "herdr_organize",
-            json!({"action": "settle", "thread": "t3"}),
-        );
+        rig.ok("herdr_retire", json!({"action": "settle", "thread": "t3"}));
         assert_eq!(
             rig.ran(),
             [
@@ -4001,16 +4067,18 @@ exit 0
     }
 
     #[test]
-    fn organize_takes_the_apps_nine_actions_and_none_of_the_tuis_others() {
+    fn organize_and_retire_take_the_apps_actions_and_none_of_the_tuis_others() {
         let rig = rig();
         triaged(&rig);
         let listed = rig.request("tools/list", json!({}));
         let tools = listed["tools"].as_array().unwrap();
-        let organize = tools.iter().find(|tool| tool["name"] == "herdr_organize");
+        let actions = |name: &str| {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            tool["inputSchema"]["properties"]["action"]["enum"].clone()
+        };
         assert_eq!(
-            organize.unwrap()["inputSchema"]["properties"]["action"]["enum"],
+            actions("herdr_organize"),
             json!([
-                "settle",
                 "unsettle",
                 "snooze",
                 "wake",
@@ -4021,14 +4089,44 @@ exit 0
                 "rename"
             ])
         );
+        assert_eq!(actions("herdr_retire"), json!(["settle"]));
         for action in ["reopen", "forget", "undo", "not_listed"] {
             let arguments = json!({"action": action, "thread": "t1"});
-            let error = rig.failure("herdr_organize", arguments);
+            let error = rig.failure("herdr_organize", arguments.clone());
             assert_eq!(error["code"], "invalid_arguments", "{action}");
             let said = error["message"].as_str().unwrap();
-            assert!(said.contains("expected one of `settle`, `unsettle`, `snooze`, `wake`, `pin`, `unpin`, `mark_unread`, `mark_read`, `rename`"), "{said}");
+            assert!(said.contains("expected one of `unsettle`, `snooze`, `wake`, `pin`, `unpin`, `mark_unread`, `mark_read`, `rename`"), "{said}");
+            let error = rig.failure("herdr_retire", arguments);
+            assert_eq!(error["code"], "invalid_arguments", "{action}");
+            let said = error["message"].as_str().unwrap();
+            assert!(said.contains("expected `settle`"), "{said}");
+        }
+        let settle = json!({"action": "settle", "thread": "t1"});
+        let error = rig.failure("herdr_organize", settle);
+        assert_eq!(error["code"], "invalid_arguments");
+        let said = error["message"].as_str().unwrap();
+        assert!(said.contains("herdr_retire"), "{said}");
+        for tool in ["herdr_organize", "herdr_retire"] {
+            let action = actions(tool)[0].clone();
+            let error = rig.failure(tool, json!({"action": action}));
+            assert_eq!(error["code"], "invalid_arguments", "{tool}");
+            let said = error["message"].as_str().unwrap();
+            assert!(said.contains("missing field `thread`"), "{said}");
         }
         assert!(rig.ran().is_empty());
+    }
+
+    #[test]
+    fn the_apps_settle_closes_nothing_so_no_app_triage_tool_is_marked_destructive() {
+        let rig = rig();
+        let listed = rig.request("tools/list", json!({}));
+        let marked = |hint: &str| -> Vec<&str> {
+            let tools = listed["tools"].as_array().unwrap().iter();
+            let marked = tools.filter(|tool| tool["annotations"][hint] == true);
+            marked.map(|tool| tool["name"].as_str().unwrap()).collect()
+        };
+        assert_eq!(marked("destructiveHint"), ["herdr_interrupt"]);
+        assert_eq!(marked("idempotentHint"), ["herdr_organize", "herdr_retire"]);
     }
 
     fn three_spaces(rig: &Rig) -> (PathBuf, PathBuf, PathBuf) {
@@ -5096,7 +5194,7 @@ exit 0
     }
 
     #[test]
-    fn the_app_tools_take_the_tuis_arguments_and_organize_always_a_thread() {
+    fn the_app_tools_take_the_tuis_arguments_and_retire_always_a_thread() {
         let schemas = |tools: Vec<Tool>| -> Vec<Value> {
             let mut schemas: Vec<Value> = tools
                 .iter()
@@ -5114,12 +5212,17 @@ exit 0
             }
             schemas
         };
-        let mut the_tuis = schemas(crate::mcp::ops::tools());
-        let organize = the_tuis.iter_mut().find(|tool| tool[0] == "herdr_organize");
-        let required = &mut organize.unwrap()[1]["required"];
-        assert_eq!(*required, json!(["action"]), "its undo takes no thread");
-        *required = json!(["action", "thread"]);
-        assert_eq!(schemas(tools()), the_tuis);
+        let (mut apps, mut plugins) = (schemas(tools()), schemas(crate::mcp::ops::tools()));
+        let retire = |schemas: &mut Vec<Value>| {
+            let tool = schemas.iter_mut().find(|tool| tool[0] == "herdr_retire");
+            tool.unwrap()[1]["required"].take()
+        };
+        assert_eq!(
+            (retire(&mut apps), retire(&mut plugins)),
+            (json!(["action", "thread"]), json!(["action"])),
+            "the plugin's undo names no thread; the app has only settle"
+        );
+        assert_eq!(apps, plugins);
     }
 
     #[test]

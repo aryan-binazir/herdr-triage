@@ -337,6 +337,8 @@ pub struct Tool {
     pub(super) required: &'static [&'static str],
     pub(super) read_only: bool,
     pub(super) destructive: bool,
+    /// Calling it again with the same arguments leaves things as the first call did.
+    pub(super) idempotent: bool,
     pub run: Run,
 }
 
@@ -354,6 +356,7 @@ pub enum Run {
 pub fn tools() -> Vec<Tool> {
     let mut tools = starting_tools();
     tools.extend(thread_tools());
+    tools.extend(triage_tools());
     tools
 }
 
@@ -367,6 +370,7 @@ fn starting_tools() -> Vec<Tool> {
             required: &[],
             read_only: true,
             destructive: false,
+            idempotent: false,
             run: Run::Plain(projects_tool),
         },
         Tool {
@@ -377,6 +381,7 @@ fn starting_tools() -> Vec<Tool> {
             required: &[],
             read_only: true,
             destructive: false,
+            idempotent: false,
             run: Run::Plain(capabilities_tool),
         },
         Tool {
@@ -398,6 +403,7 @@ fn starting_tools() -> Vec<Tool> {
             required: &["title"],
             read_only: false,
             destructive: false,
+            idempotent: false,
             run: Run::Launch(launch_tool),
         },
     ]
@@ -414,6 +420,7 @@ fn thread_tools() -> Vec<Tool> {
             required: &["thread", "message"],
             read_only: false,
             destructive: false,
+            idempotent: false,
             run: Run::Plain(send_tool),
         },
         Tool {
@@ -428,6 +435,7 @@ fn thread_tools() -> Vec<Tool> {
             required: &["thread"],
             read_only: true,
             destructive: false,
+            idempotent: false,
             run: Run::Plain(read_tool),
         },
         Tool {
@@ -442,6 +450,7 @@ fn thread_tools() -> Vec<Tool> {
             required: &[],
             read_only: true,
             destructive: false,
+            idempotent: false,
             run: Run::Wait(wait_tool),
         },
         Tool {
@@ -452,6 +461,7 @@ fn thread_tools() -> Vec<Tool> {
             required: &["thread"],
             read_only: false,
             destructive: true,
+            idempotent: false,
             run: Run::Plain(interrupt_tool),
         },
         Tool {
@@ -467,12 +477,19 @@ fn thread_tools() -> Vec<Tool> {
             required: &[],
             read_only: true,
             destructive: false,
+            idempotent: false,
             run: Run::Plain(threads_tool),
         },
+    ]
+}
+
+fn triage_tools() -> Vec<Tool> {
+    let thread = json!({"type": "string", "description": "A thread id from herdr_threads or herdr_launch, or its pane id."});
+    vec![
         Tool {
             name: "herdr_organize",
             title: "Triage a thread",
-            description: "Change a thread's place in the user's triage list. settle / unsettle: done with it, or not after all. snooze / wake: hide it until `until` or for `minutes`. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). undo: take back the last change, by anyone; takes only `action`. forget: drop a closed thread for good, only when the user asks. An action already in effect changes nothing. Settling closes the agent's pane, and snoozing closes it when the agent can be reopened later and is neither working nor blocked; closing the last pane of a workspace leaves a blank tab there. Settling a working or blocked agent is refused.",
+            description: "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze / wake: hide it until `until` or for `minutes`. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing, though a snooze given in `minutes` counts from the call. Snoozing closes the agent's pane when the agent can be reopened later and is neither working nor blocked; closing the last pane of a workspace leaves a blank tab there. Settling, forgetting and undo are herdr_retire's.",
             properties: json!({
                 "action": {"type": "string", "enum": Verb::LISTED},
                 "thread": thread,
@@ -480,10 +497,25 @@ fn thread_tools() -> Vec<Tool> {
                 "minutes": {"type": "integer", "minimum": 1, "description": "For snooze: how long from now."},
                 "title": {"type": "string", "description": "For rename."},
             }),
+            required: &["action", "thread"],
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            run: Run::Plain(organize_tool),
+        },
+        Tool {
+            name: "herdr_retire",
+            title: "Settle, forget or undo",
+            description: "The triage changes that close or drop something, kept apart from herdr_organize so a client can ask the user before each. settle: done with the thread. It closes the agent's pane (herdr_organize's `unsettle` brings the agent back with its conversation); closing the last pane of a workspace leaves a blank tab there. Refused on a working or blocked agent; on a settled thread it changes nothing. forget: drop a closed thread from the list for good, only when the user asks. undo: take back the last triage change, whoever made it and on whichever thread; takes only `action`.",
+            properties: json!({
+                "action": {"type": "string", "enum": Retire::LISTED},
+                "thread": {"type": "string", "description": "For settle and forget: a thread id from herdr_threads or herdr_launch, or its pane id."},
+            }),
             required: &["action"],
             read_only: false,
             destructive: true,
-            run: Run::Plain(organize_tool),
+            idempotent: false,
+            run: Run::Plain(retire_tool),
         },
     ]
 }
@@ -497,7 +529,7 @@ pub(super) fn wait_threads() -> Value {
 
 impl Tool {
     pub fn listing(&self) -> Value {
-        json!({
+        let mut listing = json!({
             "name": self.name,
             "title": self.title,
             "description": self.description,
@@ -513,7 +545,11 @@ impl Tool {
                 "destructiveHint": self.destructive,
                 "openWorldHint": false,
             },
-        })
+        });
+        if self.idempotent {
+            listing["annotations"]["idempotentHint"] = true.into();
+        }
+        listing
     }
 }
 
@@ -1509,7 +1545,6 @@ pub fn threads_tool(call: &mut Call, arguments: Value) -> Done {
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Verb {
-    Settle,
     Unsettle,
     Snooze,
     Wake,
@@ -1519,13 +1554,10 @@ enum Verb {
     MarkUnread,
     MarkRead,
     Rename,
-    Forget,
-    Undo,
 }
 
 impl Verb {
-    const LISTED: [Verb; 12] = [
-        Verb::Settle,
+    const LISTED: [Verb; 9] = [
         Verb::Unsettle,
         Verb::Snooze,
         Verb::Wake,
@@ -1535,16 +1567,37 @@ impl Verb {
         Verb::MarkUnread,
         Verb::MarkRead,
         Verb::Rename,
-        Verb::Undo,
-        Verb::Forget,
     ];
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Retire {
+    Settle,
+    Forget,
+    Undo,
+}
+
+impl Retire {
+    const LISTED: [Retire; 3] = [Retire::Settle, Retire::Forget, Retire::Undo];
+}
+
+/// Says where an action `herdr_organize` does not take is taken, when `herdr_retire` takes it.
+pub(super) fn retires(arguments: &Value, retired: &[&str]) -> Result<(), Failure> {
+    match arguments["action"].as_str() {
+        Some(action) if retired.contains(&action) => Err(Failure::new(
+            "invalid_arguments",
+            format!("`{action}` is herdr_retire's action, not herdr_organize's: call herdr_retire"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OrganizeArgs {
     action: Verb,
-    thread: Option<String>,
+    thread: String,
     until: Option<String>,
     minutes: Option<i64>,
     title: Option<String>,
@@ -1573,57 +1626,68 @@ pub(super) fn snooze_until(
 }
 
 fn organize_tool(call: &mut Call, arguments: Value) -> Done {
+    retires(&arguments, &["settle", "forget", "undo"])?;
     let args: OrganizeArgs = decode(arguments)?;
-    let outcome = if args.action == Verb::Undo {
-        let only_action = args.thread.is_none()
-            && args.until.is_none()
-            && args.minutes.is_none()
-            && args.title.is_none();
-        if !only_action {
-            return Err(Failure::new(
-                "invalid_arguments",
+    let action = match args.action {
+        Verb::Rename => None,
+        Verb::Unsettle => Some(Action::Ensure(Want::Unsettled)),
+        Verb::Snooze => Some(Action::SnoozeKeepingBusyOpen(snooze_until(
+            args.until.as_deref(),
+            args.minutes,
+            call.session.now(),
+        )?)),
+        Verb::Wake => Some(Action::Ensure(Want::Awake)),
+        Verb::Reopen => Some(Action::Ensure(Want::Open)),
+        Verb::Pin => Some(Action::Ensure(Want::Pinned)),
+        Verb::Unpin => Some(Action::Ensure(Want::Unpinned)),
+        Verb::MarkUnread => Some(Action::Ensure(Want::Unread)),
+        Verb::MarkRead => Some(Action::Ensure(Want::Read)),
+    };
+    let key = call.threads()?.find(&args.thread)?.row.key.clone();
+    let outcome = if let Some(action) = action {
+        call.session.act(&key, action)?
+    } else {
+        let title = args.title.as_deref().map(one_line);
+        call.session.rename(&key, title)?;
+        Outcome::Done {
+            key,
+            notice: None,
+            wake_failed: None,
+        }
+    };
+    triaged(call, outcome)
+}
+
+fn retire_tool(call: &mut Call, arguments: Value) -> Done {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        action: Retire,
+        thread: Option<String>,
+    }
+    let args: Args = decode(arguments)?;
+    let invalid = |message: &str| Failure::new("invalid_arguments", message);
+    let outcome = match (args.action, args.thread.as_deref()) {
+        (Retire::Undo, None) => call.session.undo()?,
+        (Retire::Undo, Some(_)) => {
+            return Err(invalid(
                 "undo takes only `action`: it takes back the last change, whichever thread it was on",
             ));
         }
-        call.session.undo()?
-    } else {
-        let id = args.thread.as_deref().ok_or_else(|| {
-            Failure::new(
-                "invalid_arguments",
-                "`thread` is required for every action but undo",
-            )
-        })?;
-        let action = match args.action {
-            Verb::Rename => None,
-            Verb::Settle => Some(Action::Ensure(Want::Settled)),
-            Verb::Unsettle => Some(Action::Ensure(Want::Unsettled)),
-            Verb::Snooze => Some(Action::SnoozeKeepingBusyOpen(snooze_until(
-                args.until.as_deref(),
-                args.minutes,
-                call.session.now(),
-            )?)),
-            Verb::Wake => Some(Action::Ensure(Want::Awake)),
-            Verb::Reopen => Some(Action::Ensure(Want::Open)),
-            Verb::Pin => Some(Action::Ensure(Want::Pinned)),
-            Verb::Unpin => Some(Action::Ensure(Want::Unpinned)),
-            Verb::MarkUnread => Some(Action::Ensure(Want::Unread)),
-            Verb::MarkRead => Some(Action::Ensure(Want::Read)),
-            Verb::Forget => Some(Action::Forget),
-            Verb::Undo => unreachable!("undo is answered above"),
-        };
-        let key = call.threads()?.find(id)?.row.key.clone();
-        if let Some(action) = action {
+        (_, None) => return Err(invalid("`thread` is required for every action but undo")),
+        (action, Some(id)) => {
+            let action = match action {
+                Retire::Forget => Action::Forget,
+                _ => Action::Ensure(Want::Settled),
+            };
+            let key = call.threads()?.find(id)?.row.key.clone();
             call.session.act(&key, action)?
-        } else {
-            let title = args.title.as_deref().map(one_line);
-            call.session.rename(&key, title)?;
-            Outcome::Done {
-                key,
-                notice: None,
-                wake_failed: None,
-            }
         }
     };
+    triaged(call, outcome)
+}
+
+fn triaged(call: &mut Call, outcome: Outcome) -> Done {
     match outcome {
         Outcome::Refused(reason) => Err(Failure::new("refused", reason)),
         Outcome::Reopened => Ok(json!({

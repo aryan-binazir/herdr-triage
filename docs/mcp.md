@@ -16,7 +16,8 @@ time. It speaks MCP over stdin and stdout; there is no daemon, port or login. In
 | `herdr_wait` | Wait until a thread's agent stops working, or until the first of several does |
 | `herdr_interrupt` | Stop a thread's agent mid-turn, as you would with Escape, and wait up to ten seconds for it to stop |
 | `herdr_threads` | Threads with their triage state, the caller's own first |
-| `herdr_organize` | Everything the picker does to a thread: settle, unsettle, snooze, wake, reopen, pin, unpin, mark read or unread, rename, undo, forget |
+| `herdr_organize` | What the picker does to a thread without closing or dropping it for good: unsettle, snooze, wake, reopen, pin, unpin, mark read or unread, rename |
+| `herdr_retire` | The rest of what the picker does: settle, forget, undo |
 
 ## Connect a client
 
@@ -235,6 +236,14 @@ missing that you turned the server off.
   the same instant would end first and satisfy the wait; the answer says so, and the reply shows
   which turn it was. A message holding control characters (other than line breaks and tabs) is
   refused, since the terminal would act on them as keys.
+- **Triage is two tools**, so a client can let an agent pin, snooze and rename without asking
+  and still ask you before it settles, forgets or undoes. `herdr_retire` is marked destructive
+  (`destructiveHint`) and `herdr_organize` is not; `herdr_organize` is also marked safe to
+  repeat (`idempotentHint`), as an action already in effect changes nothing. Two repeats do
+  leave a mark: a snooze given in `minutes` counts from the later call, and a rename to the same
+  title still counts as the last change, the one `undo` takes back. A snooze can still close an agent's pane, as below;
+  the agent comes back with its conversation when it wakes. Asked for `settle`, `forget` or
+  `undo`, `herdr_organize` changes nothing and names `herdr_retire`.
 - **Triage follows the [triage rules](plugin.md#triage-rules)**, with one difference: the caller names the state it wants, so
   settling a settled thread changes nothing where the picker's key would unsettle it. Settling or
   snoozing can close an agent's pane; settling a working or blocked agent is refused and snoozing
@@ -297,7 +306,7 @@ Each entry drives one Herdr, whichever one the calling agent is running in: `mcp
 terminal Herdr, `mcp --app` the app. `mcp connect` names the plugin's entry `herdr`, so give
 this one another name, as above, to have both; the tools are named the same in each.
 
-`mcp --app` offers the same nine tools over `hc` and `herdr-app`, with the app open, and reads
+`mcp --app` offers the same ten tools over `hc` and `herdr-app`, with the app open, and reads
 and writes the [app's triage state](app.md#how-it-differs-from-the-terminal-plugin), so the list and
 the server agree. Waits, launches and cancellation behave as in the terminal. What changes:
 
@@ -314,9 +323,11 @@ the server agree. Waits, launches and cancellation behave as in the terminal. Wh
   thread it made (`agent_prompt_stalled` when the first message was being typed, which may have
   gone in). A client started outside a Herdr terminal
   has to pass `project`, and a space on another machine takes no launch.
-- `herdr_organize` has no `reopen`, `undo` or `forget`, and its `rename` names the tab. Every
-  action here takes a `thread`, so the schema requires one, where the plugin's `undo` takes none. As in
-  the plugin, it refuses to settle a working or blocked agent and to mark one unread, and an
+- `herdr_organize` has no `reopen` and its `rename` names the tab; `herdr_retire` has `settle`
+  alone, with no `forget` or `undo`, and always takes a `thread`. Settling there puts a tab away
+  with its agent still running and closes nothing, so neither tool is marked destructive, and
+  both are marked safe to repeat. As in
+  the plugin, settling a working or blocked agent and marking one unread are refused, and an
   action already in effect changes nothing. Here the refusal is `agent_working` or
   `agent_blocked`, where the plugin's is `refused`. One action that looks in effect and is
   not: pinning a pinned thread that is put away brings it back. A wake, pin or mark-unread ends the
