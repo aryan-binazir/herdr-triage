@@ -1479,12 +1479,11 @@ fn session(call: &Call, thread: &Thread) -> Result<Kept, Unavailable> {
                 return Err(unlisted(&complaint(&listed)));
             }
             let listed = String::from_utf8_lossy(&listed.stdout);
-            let sessions = call.transcripts.codex.join("sessions");
             let mut open: Vec<&Path> = listed
                 .lines()
                 .filter_map(|line| line.strip_prefix('n'))
                 .map(Path::new)
-                .filter(|file| file.starts_with(&sessions))
+                .filter(|file| transcript::is_rollout(call.transcripts, file))
                 .collect();
             open.sort_unstable();
             open.dedup();
@@ -3880,14 +3879,14 @@ exit 0
         let day = rig.dir("codex/sessions/2026/12/01");
         let notes = day.join("notes.jsonl");
         fs::write(&notes, r#"{"type": "response_item"}"#).unwrap();
-        let held_open = fs::File::open(&notes).unwrap();
-        assert!(no_transcript(&rig).contains("not a Codex rollout"));
-        drop(held_open);
+        let _beside_it = fs::File::open(&notes).unwrap();
+        assert!(no_transcript(&rig).contains("no one session file open"));
 
         let rollout = day.join(format!("rollout-2026-12-01T16-03-43-{SESSION}.jsonl"));
+        let meta = json!({"type": "session_meta", "payload": {"id": SESSION}});
         let said = json!({"type": "response_item", "payload": {"type": "message",
             "role": "assistant", "content": [{"type": "output_text", "text": "Rebased."}]}});
-        fs::write(&rollout, said.to_string()).unwrap();
+        fs::write(&rollout, format!("{meta}\n{said}\n")).unwrap();
         let held_open = fs::File::open(&rollout).unwrap();
         let read = transcript(&rig).unwrap();
         assert_eq!(

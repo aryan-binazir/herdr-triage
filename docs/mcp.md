@@ -277,10 +277,13 @@ missing that you turned the server off.
 
   Anything else is refused with `transcript_unavailable` and a message saying to read the
   screen: an agent that has reported no session, no file or more than one for its id, a file
-  that cannot be read or is not a plain file, a session with nothing said in it yet, and
-  Antigravity, whose conversations are in a form the server does not
+  that cannot be read or is not a plain file, a session with nothing said in it yet, a
+  Codex conversation that was rolled back, and Antigravity, whose conversations are in a form the server does not
   read. Nothing is guessed at. A session file is read from its last 16 MB, and an OpenCode
-  session from its last 500 messages. The server looks under its own environment's
+  session from its last 500 messages. The formats read are the current ones (Claude Code 2,
+  Codex 0.174, Pi 1.8, OpenCode 2.4): an older Codex rollout shows the agent's messages
+  without the user's, and a Pi session from before its entries had ids, one whose id has a dot
+  in it, or one kept under `PI_CODING_AGENT_SESSION_DIR` is `transcript_unavailable`. The server looks under its own environment's
   directories, so an agent started with another `CLAUDE_CONFIG_DIR` or `CODEX_HOME` than the
   server's has no transcript here.
 - **Waiting** holds for 30 seconds by default (50 at most) and then says the agent is still

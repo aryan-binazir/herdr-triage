@@ -14,6 +14,7 @@ use crate::triage::SessionRef;
 
 /// A session file is read from its end: a long conversation runs to hundreds of megabytes.
 const TAIL_BYTES: u64 = 16 * 1024 * 1024;
+const HEADER_BYTES: u64 = 4 * 1024 * 1024;
 const OPENCODE_ROWS: usize = 500;
 const OPENCODE_PATIENCE: Duration = Duration::from_secs(2);
 
@@ -151,10 +152,14 @@ pub fn read_rollout(
     rollout: &Path,
     max_chars: usize,
 ) -> Result<Transcript, Unavailable> {
-    if !rollout.starts_with(roots.codex.join("sessions")) || rollout_thread(rollout).is_none() {
+    if !is_rollout(roots, rollout) {
         return Err(Unavailable("that file is not a Codex rollout".into()));
     }
     bounded(codex(rollout)?, max_chars)
+}
+
+pub fn is_rollout(roots: &Roots, file: &Path) -> bool {
+    file.starts_with(roots.codex.join("sessions")) && rollout_thread(file).is_some()
 }
 
 /// The agent's last message is given room first, then the rest from the newest back.
@@ -170,6 +175,11 @@ fn bounded(
     let last_answer = messages
         .iter()
         .rposition(|message| message.role == "assistant");
+    if cut && last_answer.is_none() {
+        return Err(Unavailable(
+            "the end of its session that was read holds no reply from the agent".into(),
+        ));
+    }
     let others = (0..messages.len())
         .rev()
         .filter(|at| Some(*at) != last_answer);
@@ -233,32 +243,50 @@ fn unread(error: impl std::fmt::Display) -> Unavailable {
     Unavailable(format!("its session could not be read ({error})"))
 }
 
-/// The lines at the end of a JSONL file, and whether its start was left unread. A line that is
-/// not JSON is passed over: the harness may be halfway through writing its last one.
-fn lines(path: &Path) -> Result<(Vec<Value>, bool), Unavailable> {
-    let read = || -> io::Result<(Vec<u8>, bool)> {
-        let mut file = File::open(path)?;
-        let one_before = TAIL_BYTES + 1;
-        let from = file.metadata()?.len().saturating_sub(one_before);
-        file.seek(SeekFrom::Start(from))?;
-        let mut end = Vec::new();
-        file.take(one_before).read_to_end(&mut end)?;
-        Ok((end, from > 0))
-    };
-    if !regular(path) {
-        return Err(Unavailable(
-            "its session is not kept in a plain file".into(),
-        ));
+/// A session file, held open so that what names the session and what is said in it are read
+/// from the one file.
+struct Jsonl(File);
+
+impl Jsonl {
+    fn open(path: &Path) -> Result<Self, Unavailable> {
+        let not_plain = || Unavailable("its session is not kept in a plain file".into());
+        if !regular(path) {
+            return Err(not_plain());
+        }
+        let file = File::open(path).map_err(unread)?;
+        let plain = file.metadata().is_ok_and(|file| file.is_file());
+        plain.then_some(Self(file)).ok_or_else(not_plain)
     }
-    let (end, cut) = read().map_err(unread)?;
-    let whole = match (cut, end.iter().position(|byte| *byte == b'\n')) {
-        (true, Some(first_break)) => &end[first_break + 1..],
-        (true, None) => &[],
-        (false, _) => &end[..],
-    };
-    let lines = whole.split(|byte| *byte == b'\n');
-    let parsed = lines.filter_map(|line| serde_json::from_slice(line).ok());
-    Ok((parsed.collect(), cut))
+
+    fn first_line(&mut self) -> Result<Value, Unavailable> {
+        let mut first = String::new();
+        self.0.seek(SeekFrom::Start(0)).map_err(unread)?;
+        let mut start = BufReader::new((&self.0).take(HEADER_BYTES));
+        start.read_line(&mut first).map_err(unread)?;
+        Ok(serde_json::from_str(&first).unwrap_or_default())
+    }
+
+    /// The lines at its end, and whether its start was left unread. A line that is not JSON is
+    /// passed over: the harness may be halfway through writing its last one.
+    fn last_lines(&mut self) -> Result<(Vec<Value>, bool), Unavailable> {
+        let mut read = || -> io::Result<(Vec<u8>, bool)> {
+            let one_before = TAIL_BYTES + 1;
+            let from = self.0.metadata()?.len().saturating_sub(one_before);
+            self.0.seek(SeekFrom::Start(from))?;
+            let mut end = Vec::new();
+            (&self.0).take(one_before).read_to_end(&mut end)?;
+            Ok((end, from > 0))
+        };
+        let (end, cut) = read().map_err(unread)?;
+        let whole = match (cut, end.iter().position(|byte| *byte == b'\n')) {
+            (true, Some(first_break)) => &end[first_break + 1..],
+            (true, None) => &[],
+            (false, _) => &end[..],
+        };
+        let lines = whole.split(|byte| *byte == b'\n');
+        let parsed = lines.filter_map(|line| serde_json::from_slice(line).ok());
+        Ok((parsed.collect(), cut))
+    }
 }
 
 /// A message's words: `content` as a string, or its blocks of one of `kinds`.
@@ -291,7 +319,7 @@ fn role(named: &Value) -> Option<&'static str> {
 }
 
 fn claude(file: &Path, id: &str) -> Found {
-    let (lines, cut) = lines(file)?;
+    let (lines, cut) = Jsonl::open(file)?.last_lines()?;
     let mut messages = Vec::new();
     for line in &lines {
         let aside = ["isSidechain", "isMeta", "isCompactSummary"];
@@ -310,13 +338,27 @@ fn claude(file: &Path, id: &str) -> Found {
     Ok((messages, cut))
 }
 
+/// A rollout that records a rollback holds turns Codex has dropped, so it is not read.
 fn codex(file: &Path) -> Found {
-    let (lines, cut) = lines(file)?;
+    let mut rollout = Jsonl::open(file)?;
+    let meta = rollout.first_line()?;
+    let thread = rollout_thread(file).unwrap_or_default();
+    if meta["type"] != "session_meta" || meta["payload"]["id"] != thread {
+        return Err(Unavailable(
+            "the rollout named for its session is not that Codex session".into(),
+        ));
+    }
+    let (lines, cut) = rollout.last_lines()?;
     let mut messages = Vec::new();
     for line in &lines {
         let payload = &line["payload"];
         let item = &payload["item"];
         let (kind, of) = (line["type"].as_str(), payload["type"].as_str());
+        if (kind, of) == (Some("event_msg"), Some("thread_rolled_back")) {
+            return Err(Unavailable(
+                "its Codex conversation was rolled back, which this server does not follow".into(),
+            ));
+        }
         if (kind, of) == (Some("response_item"), Some("message")) && payload["role"] == "assistant"
         {
             let said = text(&payload["content"], &["output_text"]);
@@ -332,23 +374,14 @@ fn codex(file: &Path) -> Found {
 
 /// Pi's entries form a tree: the conversation is the path from the last entry back to the first.
 fn pi(file: &Path, id: Option<&str>) -> Found {
-    if !regular(file) {
-        return Err(Unavailable(
-            "its session is not kept in a plain file".into(),
-        ));
-    }
-    let header = || -> io::Result<Value> {
-        let mut first = String::new();
-        BufReader::new(File::open(file)?.take(1024 * 1024)).read_line(&mut first)?;
-        Ok(serde_json::from_str(&first).unwrap_or_default())
-    };
-    let header = header().map_err(unread)?;
+    let mut session = Jsonl::open(file)?;
+    let header = session.first_line()?;
     if header["type"] != "session" || id.is_some_and(|id| header["id"] != id) {
         return Err(Unavailable(
             "the file its session names is not that Pi session".into(),
         ));
     }
-    let (lines, cut) = lines(file)?;
+    let (lines, cut) = session.last_lines()?;
     let mut at_id = HashMap::new();
     for (at, line) in lines.iter().enumerate() {
         if let Some(id) = line["id"].as_str().filter(|_| line["type"] != "session") {
@@ -869,8 +902,9 @@ mod tests {
         let day = rig.roots.codex.join("sessions/2026/12/01");
         let said = json!({"type": "response_item", "payload": {"type": "message",
             "role": "assistant", "content": [{"type": "output_text", "text": "Reverted."}]}});
+        let meta = json!({"type": "session_meta", "payload": {"id": ID}});
         let reverted = day.join(format!("rollout-2026-12-01T17-00-00-{ID}_{OTHER}.jsonl"));
-        write(&reverted, std::slice::from_ref(&said));
+        write(&reverted, &[meta.clone(), said.clone()]);
         assert_eq!(
             rig.said("codex", "id", ID),
             pairs(&[("assistant", "Reverted.")])
@@ -887,13 +921,22 @@ mod tests {
             assert!(why.contains("not a Codex rollout"), "{why}");
         }
 
-        write(
-            &day.join(format!("rollout-2026-12-01T16-03-43-{ID}.jsonl")),
-            &[said],
-        );
+        let plain = day.join(format!("rollout-2026-12-01T16-03-43-{ID}.jsonl"));
+        write(&plain, &[meta.clone(), said.clone()]);
         assert!(rig.why("codex", "id", ID).contains("more than one"));
         fs::remove_file(&reverted).unwrap();
-        let plain = day.join(format!("rollout-2026-12-01T16-03-43-{ID}.jsonl"));
+
+        let rolled_back = json!({"type": "event_msg",
+            "payload": {"type": "thread_rolled_back", "num_turns": 1}});
+        write(&plain, &[meta, said.clone(), rolled_back]);
+        assert!(rig.why("codex", "id", ID).contains("rolled back"));
+        let anothers = json!({"type": "session_meta", "payload": {"id": OTHER}});
+        write(&plain, &[anothers, said]);
+        assert!(
+            rig.why("codex", "id", ID)
+                .contains("not that Codex session")
+        );
+
         fs::rename(&plain, plain.with_extension("jsonl.zst")).unwrap();
         assert!(rig.why("codex", "id", ID).contains("compressed"));
     }
@@ -933,5 +976,10 @@ mod tests {
             read(&starts_where_the_read_does),
             "just in reach|Done at last."
         );
+
+        let answered_out_of_reach = [last.clone(), filler(&[&in_reach]), json!("x"), in_reach];
+        write(&rig.claude_file("-src-acme", ID), &answered_out_of_reach);
+        let why = rig.why("claude", "id", ID);
+        assert!(why.contains("holds no reply from the agent"), "{why}");
     }
 }
