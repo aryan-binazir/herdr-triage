@@ -810,7 +810,6 @@ impl Row {
     pub fn can_close_for_good(&self) -> bool {
         self.live()
             && self.park != Some(Park::Settled)
-            && self.display != Display::Working
             && self.status != Status::Unknown
             && self.thread.resume_argv().is_none()
             && self.refusal(Action::ToggleSettle).is_none()

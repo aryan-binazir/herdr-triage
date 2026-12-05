@@ -36,7 +36,7 @@ export class ThreadMenu {
     const items = [
       action(thread.closed ? "Reopen" : "Open", "terminal", "⏎", "open"),
       action(thread.pinned ? "Unpin" : "Pin", thread.pinned ? "pin-off" : "pin", "P", "pin"),
-      ...(busy && !parkedNow ? [] : [action(settle, "archive", "S", "settle")]),
+      ...(busy && !parkedNow ? [] : [action(settle, "archive", "S", parkedNow ? "unsettle" : "settle")]),
       snoozed(thread, now) ? action("Wake", "clock", "Z", "wake")
         : { label: "Snooze", icon: "clock", hint: "Z", snooze: true, action: () => { this.snoozing = !this.snoozing; } },
       ...(this.snoozing && !snoozed(thread, now) ? snoozeChoices(this.shown, now).map(([text, , offered], digit) => ({

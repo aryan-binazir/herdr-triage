@@ -149,9 +149,10 @@ and refused. A time that has passed while the prompt was open is refused too:
   without reopening it.
 - A thread whose session ends some other way settles as closed, even if you hadn't seen its result,
   unless you marked it unread or a snooze woke it: then it stays open as `unread · closed` or
-  `woke · closed`. Settle and unread are refused while an agent is working or blocked (`can't
-  settle a working agent`): stop it or let it finish first, so a settle never leaves an agent
-  running on unattended. Unsettle and snooze work in any state.
+  `woke · closed`. Settling a working agent is refused (`can't settle a working agent`):
+  stop it or let it finish first, so a settle never leaves an agent running on unattended.
+  Settling a blocked agent is refused too, and so is marking either unread. Unsettle and
+  snooze work in any state.
 - **Undo** (`U`) takes back the last settle, snooze, wake, unread, pin or rename, once. It never closes
   a pane; undoing a settle or snooze that closed a session reopens it, unless it closed for good.
   Once the agent has done

@@ -107,6 +107,12 @@ test("settle and unread are refused while an agent is busy, in the plugin's word
 });
 
 test("s takes a settle back, and turns a snooze into a settle", () => {
+  assert.deepEqual(steps("unsettle", { settled: true, status: "blocked" }), [unsettle]);
+  assert.deepEqual(steps("unsettle", { status: "done", resume: ["claude", "--resume", "s1"] }), [],
+    "asked of a thread that is back already, it parks nothing");
+  assert.deepEqual(steps("unsettle", { settled: true, until: NOW + HOUR }), [], "nor does it touch a snooze");
+  assert.deepEqual(steps("unsettle", { closed: true, settled: true }), [["reopen", "t1", { focus: false }]]);
+  assert.deepEqual(steps("unsettle", { closed: true }), []);
   assert.deepEqual(steps("settle", { settled: true }), [unsettle]);
   assert.deepEqual(steps("settle-open", { settled: true, until: NOW + HOUR }),
     [label("triage.until=", "triage.unread=")]);

@@ -1782,11 +1782,7 @@ fn organize_tool(call: &Call, arguments: Value) -> Done {
     }
     let seen = thread.seen();
     let pinned = thread.has("herdr.pinned");
-    let off: Vec<&str> = thread
-        .snoozed_until
-        .map(|_| "triage.until=")
-        .into_iter()
-        .collect();
+    let awake = thread.snoozed_until.map(|_| "triage.until=");
     match args.action {
         _ if !thread.lacks(args.action) => Ok(Value::Null),
         Verb::Settle => {
@@ -1808,8 +1804,8 @@ fn organize_tool(call: &Call, arguments: Value) -> Done {
             held.map_or_else(|| call.act("tab.settle", &tab), |_| Ok(Value::Null))
         }
         Verb::Pin => {
-            if !off.is_empty() {
-                label(&off)?;
+            if let Some(awake) = awake {
+                label(&[awake])?;
             }
             if !pinned {
                 pin(true)?;
@@ -1817,7 +1813,7 @@ fn organize_tool(call: &Call, arguments: Value) -> Done {
             back()
         }
         Verb::Unpin => pin(false),
-        Verb::MarkUnread => written_then_back(&[&["triage.unread=1"], &off[..]].concat()),
+        Verb::MarkUnread => written_then_back(&[&["triage.unread=1"], awake.as_slice()].concat()),
         Verb::MarkRead => {
             let mut read = vec!["triage.unread="];
             if thread.woke {
@@ -3475,6 +3471,28 @@ exit 0
                 "{action} {thread}: {why}"
             );
         }
+    }
+
+    #[test]
+    fn a_settle_that_stopped_before_it_unpinned_can_be_asked_again_and_an_old_queue_label_is_left()
+    {
+        let rig = rig();
+        triaged(&rig);
+        rig.has("t8", &json!({"herdr.pinned": "1", "triage.settle": "1"}));
+        assert_eq!(
+            rig.organize("settle", "t8", &json!({})),
+            [
+                "hc label t8 triage.until= triage.unread=",
+                r#"herdr-app do terminal.pin {"terminal":"t8","pinned":false}"#,
+                r#"herdr-app do tab.settle {"id":"tb8"}"#,
+            ],
+        );
+        rig.has("t8", &json!({"triage.settle": "1"}));
+        assert_eq!(
+            rig.organize("settle", "t8", &json!({})),
+            NOTHING,
+            "a label an earlier release queued a settle with means nothing now"
+        );
     }
 
     #[test]

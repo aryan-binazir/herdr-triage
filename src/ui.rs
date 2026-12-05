@@ -844,7 +844,7 @@ mod tests {
     use crate::picker::{Effect, Item, Picker};
     use std::collections::BTreeSet;
 
-    use crate::triage::{Action, Fixture, Section, Status};
+    use crate::triage::{Action, Fixture, Section, Status, Want};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1431,7 +1431,7 @@ mod tests {
                 (
                     key('s'),
                     Some("unsettle"),
-                    applies("p1", Action::ToggleSettle),
+                    applies("p1", Action::Ensure(Want::Unsettled)),
                 ),
                 (key('z'), Some("snooze"), Pressed::Asks("snooze")),
             ],

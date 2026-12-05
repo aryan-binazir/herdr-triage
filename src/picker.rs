@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use chrono::TimeZone;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::triage::{Action, Park, Refusal, Row, Section, SnoozePreset, snooze_presets};
+use crate::triage::{Action, Park, Refusal, Row, Section, SnoozePreset, Want, snooze_presets};
 
 #[derive(Debug, Clone)]
 pub struct Item {
@@ -347,7 +347,8 @@ impl Picker {
         vec![
             bound("enter", enter, Press::Do(opened)),
             if settled {
-                bound("s", "unsettle", act(Action::ToggleSettle))
+                // Named, not toggled: a thread that came back since it was drawn stays back.
+                bound("s", "unsettle", act(Action::Ensure(Want::Unsettled)))
             } else {
                 bound(
                     "s",

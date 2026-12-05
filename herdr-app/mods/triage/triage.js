@@ -18,7 +18,7 @@ export const snoozed = (thread, now) => thread.until != null && thread.until > n
 export const woke = (thread, now) => thread.until != null && thread.until <= now;
 export const asking = (thread, now) => thread.status === "blocked"
   && !(snoozed(thread, now) && thread.at != null && thread.changed <= thread.at);
-const settled = thread => thread.settled && thread.until == null;
+export const settled = thread => thread.settled && thread.until == null;
 const parked = (thread, now) => snoozed(thread, now) || settled(thread);
 
 export function display(thread, now) {
@@ -98,6 +98,8 @@ function planClosed(verb, thread, now, until) {
   switch (verb) {
     case "settle":
       return settled(thread) ? reopen(false) : keep({ settled: true, until: null, unread: 0, pinned: false });
+    case "unsettle":
+      return settled(thread) ? reopen(false) : [];
     case "snooze":
       if (until == null) return snoozed(thread, now) ? reopen(false) : [];
       return keep({ until, at: now, unread: 0, settled: false });
@@ -120,7 +122,8 @@ function planClosed(verb, thread, now, until) {
 // `until` is the chosen end of a snooze, `on` the agent whose terminal you are in. `held`:
 // another agent in its tab is asking, so the tab is not put away. A settle of an agent with no
 // session to resume asks first (`ask: "close"`); the answer is the verb `close` (for good) or
-// `settle-open` (its tab put away, still running).
+// `settle-open` (its tab put away, still running). `unsettle` only ever brings a thread back:
+// asked of one that is back already, it does nothing.
 export function plan(verb, thread, now, { until, on, held = false } = {}) {
   if (thread.closed) return { steps: planClosed(verb, thread, now, until) };
   const { tab, label, pin, seen, settleNow, close, shelveSettled } = tools(thread);
@@ -137,6 +140,8 @@ export function plan(verb, thread, now, { until, on, held = false } = {}) {
         if (busy) return refuse("settle");
         if (held && !thread.resume) return { steps: [], refused: "can't settle: another agent in this tab is blocked" };
         return thread.resume ? shelveSettled : { steps: [], ask: "close" };
+      case "unsettle":
+        return settled(thread) ? back : [];
       case "settle-open":
         if (busy) return refuse("settle");
         if (held) return { steps: [], refused: "can't settle: another agent in this tab is blocked" };

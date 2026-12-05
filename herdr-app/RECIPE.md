@@ -52,9 +52,11 @@ the agent runs on. It makes no other network requests.
   running whose `triage.at` is not before `since`. Settle is refused while another agent
   in the tab is asking; a snooze then writes its labels and leaves the tab,
   and undo does not put the tab away again.
-- Settle and unread are refused while the agent is working or blocked (`can't settle a
-  working agent`), a snoozed one mid-turn included: nothing is queued for the end of the
-  turn. Taking a settle back is never refused. Settling reads the
+- Settling a working agent is refused (`can't settle a working agent`), a snoozed one
+  mid-turn included: nothing is queued for the end of the turn. So is settling a blocked
+  one, and marking either unread. Before a settle, `hc get` is asked whether the agent is
+  busy: the app's list can show a turn a moment late. Taking a settle back is never
+  refused, and the menu's Unsettle only ever brings a thread back. Settling reads the
   thread (`herdr.seen=<turn>` for a done one) and unpins it; a snooze reads it too.
   Pinning brings a put-away thread back pinned; marking
   unread brings one back. `u` on a thread unseen in any way clears every mark at once.
