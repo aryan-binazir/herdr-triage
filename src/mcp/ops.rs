@@ -337,7 +337,6 @@ pub struct Tool {
     pub(super) required: &'static [&'static str],
     pub(super) read_only: bool,
     pub(super) destructive: bool,
-    /// Calling it again with the same arguments leaves things as the first call did.
     pub(super) idempotent: bool,
     pub run: Run,
 }
