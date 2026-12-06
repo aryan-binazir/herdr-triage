@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -18,6 +19,8 @@ pub(super) struct Linked {
     repository: PathBuf,
     /// Where the repository keeps this worktree's own records.
     own: PathBuf,
+    /// The device and inode of the folder and of `own`: the same paths can be made again.
+    made: [(u64, u64); 2],
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -114,19 +117,26 @@ impl Linked {
         let branch = git(&top, &["symbolic-ref", "--quiet", "HEAD"]).ok();
         let branch = branch.and_then(|full| Some(full.strip_prefix("refs/heads/")?.to_owned()));
         let head = git(&top, &["rev-parse", "HEAD"]).map_err(unchecked)?;
+        let made = |folder: &Path| {
+            let made = fs::metadata(folder).map_err(|error| unchecked(error.to_string()))?;
+            Ok::<_, Failure>((made.dev(), made.ino()))
+        };
+        let made = [made(&top)?, made(&own)?];
         Ok(Self {
             path: top,
             branch,
             head,
             repository,
             own,
+            made,
         })
     }
 
     /// Whether `later`, read at the same path, is this checkout still and not one put in its
     /// place.
     pub fn is(&self, later: &Self) -> bool {
-        (&self.path, &self.repository, &self.own) == (&later.path, &later.repository, &later.own)
+        let this = (&self.path, &self.repository, &self.own, self.made);
+        this == (&later.path, &later.repository, &later.own, later.made)
     }
 
     /// What Git refuses to remove whatever the files there are, found before anything is closed.

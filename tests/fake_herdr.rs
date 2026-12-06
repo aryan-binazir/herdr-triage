@@ -2077,18 +2077,12 @@ fn a_working_agent_whose_pane_opens_while_its_worktree_is_being_removed_keeps_pa
     assert_eq!(git(&repo, &["rev-parse", "fix"]), head);
     assert!(herdr.take("worktree.remove").is_empty());
     assert!(herdr.take("workspace.close").is_empty());
+    assert!(herdr.take("pane.close").is_empty(), "a pane was closed");
     let open: Vec<Value> = (herdr.agents.lock().unwrap().iter())
         .map(|pane| pane["pane_id"].clone())
         .collect();
-    assert_eq!(
-        open,
-        ["w5:p2", "w5:p3"],
-        "only the pane closed before the agent's was listed is gone"
-    );
-    assert_eq!(error["closed_panes"], json!(["w5:p1"]), "{refused}");
-    let closed = "The folder is still there; these panes of its workspace `w5` were closed \
-                  first: `w5:p1`.";
-    assert!(said.ends_with(closed), "{said}");
+    assert_eq!(open, ["w5:p1", "w5:p2", "w5:p3"]);
+    assert!(error.get("closed_panes").is_none(), "{refused}");
 }
 
 #[test]

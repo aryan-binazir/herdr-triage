@@ -5043,15 +5043,16 @@ mod tests {
 
     #[test]
     fn removing_a_worktree_closes_the_panes_of_its_workspace_and_keeps_the_branch() {
-        let mut rig = rig(vec![in_workspace("w5", "w5:p1", "idle")], Some("w1:p1"));
+        let panes = ["w5:p1", "w5:p3"].map(|pane| in_workspace("w5", pane, "idle"));
+        // Asked from outside a pane, so each `pane.get` is about a pane to close.
+        let mut rig = rig(panes.into(), None);
         let (repo, tree) = linked_worktree(&rig);
         let shell = in_workspace("w5", "w5:p2", "unknown");
         rig.fake.shells.lock().unwrap().push(shell);
-        let mut exits_once_listed = true;
-        rig.fake.on("session.snapshot", move |agents| {
-            if std::mem::take(&mut exits_once_listed) {
-                agents.push(in_workspace("w5", "w5:p3", "idle"));
-            } else {
+        let mut asked = 0;
+        rig.fake.on("pane.get", move |agents| {
+            asked += 1;
+            if asked == 2 {
                 agents.retain(|pane| pane["pane_id"] != "w5:p3");
             }
         });
@@ -5068,7 +5069,7 @@ mod tests {
         assert_eq!(
             closed,
             ["w5:p1", "w5:p3", "w5:p2"].map(|pane| json!({"pane_id": pane})),
-            "each pane it listed, one that had exited by then included"
+            "each pane it listed, one that exited as it was closed included"
         );
         assert!(rig.fake.take("worktree.remove").is_empty());
         assert!(!tree.exists());
@@ -5464,7 +5465,8 @@ mod tests {
             let (folder, mut looks) = (tree.clone(), 0);
             rig.fake.on("session.snapshot", move |agents| {
                 looks += 1;
-                if looks == 1 {
+                // The second look clears the first pane for closing; the third follows its close.
+                if looks == 2 {
                     change(agents, &folder);
                 }
             });
@@ -5530,6 +5532,32 @@ mod tests {
         let swapped = rig.failure("herdr_remove_worktree", json!({"path": tree}));
         assert_eq!(swapped["code"], "worktree_changed");
         assert!(tree.is_dir(), "another repository's checkout, put there");
+
+        let (mut rig, tree) = staged(|_, tree| {
+            let repo = tree.parent().unwrap().parent().unwrap().join("acme");
+            let at = tree.to_str().unwrap();
+            git(&repo, &["worktree", "remove", "--force", at]);
+            git(&repo, &["worktree", "add", "--quiet", "-b", "again", at]);
+        });
+        let made_again = rig.failure("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(made_again["code"], "worktree_changed", "{made_again}");
+        assert!(
+            tree.is_dir(),
+            "the same repository's checkout, made again there"
+        );
+
+        let (mut rig, tree) = staged(|agents, tree| {
+            let mut second = in_workspace("w9", "w9:p2", "idle");
+            second["cwd"] = json!(tree);
+            agents.push(second);
+        });
+        let mut there = in_workspace("w9", "w9:p1", "idle");
+        there["cwd"] = json!(tree);
+        rig.fake.agents.lock().unwrap().push(there);
+        let joined = rig.failure("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(joined["code"], "worktree_in_use");
+        let said = joined["message"].as_str().unwrap();
+        assert!(said.contains("The pane `w9:p2` came onto"), "{said}");
     }
 
     #[test]
@@ -5541,7 +5569,24 @@ mod tests {
         assert_eq!(locked["code"], "worktree_remove_failed");
         let said = locked["message"].as_str().unwrap();
         assert!(said.contains("it is locked"), "{said}");
+        rig.fake.agents.lock().unwrap()[0]["agent_status"] = json!("working");
+        let busy = rig.failure("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(
+            busy["code"], "agent_working",
+            "the refusals before Git's come first"
+        );
+        rig.fake.agents.lock().unwrap()[0]["agent_status"] = json!("idle");
         git(&repo, &["worktree", "unlock", tree.to_str().unwrap()]);
+
+        let mut workspaces = rig.fake.workspaces.lock().unwrap();
+        let on_it = workspaces.pop().unwrap();
+        drop(workspaces);
+        let gone = rig.failure("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(
+            gone["code"], "workspace_not_open",
+            "closed after Herdr named it"
+        );
+        rig.fake.workspaces.lock().unwrap().push(on_it);
 
         let mut workspaces = rig.fake.workspaces.lock().unwrap();
         workspaces.last_mut().unwrap()["worktree"] = Value::Null;
