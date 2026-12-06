@@ -162,6 +162,10 @@ with a `request_id` goes one of two ways:
   away works too, and forgets the `request_id`s in it; leave the `.lock` files where they are.
   A client with no way to do either can still launch without a `request_id`, at the cost that
   a retry launches again.
+  A directory that can be written but not listed refuses only a launch that is the first under
+  its `request_id`, since a record set aside earlier could not be looked for: the retry of a
+  remembered launch still gets its answer, and a record set aside by the launch itself is still
+  reported.
 
 If the state directory cannot be written when a launch ends, the launch is still answered, and
 its retry is told `launch_interrupted`.

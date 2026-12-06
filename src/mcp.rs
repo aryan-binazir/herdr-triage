@@ -2726,24 +2726,183 @@ mod tests {
         assert_eq!(retried, Ok(first));
     }
 
+    fn unlistable(dir: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o300)).unwrap();
+        fs::read_dir(dir).is_err()
+    }
+
+    fn listable(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     #[test]
-    fn a_record_of_launches_whose_directory_cannot_be_listed_refuses_the_launch() {
+    fn a_record_set_aside_in_a_directory_that_cannot_be_listed_is_still_told_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let launches = ledger_at(dir.path(), &clock);
+        fs::write(dir.path().join("launches.json"), "{not json").unwrap();
+        if !unlistable(dir.path()) {
+            return;
+        }
+
+        let first = launch_r1(&launches, |_| Ok(json!({"launch": 1})));
+        let retried = launch_r1(&launches, |_| panic!("launched again"));
+        listable(dir.path());
+        let first = first.unwrap();
+        let aside = set_aside(dir.path());
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(fs::read_to_string(&aside[0]).unwrap(), "{not json");
+        let told = first["request_ids_forgotten"].as_str().unwrap();
+        assert!(told.contains(aside[0].to_str().unwrap()), "{told}");
+        assert_eq!(retried, Ok(first));
+    }
+
+    #[test]
+    fn a_first_launch_is_refused_while_what_was_set_aside_cannot_be_looked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let launches = ledger_at(dir.path(), &clock);
+        let remembered = launch_r1(&launches, |_| Ok(json!({"launch": 1})));
+        let kept = fs::read(dir.path().join("launches.json")).unwrap();
+        if !unlistable(dir.path()) {
+            return;
+        }
+
+        let replayed = launch_r1(&launches, |_| panic!("launched again"));
+        let unheard = AtomicBool::new(false);
+        let refused = launch_once(
+            &launches,
+            || Ok(["herdr".into(), "client:c".into()]),
+            &json!({"title": "Another", "request_id": "r2"}),
+            &unheard,
+            |_, _| panic!("launched"),
+        );
+        listable(dir.path());
+        assert_eq!(replayed, remembered, "a remembered answer needs no look");
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.code, "state_unavailable");
+        let listing = format!("can't list {}", dir.path().display());
+        assert!(refused.message.contains(&listing), "{}", refused.message);
+        assert_eq!(fs::read(dir.path().join("launches.json")).unwrap(), kept);
+    }
+
+    #[test]
+    fn a_record_set_aside_and_then_not_replaced_refuses_the_launch_and_says_where_it_went() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let launches = ledger_at(dir.path(), &clock);
+        fs::write(dir.path().join("launches.json"), "{not json").unwrap();
+        fs::create_dir(dir.path().join("launches.json.new")).unwrap();
+
+        let refused = launch_r1(&launches, |_| panic!("launched")).unwrap_err();
+        assert_eq!(refused.code, "state_unavailable");
+        let aside = set_aside(dir.path());
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        let told = refused.detail["request_ids_forgotten"].as_str().unwrap();
+        assert!(told.contains(aside[0].to_str().unwrap()), "{told}");
+    }
+
+    #[test]
+    fn a_record_set_aside_by_a_server_waiting_on_a_launch_is_told_of_in_every_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let (launching, waiting) = (ledger_at(dir.path(), &clock), ledger_at(dir.path(), &clock));
+        let kept = dir.path().join("launches.json");
+        let (first, waited) = thread::scope(|scope| {
+            let mut waiter = None;
+            let first = launch_r1(&launching, |_| {
+                fs::write(&kept, "{not json").unwrap();
+                waiter = Some(scope.spawn(|| launch_r1(&waiting, |_| panic!("launched twice"))));
+                until("the waiting server set the record aside", || {
+                    !set_aside(dir.path()).is_empty()
+                });
+                Ok(json!({"launch": 1}))
+            });
+            (first, waiter.unwrap().join().unwrap())
+        });
+        let first = first.unwrap();
+        let aside = set_aside(dir.path());
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        let told = first["request_ids_forgotten"].as_str().unwrap();
+        assert!(told.contains(aside[0].to_str().unwrap()), "{told}");
+        assert_eq!(waited, Ok(first.clone()));
+        let later = launch_r1(&launching, |_| panic!("launched again"));
+        assert_eq!(later, Ok(first));
+    }
+
+    #[test]
+    fn what_a_newer_server_wrote_in_the_record_of_launches_survives_a_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let launches = ledger_at(dir.path(), &clock);
+        let kept = dir.path().join("launches.json");
+        let failed = Failure::new("agent_start_failed", "it did not come up");
+        let failed = Err(failed.with("branch", "fix-1"));
+        assert_eq!(launch_r1(&launches, |_| failed.clone()), failed);
+        let mut record: Value = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
+        let entry = record.as_object_mut().unwrap().values_mut().next().unwrap();
+        entry["newer_entry_field"] = json!({"opaque": [1, 2, 3]});
+        entry["result"]["Failed"]["newer_failure_field"] = json!("kept");
+        record["newer_top_level_field"] = json!({"version": 2});
+        let newer = record.clone();
+        fs::write(&kept, record.to_string()).unwrap();
+
+        let unheard = AtomicBool::new(false);
+        let another = launch_once(
+            &launches,
+            || Ok(["herdr".into(), "client:c".into()]),
+            &json!({"title": "Another", "request_id": "r2"}),
+            &unheard,
+            |_, _| Ok(json!({"launch": 2})),
+        );
+        assert_eq!(another, Ok(json!({"launch": 2})));
+        let mut rewritten: Value = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
+        let written = rewritten.as_object_mut().unwrap();
+        assert_eq!(written.len(), 3, "{written:?}");
+        written.retain(|_, entry| entry["result"]["Launched"].is_null());
+        assert_eq!(rewritten, newer);
+        assert_eq!(launch_r1(&launches, |_| panic!("launched again")), failed);
+        assert_eq!(set_aside(dir.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_remembered_launch_that_does_not_read_as_one_sets_the_record_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let launches = ledger_at(dir.path(), &clock);
+        let damaged = r#"{"[\"herdr\",\"client:c\",\"r0\"]":{"at":"yesterday"}}"#;
+        fs::write(dir.path().join("launches.json"), damaged).unwrap();
+
+        let first = launch_r1(&launches, |_| Ok(json!({"launch": 1}))).unwrap();
+        assert!(first["request_ids_forgotten"].is_string(), "{first}");
+        let aside = set_aside(dir.path());
+        assert_eq!(fs::read_to_string(&aside[0]).unwrap(), damaged);
+    }
+
+    #[test]
+    fn a_record_of_launches_its_owner_may_not_read_refuses_the_launch_and_is_left_alone() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(AtomicI64::new(NOW));
         let launches = ledger_at(dir.path(), &clock);
-        fs::write(dir.path().join("launches.json"), "{not json").unwrap();
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
-        if fs::read_dir(dir.path()).is_ok() {
+        let kept = dir.path().join("launches.json");
+        fs::write(&kept, "{}").unwrap();
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&kept).is_ok() {
             return;
         }
 
         let refused = launch_r1(&launches, |_| panic!("launched")).unwrap_err();
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(refused.code, "state_unavailable");
-        let listing = format!("can't list {}", dir.path().display());
-        assert!(refused.message.contains(&listing), "{}", refused.message);
+        let reading = format!("can't read {}", kept.display());
+        assert!(refused.message.contains(&reading), "{}", refused.message);
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "{}");
         assert_eq!(set_aside(dir.path()), Vec::<PathBuf>::new());
     }
 
