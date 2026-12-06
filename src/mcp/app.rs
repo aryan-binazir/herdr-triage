@@ -256,6 +256,29 @@ fn hc_answer(args: &[&str], output: &Output) -> Done {
     }
 }
 
+/// What `hc get` said of `id`: that terminal, with its labels, which core always gives.
+fn got(id: &str, output: &Output) -> Done {
+    let asked = ["get", id, "--json"];
+    hc_ended_well(&asked, output)?;
+    let got = hc_answer(&asked, output)?;
+    // Another machine's terminal is asked for as `machine/t7` and answers as `t7`.
+    let named = got["address"].as_str();
+    if !named.is_some_and(|named| id == named || id.ends_with(&format!("/{named}"))) {
+        return Err(Failure::new(
+            "herdr_unavailable",
+            format!("`hc get {id}` answered something else than that terminal"),
+        ));
+    }
+    let labels = got["labels"].as_object();
+    if !labels.is_some_and(|labels| labels.values().all(Value::is_string)) {
+        return Err(Failure::new(
+            "herdr_unavailable",
+            format!("`hc get {id}` answered without that terminal's labels"),
+        ));
+    }
+    Ok(got)
+}
+
 fn complaint(output: &Output) -> String {
     let said = String::from_utf8_lossy(&output.stderr);
     match said.trim() {
@@ -301,11 +324,7 @@ impl Call<'_> {
     }
 
     fn hc(&self, args: &[&str]) -> Done {
-        self.hc_within(args, self.app.patience)
-    }
-
-    fn hc_within(&self, args: &[&str], patience: Duration) -> Done {
-        let output = self.run(&self.app.hc, args, patience)?;
+        let output = self.run(&self.app.hc, args, self.app.patience)?;
         hc_ended_well(args, &output)?;
         hc_answer(args, &output)
     }
@@ -510,16 +529,9 @@ impl Call<'_> {
     }
 
     fn get(&self, id: &str) -> Done {
-        let got = self.hc(&["get", id, "--json"])?;
-        // Another machine's terminal is asked for as `machine/t7` and answers as `t7`.
-        let named = got["address"].as_str();
-        if !named.is_some_and(|named| id == named || id.ends_with(&format!("/{named}"))) {
-            return Err(Failure::new(
-                "herdr_unavailable",
-                format!("`hc get {id}` answered something else than that terminal"),
-            ));
-        }
-        Ok(got)
+        let asked = ["get", id, "--json"];
+        let output = self.run(&self.app.hc, &asked, self.app.patience)?;
+        got(id, &output)
     }
 
     fn thread_as<'l>(&self, place: Place<'l>, got: Value) -> Thread<'l> {
@@ -2114,7 +2126,21 @@ fn core_says(got: &Value, answer: &mut Value, state: &mut String) -> bool {
 fn press_stop_key(call: &Call, id: &str) -> Result<(), Failure> {
     let asked = Instant::now();
     let pressed = call.hc(&["interrupt", id, "--json", "--timeout", "0"]);
-    pressed.map(drop).map_err(|failure| {
+    let pressed = pressed.and_then(|said| {
+        let outcome = said["outcome"].as_str();
+        let known = matches!(outcome, Some("stopped" | "exited" | "still_working" | "unknown"));
+        if known && said["key"].is_string() {
+            return Ok(());
+        }
+        Err(Failure::new(
+            "herdr_unavailable",
+            format!(
+                "`hc interrupt {id}` answered `{said}`, which is not what core answers, so the key \
+                 may have been pressed or not: herdr_read {id} before trying again."
+            ),
+        ))
+    });
+    pressed.map_err(|failure| {
         if failure.code != "herdr_unavailable" || asked.elapsed() < call.app.patience {
             return failure;
         }
@@ -2176,7 +2202,7 @@ fn interrupt_tool(call: &Call, arguments: Value) -> Done {
     for pressed in 0..keys.len() {
         if pressed > 0 {
             thread::sleep(KEY_GAP);
-            let now = call.hc(&["get", id, "--json"])?;
+            let now = call.get(id)?;
             if core_says(&now, &mut result, &mut state) || state != "working" {
                 break;
             }
@@ -2204,9 +2230,15 @@ fn interrupt_tool(call: &Call, arguments: Value) -> Done {
         }
         polled = true;
         let left = until.saturating_duration_since(Instant::now());
-        let exited = match call.hc_within(&["get", id, "--json"], left.min(call.app.patience)) {
-            Ok(got) => core_says(&got, &mut result, &mut state),
-            Err(gone) if gone.code == "not_found" => true,
+        // Only a look core is slow to answer counts as `not stopped yet`, never one that says
+        // something else.
+        let asked = ["get", id, "--json"];
+        let exited = match call.run(&call.app.hc, &asked, left.min(call.app.patience)) {
+            Ok(output) => match got(id, &output) {
+                Ok(got) => core_says(&got, &mut result, &mut state),
+                Err(gone) if gone.code == "not_found" => true,
+                Err(failure) => return Err(failure),
+            },
             Err(slow) if slow.code == "herdr_unavailable" => false,
             Err(failure) => return Err(failure),
         };
@@ -3939,6 +3971,10 @@ exit 0
             tab("tb3", "3", false, json!([agent("t3", "idle")])),
         ]);
         rig.shows(&json!([space("sp1", "alpha", "/src/alpha", tabs)]));
+        for terminal in ["t1", "t2", "t3"] {
+            let pressed = json!({"outcome": "still_working", "key": "esc"});
+            rig.says(&format!("hc interrupt {terminal}"), &pressed);
+        }
     }
 
     fn core_reports(rig: &Rig, terminal: &str, app: &str, at_first: &[&str], then: &str) {
@@ -3993,6 +4029,47 @@ exit 0
             "the state is core's, whatever the app's list still shows"
         );
         assert!(stopped["next"].as_str().unwrap().contains("herdr_send"));
+    }
+
+    #[test]
+    fn an_interrupt_core_does_not_plainly_answer_is_never_said_to_have_pressed_the_key() {
+        let rig = rig();
+        three_agents(&rig);
+        core_reports(&rig, "t1", "claude-code", &["working"], "idle");
+        for (said, why) in [
+            (json!({"unexpected": true}), "something else"),
+            (json!({"ok": true}), "what an app command answers"),
+            (json!({"outcome": "pressed", "key": "esc"}), "an outcome core has not"),
+            (json!({"outcome": "stopped"}), "no key"),
+            (json!([]), "no object"),
+        ] {
+            rig.says("hc interrupt t1", &said);
+            core_reports(&rig, "t1", "claude-code", &["working"], "idle");
+            let error = rig.failure("herdr_interrupt", json!({"thread": "t1"}));
+            assert_eq!(error["code"], "herdr_unavailable", "{why}: {error}");
+            let message = error["message"].as_str().unwrap();
+            assert!(
+                message.contains("may have been pressed") && message.contains("herdr_read"),
+                "{why}: {message}"
+            );
+        }
+
+        rig.says(
+            "hc interrupt t1",
+            &json!({"outcome": "still_working", "key": "esc"}),
+        );
+        for (said, why) in [
+            (json!({"address": "t2", "status": {"state": "idle"}}), "another terminal"),
+            (json!({"address": "t1"}), "no labels"),
+        ] {
+            rig.says("hc get t1", &said);
+            core_reports_at_first(&rig, "t1", "claude-code", "working");
+            let error = rig.failure("herdr_interrupt", json!({"thread": "t1"}));
+            assert_eq!(
+                error["code"], "herdr_unavailable",
+                "{why}: a look after the key is no `not stopped yet`: {error}"
+            );
+        }
     }
 
     #[test]
