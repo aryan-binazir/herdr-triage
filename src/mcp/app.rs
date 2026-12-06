@@ -3976,7 +3976,11 @@ done
         rig.fails("hc get t2", 4, &down.to_string());
         let error = rig.failure("herdr_threads", json!({}));
         assert_eq!(error["code"], "unreachable", "any other failure is one");
+    }
 
+    #[test]
+    fn the_thread_list_refuses_arguments_it_does_not_take_before_the_app_is_asked() {
+        let rig = rig();
         for (arguments, refused) in [
             (
                 json!({"limit": -1}),
@@ -3993,6 +3997,7 @@ done
                 (&json!("invalid_arguments"), &json!(refused))
             );
         }
+        assert!(rig.ran().is_empty());
     }
 
     fn kept_up(rig: &Rig) -> (Vec<Value>, Vec<String>) {

@@ -1003,7 +1003,12 @@ fn the_threads_feed_prints_what_herdr_threads_answers_with_a_change_counter_and_
     ]);
     let printed = herdr.run(&["threads", "--json"]);
     let fed: Value = serde_json::from_slice(&printed.stdout).unwrap();
-    assert_eq!(fed, herdr.mcp_tool("herdr_threads", &json!({})));
+    let answered = herdr.mcp_tool("herdr_threads", &json!({}));
+    assert_eq!(
+        fed.to_string(),
+        answered.to_string(),
+        "in the same key order"
+    );
 
     let keys = |row: &Value| row.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
     assert_eq!(keys(&fed), ["threads", "more"]);
