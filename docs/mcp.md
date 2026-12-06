@@ -309,7 +309,8 @@ missing that you turned the server off.
   for ten seconds without that is reported as launched with the message unsent (`ready: true,
   sent: false`), nothing typed, and `next` says to read its screen before sending. That is also
   the answer for an agent Herdr can only ever guess at: pi or Antigravity without their Herdr
-  integration (`herdr integration status`). If its
+  integration (`herdr integration status`), and Codex set not to title its terminal, since the
+  title is where Herdr finds Codex idle and the shell's own title does not count. If its
   command exits instead, for example on a flag it does not know, the launch fails with
   `agent_start_failed` within a few seconds and the error carries what the pane printed.
 - **Git's own checks on a repository still apply**: one Git refuses, such as a checkout owned by

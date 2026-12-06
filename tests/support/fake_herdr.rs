@@ -305,6 +305,7 @@ fn agent_api(
             started["agent"] = params["kind"].clone();
             started["name"] = params["name"].clone();
             started["started"] = json!(true);
+            started["terminal_title"] = json!("shell");
             agents.push(started.clone());
             json!({"type": "agent_started", "agent": started, "argv": params["args"]})
         }
@@ -346,8 +347,13 @@ fn agent_api(
             let guess = found
                 .filter(|a| a["guessed_idle"] == true)
                 .map(|_| "default_known_agent_idle_fallback");
+            let rule = found
+                .filter(|a| a["idle_by_title"] == true)
+                .map(|_| json!({"id": "osc_title_idle", "region": "osc_title", "state": "idle"}));
             json!({"type": "agent_explain", "explain": {
-                "state": found.map(|a| a["agent_status"].clone()), "fallback_reason": guess,
+                "state": found.map(|a| a.get("explained_as").unwrap_or(&a["agent_status"]).clone()),
+                "fallback_reason": guess,
+                "matched_rule": rule,
             }})
         }
         "pane.process_info" => process_info(agents, params),

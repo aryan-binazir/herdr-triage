@@ -3248,43 +3248,122 @@ mod tests {
         agents.last_mut().unwrap()["guessed_idle"] = json!(true);
     }
 
-    const WRAPPED_ECHO: &str = "acme main $ claude --model haiku --name 'a long name a long name a long na\n\
-                                me a long name a long name a long name a long name a long name a long nam\n\
-                                e a long name'\n";
+    const LONG_NAME: &str =
+        "a long name a long name a long name a long name a long name a long name";
 
     #[test]
-    fn the_shells_echo_of_a_command_the_terminal_wrapped_is_not_the_agents_screen() {
+    fn what_shows_before_the_agents_own_screen_is_not_its_prompt_however_the_echo_wraps() {
+        let wrapped = "acme main $ claude --name 'a long name a long name a long na\n\
+                       me a long name a long name a long name a lon\ng name'\n";
+        let unwrapped =
+            format!("claude --name '{LONG_NAME}'\n\nacme main $ claude --name '{LONG_NAME}'\n");
+        let behind_a_launcher =
+            format!("{wrapped}mise WARN config is not trusted\nwrapper 1.2: starting\n");
+        for shown in [wrapped, &unwrapped, &behind_a_launcher] {
+            let mut rig = rig(vec![], None);
+            rig.config(&format!(
+                "harnesses:\n  claude:\n    args: [\"--name\", \"{LONG_NAME}\"]\n"
+            ));
+            let (screen, shown) = (rig.fake.screen.clone(), shown.to_owned());
+            let before_the_dialog = shown.clone();
+            rig.fake.on("agent.start", move |agents| {
+                guessed_idle(agents);
+                *screen.lock().unwrap() = before_the_dialog.clone();
+            });
+            let screen = rig.fake.screen.clone();
+            let mut looks = 0;
+            rig.fake.on("agent.get", move |agents| {
+                looks += 1;
+                if looks == 16 {
+                    let dialog = "Do you trust this folder?\n> No, exit\n  Yes";
+                    *screen.lock().unwrap() = format!("{shown}{dialog}");
+                    agents.last_mut().unwrap()["agent_status"] = json!("blocked");
+                }
+            });
+            let launched = rig.ok(
+                "herdr_launch",
+                json!({"project": "acme-api", "title": "Wrapped", "message": "go",
+                       "harness": "claude"}),
+            );
+            assert_eq!(
+                (&launched["ready"], &launched["sent"]),
+                (&json!(false), &json!(false))
+            );
+            let next = launched["next"].as_str().unwrap();
+            assert!(
+                next.contains("herdr_read") && next.contains("the user"),
+                "{next}"
+            );
+            let started = rig.fake.take("agent.start");
+            assert_eq!(started[0]["args"], json!(["--name", LONG_NAME]));
+            assert!(rig.fake.take("agent.prompt").is_empty());
+            assert!(rig.fake.take("agent.send_keys").is_empty());
+        }
+    }
+
+    #[test]
+    fn an_idle_herdr_reads_off_the_shells_own_terminal_title_is_not_the_agents_prompt() {
         let mut rig = rig(vec![], None);
-        let screen = rig.fake.screen.clone();
-        rig.fake.on("agent.start", move |agents| {
-            guessed_idle(agents);
-            *screen.lock().unwrap() = WRAPPED_ECHO.into();
+        rig.fake.on("agent.start", |agents| {
+            agents.last_mut().unwrap()["idle_by_title"] = json!(true);
         });
-        let screen = rig.fake.screen.clone();
         let mut looks = 0;
         rig.fake.on("agent.get", move |agents| {
             looks += 1;
             if looks == 16 {
-                let dialog = "Do you trust this folder?\n> No, exit\n  Yes";
-                *screen.lock().unwrap() = format!("{WRAPPED_ECHO}{dialog}");
                 agents.last_mut().unwrap()["agent_status"] = json!("blocked");
             }
         });
         let launched = rig.ok(
             "herdr_launch",
-            json!({"project": "acme-api", "title": "Wrapped", "message": "go"}),
+            json!({"project": "acme-api", "title": "Titled", "message": "go"}),
         );
         assert_eq!(
             (&launched["ready"], &launched["sent"]),
             (&json!(false), &json!(false))
         );
-        let next = launched["next"].as_str().unwrap();
-        assert!(
-            next.contains("herdr_read") && next.contains("the user"),
-            "{next}"
+        assert!(rig.fake.take("agent.prompt").is_empty());
+    }
+
+    #[test]
+    fn an_agent_that_named_its_terminal_is_at_the_prompt_herdr_reads_off_the_title() {
+        let mut rig = rig(vec![], None);
+        rig.fake.on("agent.start", |agents| {
+            agents.last_mut().unwrap()["idle_by_title"] = json!(true);
+        });
+        let mut looks = 0;
+        rig.fake.on("agent.get", move |agents| {
+            looks += 1;
+            if looks == 3 {
+                agents.last_mut().unwrap()["terminal_title"] = json!("acme-api");
+            }
+        });
+        let launched = rig.ok(
+            "herdr_launch",
+            json!({"project": "acme-api", "title": "Titled", "message": "go"}),
+        );
+        assert_eq!(
+            (&launched["ready"], &launched["sent"]),
+            (&json!(true), &json!(true))
+        );
+    }
+
+    #[test]
+    fn a_dialog_herdr_finds_only_when_asked_what_it_sees_is_still_a_dialog() {
+        let mut rig = rig(vec![], None);
+        rig.fake.on("agent.start", |agents| {
+            guessed_idle(agents);
+            agents.last_mut().unwrap()["explained_as"] = json!("blocked");
+        });
+        let launched = rig.ok(
+            "herdr_launch",
+            json!({"project": "acme-api", "title": "Seen late", "message": "go"}),
+        );
+        assert_eq!(
+            (&launched["ready"], &launched["sent"]),
+            (&json!(false), &json!(false))
         );
         assert!(rig.fake.take("agent.prompt").is_empty());
-        assert!(rig.fake.take("agent.send_keys").is_empty());
     }
 
     #[test]
@@ -4067,6 +4146,27 @@ mod tests {
         assert_eq!(error["code"], "agent_prompt_stalled");
         let said = error["message"].as_str().unwrap();
         assert!(said.contains("may have been taken"), "{said}");
+    }
+
+    #[test]
+    fn a_stall_is_not_excused_by_what_another_agent_or_an_older_session_shows() {
+        let mut replaced = stalling(vec![resumable("w1:p1", "idle", 3)]);
+        replaced.fake.on("agent.prompt", |agents| {
+            agents[0]["terminal_id"] = json!("t-another");
+            agents[0]["completion_seq"] = json!(9);
+        });
+        let sent = json!({"thread": "w1:p1", "message": "go"});
+        let error = replaced.failure("herdr_send", sent.clone());
+        assert_eq!(error["code"], "agent_prompt_stalled");
+
+        let mut unreported = stalling(vec![fake_herdr::agent("w1:p1", "idle", 3)]);
+        claude_said(&unreported, &[("user", "go"), ("assistant", "Went.")]);
+        unreported.fake.on("agent.prompt", |agents| {
+            agents[0]["agent_session"] =
+                reporting("w1:p1", "idle", "claude", "herdr:claude")["agent_session"].clone();
+        });
+        let error = unreported.failure("herdr_send", sent);
+        assert_eq!(error["code"], "agent_prompt_stalled");
     }
 
     #[test]
@@ -5389,10 +5489,14 @@ mod tests {
             .iter()
             .map(|request| request["method"].as_str().unwrap().to_owned())
             .collect();
-        let first_look = ["agent.get", "pane.process_info", "pane.read"];
-        let look = [&first_look[..], &["agent.explain"]].concat();
-        while asked.len() >= 15 && asked[7..11] == asked[11..15] {
-            asked.drain(7..11);
+        let look = [
+            "agent.get",
+            "pane.process_info",
+            "pane.read",
+            "agent.explain",
+        ];
+        while asked.len() >= 12 && asked[4..8] == asked[8..12] {
+            asked.drain(4..8);
         }
         let sync = ["agent.list", "workspace.list", "pane.report_metadata"];
         let expected = [
@@ -5402,7 +5506,6 @@ mod tests {
                 "worktree.create",
                 "agent.start",
             ][..],
-            &first_look,
             &look,
             &sync,
             &["agent.view.set", "agent.get", "agent.prompt"],
