@@ -4194,7 +4194,8 @@ mod tests {
         let removed = rig.ok("herdr_remove_worktree", json!({"path": tree}));
         assert_eq!(
             removed,
-            json!({"removed": true, "path": tree, "workspaces": ["w5"], "branch": "fix",
+            json!({"removed": true, "path": tree, "workspaces": ["w5"], "left_open": [],
+                   "branch": "fix",
                    "head": head,
                    "note": "The branch `fix` is kept, with every commit on it."})
         );
@@ -4202,6 +4203,69 @@ mod tests {
             rig.fake.take("worktree.remove"),
             [json!({"workspace_id": "w5", "force": false})]
         );
+    }
+
+    #[test]
+    fn every_workspace_with_a_pane_in_the_worktree_is_guarded_and_named_when_left_open() {
+        let mut rig = rig(vec![], Some("w1:p1"));
+        let (_, tree) = linked_worktree(&rig);
+        let pane = |workspace: &str, pane: &str, status: &str, inside: bool| {
+            let mut pane = in_workspace(workspace, pane, status);
+            if inside {
+                pane["cwd"] = json!(tree);
+            }
+            pane
+        };
+        rig.fake.shells.lock().unwrap().extend([
+            pane("w5", "w5:p1", "unknown", true),
+            pane("w6", "w6:p1", "unknown", true),
+        ]);
+        rig.fake.agents.lock().unwrap().extend([
+            pane("w6", "w6:p2", "working", false),
+            pane("w7", "w7:p1", "idle", true),
+            pane("w8", "w8:p1", "blocked", false),
+        ]);
+        let mut bound = rig.fake.workspaces.lock().unwrap();
+        let mut also_on_it = bound.last().unwrap().clone();
+        also_on_it["workspace_id"] = json!("w8");
+        bound.push(also_on_it);
+        drop(bound);
+
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(kept["reasons"], json!(["agent_working", "agent_blocked"]));
+        let said = kept["message"].as_str().unwrap();
+        for part in [
+            "The agent `w6:p2` there is working",
+            "`force` leaves it running, on a folder that is gone",
+            "The agent `w8:p1` there is blocked",
+            "`force` leaves it waiting, on a folder that is gone",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+
+        let forced = json!({"path": tree, "force": true});
+        for (own, why) in [
+            (
+                "w6:p2",
+                "a pane elsewhere, in a workspace with a pane in the worktree",
+            ),
+            (
+                "w8:p1",
+                "a pane elsewhere, in a second workspace Herdr has on the worktree",
+            ),
+        ] {
+            rig.server.env.caller_pane = Some(own.into());
+            let refused = rig.failure("herdr_remove_worktree", forced.clone());
+            assert_eq!(refused["code"], "own_workspace", "{why}");
+        }
+        assert!(rig.fake.take("worktree.remove").is_empty());
+
+        rig.server.env.caller_pane = Some("w1:p1".into());
+        let removed = rig.ok("herdr_remove_worktree", forced);
+        assert_eq!(removed["workspaces"], json!(["w5"]));
+        assert_eq!(removed["left_open"], json!(["w8", "w7", "w6"]));
+        let note = removed["note"].as_str().unwrap();
+        assert!(note.contains("`w8`, `w7`, `w6`"), "{note}");
     }
 
     fn commit(checkout: &Path, message: &str) {
@@ -4254,6 +4318,16 @@ mod tests {
             "a pane of another workspace, in its folder"
         );
 
+        let mut moved_in = in_workspace("w5", "w5:p9", "unknown");
+        moved_in["terminal_id"] = json!("t-w3:p1");
+        rig.fake.shells.lock().unwrap().push(moved_in);
+        rig.server.env.caller_pane = Some("w3:p1".into());
+        let moved = rig.failure("herdr_remove_worktree", arguments.clone());
+        assert_eq!(
+            moved["code"], "own_workspace",
+            "its terminal moved into the worktree's workspace after Herdr said where it was"
+        );
+
         rig.refuse("pane.get", "pane_not_found");
         let unplaced = rig.failure("herdr_remove_worktree", arguments);
         assert_eq!(unplaced["code"], "herdr_unavailable");
@@ -4268,7 +4342,7 @@ mod tests {
 
     #[test]
     fn a_worktree_with_busy_agents_loose_files_or_unmerged_commits_is_kept_unless_forced() {
-        let mut elsewhere = in_workspace("w1", "w1:p7", "blocked");
+        let mut elsewhere = in_workspace("w2", "w2:p7", "blocked");
         let mut rig = rig(vec![in_workspace("w5", "w5:p1", "working")], Some("w1:p1"));
         let (_, tree) = linked_worktree(&rig);
         elsewhere["cwd"] = json!(tree.join("src"));
@@ -4292,10 +4366,16 @@ mod tests {
         for part in [
             "Nothing was removed.",
             "The agent `w5:p1` there is working: herdr_wait",
-            "The agent `w1:p7` there is blocked: it waits on the user",
+            "The agent `w2:p7` there is blocked: it waits on the user",
             "1 modified or untracked file(s)",
             "`fix` has 1 commit(s) no other branch holds",
-            "`force: true` removes it despite all of that",
+            "`force` ends it mid-turn",
+            "`force` leaves it waiting, on a folder that is gone",
+            "`force` deletes them",
+            "`force` loses none of them: the branch is kept, with those commits",
+            "`force: true` removes it all the same. Besides what is named above, that deletes \
+             the files Git ignores there and ends any other agent in the workspace it closes: \
+             put that to the user, and force once they agree.",
         ] {
             assert!(said.contains(part), "{part}: {said}");
         }
@@ -4419,6 +4499,12 @@ mod tests {
         let said = kept["message"].as_str().unwrap();
         assert!(
             said.contains(&format!("1 commit(s) at {head} are on no branch")),
+            "{said}"
+        );
+        assert!(
+            said.contains(
+                "once `force` removes the worktree, Git can discard those only its HEAD reaches"
+            ),
             "{said}"
         );
 

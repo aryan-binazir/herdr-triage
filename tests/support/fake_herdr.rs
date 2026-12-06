@@ -12,6 +12,8 @@ pub struct FakeHerdr {
     pub dir: tempfile::TempDir,
     pub socket: PathBuf,
     pub agents: Arc<Mutex<Vec<Value>>>,
+    /// Panes running no agent: `pane.list` shows them, `agent.list` does not.
+    pub shells: Arc<Mutex<Vec<Value>>>,
     pub workspaces: Arc<Mutex<Vec<Value>>>,
     pub requests: Arc<Mutex<Vec<Value>>>,
     pub fail_method: Arc<Mutex<Option<String>>>,
@@ -38,6 +40,7 @@ impl FakeHerdr {
             dir,
             socket,
             agents: Arc::new(Mutex::new(agents)),
+            shells: Arc::default(),
             workspaces: Arc::new(Mutex::new(vec![
                 json!({"workspace_id": "w1", "label": "acme-api", "number": 1, "tab_count": 1, "pane_count": 2}),
             ])),
@@ -56,6 +59,7 @@ impl FakeHerdr {
         };
         let shown = fake.notification_shown.clone();
         let (fail_code, screen) = (fake.fail_code.clone(), fake.screen.clone());
+        let shells = fake.shells.clone();
         let (worktree_lists, moved) = (fake.worktree_lists.clone(), fake.moved.clone());
         let (held_method, held) = (fake.held_method.clone(), fake.held.clone());
         let (agents, workspaces, tabs, requests, fail, list_delay, hooks) = (
@@ -100,10 +104,8 @@ impl FakeHerdr {
                     }
                     "pane.close" => close_pane(&mut agents.lock().unwrap(), &workspaces, params),
                     "worktree.remove" => remove_worktree(&agents, &workspaces, params),
-                    "notification.show" => {
-                        let shown = *shown.lock().unwrap();
-                        json!({"type": "notification_show", "shown": shown, "reason": (!shown).then_some("rate_limited")})
-                    }
+                    "pane.list" => pane_list(&agents.lock().unwrap(), &shells.lock().unwrap()),
+                    "notification.show" => notification(*shown.lock().unwrap()),
                     "agent.view.set" => json!({"type": "agent_view", "active": true}),
                     method => agent_api(
                         count_opened_tab(&workspaces, method, params),
@@ -403,6 +405,15 @@ fn worktree_source(workspaces: &[Value], params: &Value) -> Value {
         )
     });
     json!({"type": "worktree_list", "source": {"repo_root": root}, "worktrees": []})
+}
+
+fn notification(shown: bool) -> Value {
+    json!({"type": "notification_show", "shown": shown, "reason": (!shown).then_some("rate_limited")})
+}
+
+fn pane_list(agents: &[Value], shells: &[Value]) -> Value {
+    let panes: Vec<&Value> = agents.iter().chain(shells).collect();
+    json!({"type": "pane_list", "panes": panes})
 }
 
 fn remove_worktree(
