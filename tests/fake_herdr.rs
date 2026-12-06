@@ -1818,9 +1818,10 @@ mod on_a_terminal {
                 if let Some(status) = self.picker.try_wait().unwrap() {
                     return status;
                 }
-                if asked.elapsed() >= std::time::Duration::from_secs(2) {
-                    panic!("the picker was still running two seconds after {what}");
-                }
+                assert!(
+                    asked.elapsed() < std::time::Duration::from_secs(2),
+                    "the picker was still running two seconds after {what}"
+                );
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
