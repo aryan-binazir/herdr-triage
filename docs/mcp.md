@@ -312,7 +312,12 @@ missing that you turned the server off.
   integration (`herdr integration status`), and Codex set not to title its terminal, since the
   title is where Herdr finds Codex idle. Herdr's rule for Codex takes any title, the shell's or a
   launcher's too, so an idle read off the title counts only once Herdr has read the agent some
-  other way first: guessing, or working from the spinner Codex titles its start with. If its
+  other way first: guessing, or working from the spinner Codex titles its start with. Herdr does
+  not say who set a title, and the processes it lists do not settle it either (a wrapper can be
+  named like the agent, and the agent can run under another name), so one case is left: a
+  launcher that sets a title of its own after Herdr has guessed, then waits for input, looks like
+  Codex at its prompt, and the first message is typed into the launcher. mise, direnv and banner
+  wrappers set no title; a launcher of your own that does should leave it to the agent. If its
   command exits instead, for example on a flag it does not know, the launch fails with
   `agent_start_failed` within a few seconds and the error carries what the pane printed.
 - **Git's own checks on a repository still apply**: one Git refuses, such as a checkout owned by
@@ -323,7 +328,11 @@ missing that you turned the server off.
   is not sent, also when the dialog comes up only as the message is about to be typed. The server
   never answers an agent that is blocked on an approval or a question, and tells the calling
   agent to read the screen and ask you; `herdr_send` gives the agent its message once you have
-  answered. Claude Code's and Codex's trust dialogs are caught this way. A dialog Herdr does not
+  answered. Herdr takes a started agent in a few seconds after it starts, and can show its
+  dialog before that: `herdr_send` reads the screen through Herdr too, so a dialog there is
+  `agent_blocked` either way, and a message sent once you answered, before Herdr took the agent
+  in, waits up to ten seconds for it and is then typed. An agent Herdr has still not taken in
+  by then gets Herdr's `agent_not_ready`, with nothing typed. Claude Code's and Codex's trust dialogs are caught this way. A dialog Herdr does not
   recognize gets the unsure answer above (`ready: true, sent: false`) when Herdr is left guessing
   at it, as with Claude Code's question about imports from outside the folder; where Herdr still
   reads the agent as idle, as it does from the terminal title Codex sets, such a dialog looks
@@ -420,9 +429,18 @@ missing that you turned the server off.
   - A workspace that comes onto the worktree, or a pane that comes into the folder from another
     workspace, stops it (`worktree_in_use`), as does the folder turning out to be a different
     checkout from the one it began with, even one made again at the same path
-    (`worktree_changed`), a file written there (`worktree_dirty`), or more than a minute going
-    by (`removal_timeout`).
+    (`worktree_changed`), a file written there (`worktree_dirty`), or the minute it is given
+    running out (`removal_timeout`, before Git has deleted anything).
   - A pane moved to another workspace is left where it is.
+
+  The minute runs from the call, and every Git check and Herdr request ends by then. Git's own
+  `git worktree remove`, once started, is not stopped: stopped partway, it would leave part of
+  the folder deleted. If it is still
+  running when the minute is up, the call answers `removal_unfinished`: Git was left to finish,
+  it may already have deleted files, and whether the worktree goes is not known, so look at the
+  folder before acting on it. `closed_panes` names the panes closed before it. While that
+  server waits on Git, another removal of the checkout is refused with
+  `worktree_operation_in_progress`; if the server exits first, Git still finishes, unguarded.
 
   A removal stopped partway may have closed panes already. The error
   names them in `closed_panes` and says whether the folder is still there, and the workspace

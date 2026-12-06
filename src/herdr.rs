@@ -269,14 +269,12 @@ impl Herdr {
         let id = format!("triage-{}", self.next_id);
         let request = json!({"id": id, "method": method, "params": params});
         // Herdr answers one request per connection, then closes it.
-        let mut stream = connect(&self.path, timeout, stop.as_deref())?;
         let until = Instant::now() + timeout;
-        let patience = match &stop {
-            Some(_) => timeout.min(STOP_CHECK),
-            None => timeout,
-        };
-        stream.set_read_timeout(Some(patience))?;
-        stream.set_write_timeout(Some(timeout))?;
+        let mut stream = connect(&self.path, timeout, stop.as_deref())?;
+        let left_to_write = until
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        stream.set_write_timeout(Some(left_to_write))?;
         // A socket whose Herdr accepts nothing still queues the connection; the request then
         // times out, which macOS reports as EAGAIN, and neither names the socket.
         let unanswered = |error: io::Error| match error.kind() {
@@ -295,6 +293,15 @@ impl Herdr {
         let mut reader = BufReader::new(stream);
         let mut line = Vec::new();
         loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(unanswered(io::ErrorKind::TimedOut.into()));
+            }
+            let patience = match &stop {
+                Some(_) => left.min(STOP_CHECK),
+                None => left,
+            };
+            reader.get_ref().set_read_timeout(Some(patience))?;
             match reader.read_until(b'\n', &mut line) {
                 Ok(0) => {
                     return Err(io::Error::new(

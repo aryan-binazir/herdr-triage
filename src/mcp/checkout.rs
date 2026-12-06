@@ -1,11 +1,14 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::app::output;
 use super::ops::Failure;
@@ -21,26 +24,64 @@ pub(super) struct Linked {
     own: PathBuf,
     /// The device and inode of the folder and of `own`: the same paths can be made again.
     made: [(u64, u64); 2],
+    deadline: Option<Instant>,
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let said = git_bytes(dir, args)?;
+pub(super) enum Removal {
+    Done,
+    LeftRunning(Child),
+}
+
+const RAN_OUT: &str = "\0ran out of time";
+
+pub(super) fn ran_out() -> Failure {
+    Failure::new(
+        "removal_timeout",
+        "the removal ran past a minute, with panes still opening in its workspace or Herdr or \
+         Git slow to answer, so it stopped before Git deleted anything: call again once that \
+         has settled.",
+    )
+}
+
+fn patience(by: Option<Instant>) -> Duration {
+    by.map_or(PATIENCE, |by| {
+        PATIENCE.min(by.saturating_duration_since(Instant::now()))
+    })
+}
+
+fn git(dir: &Path, args: &[&str], by: Option<Instant>) -> Result<String, String> {
+    let said = git_bytes(dir, args, by)?;
     Ok(String::from_utf8_lossy(&said).trim_end().to_owned())
 }
 
-fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+fn git_command(dir: &Path, args: &[&str]) -> Command {
     let mut git = Command::new("git");
     // Git's refusals are told apart by their wording.
     git.arg("-C").arg(dir).args(args).env("LC_ALL", "C");
-    let ran = output(git, PATIENCE).map_err(|error| error.to_string())?;
+    git
+}
+
+fn git_bytes(dir: &Path, args: &[&str], by: Option<Instant>) -> Result<Vec<u8>, String> {
+    let mut git = git_command(dir, args);
+    if by.is_some() {
+        // A check stopped at a deadline leaves no `index.lock` behind.
+        git.env("GIT_OPTIONAL_LOCKS", "0");
+    }
+    let ran = output(git, patience(by)).map_err(|error| match error.kind() {
+        io::ErrorKind::TimedOut if by.is_some() => RAN_OUT.to_owned(),
+        _ => error.to_string(),
+    })?;
     if ran.status.success() {
         return Ok(ran.stdout);
     }
-    let said = String::from_utf8_lossy(&ran.stderr);
-    Err(match said.trim() {
-        "" => ran.status.to_string(),
+    Err(said(ran.status, &ran.stderr))
+}
+
+fn said(status: std::process::ExitStatus, stderr: &[u8]) -> String {
+    match String::from_utf8_lossy(stderr).trim() {
+        "" => status.to_string(),
         said => said.to_owned(),
-    })
+    }
 }
 
 fn not_linked(path: &Path, why: &str) -> Failure {
@@ -54,19 +95,35 @@ fn not_linked(path: &Path, why: &str) -> Failure {
     )
 }
 
+fn unchecked(path: &Path, why: &str) -> Failure {
+    if why == RAN_OUT {
+        return ran_out();
+    }
+    let said = format!("could not check {}: {why}", path.display());
+    Failure::new("cannot_check", said)
+}
+
 /// Git lists only a repository's own worktrees, and removing a folder takes whatever checkout an
 /// ignored path in it holds, another repository's included.
-fn checkouts_inside(top: &Path) -> io::Result<Vec<String>> {
+fn checkouts_inside(top: &Path, by: Option<Instant>) -> Result<Vec<String>, String> {
     let mut found = Vec::new();
     let mut folders = vec![top.to_owned()];
+    let late = || by.is_some_and(|by| Instant::now() >= by);
     while let Some(folder) = folders.pop() {
-        for entry in fs::read_dir(&folder)? {
-            let entry = entry?;
+        if late() {
+            return Err(RAN_OUT.to_owned());
+        }
+        let unread = |error: io::Error| error.to_string();
+        for entry in fs::read_dir(&folder).map_err(unread)? {
+            if late() {
+                return Err(RAN_OUT.to_owned());
+            }
+            let entry = entry.map_err(unread)?;
             if entry.file_name() == ".git" {
                 if folder != top {
                     found.push(folder.to_string_lossy().into_owned());
                 }
-            } else if entry.file_type()?.is_dir() {
+            } else if entry.file_type().map_err(unread)?.is_dir() {
                 folders.push(entry.path());
             }
         }
@@ -77,10 +134,11 @@ fn checkouts_inside(top: &Path) -> io::Result<Vec<String>> {
 
 impl Linked {
     pub fn at(path: &Path) -> Result<Self, Failure> {
-        let unchecked = |why: String| {
-            let said = format!("could not check {}: {why}", path.display());
-            Failure::new("cannot_check", said)
-        };
+        Self::until(path, None)
+    }
+
+    pub fn until(path: &Path, by: Option<Instant>) -> Result<Self, Failure> {
+        let unchecked = |why: String| unchecked(path, &why);
         let asked = [
             "rev-parse",
             "--path-format=absolute",
@@ -88,11 +146,11 @@ impl Linked {
             "--git-common-dir",
             "--git-dir",
         ];
-        let folders = path
-            .is_absolute()
-            .then(|| git(path, &asked).ok())
-            .flatten()
-            .ok_or_else(|| not_linked(path, "is not a Git checkout"))?;
+        let folders = match path.is_absolute().then(|| git(path, &asked, by)) {
+            Some(Ok(folders)) => folders,
+            Some(Err(why)) if why == RAN_OUT => return Err(ran_out()),
+            _ => return Err(not_linked(path, "is not a Git checkout")),
+        };
         let mut folders = folders.lines().map(fs::canonicalize);
         let mut folder = || folders.next().and_then(Result::ok);
         let (Some(top), Some(repository), Some(own)) = (folder(), folder(), folder()) else {
@@ -105,7 +163,7 @@ impl Linked {
         if own == repository {
             return Err(not_linked(path, "is a repository's own checkout"));
         }
-        let inside = checkouts_inside(&top).map_err(|error| unchecked(error.to_string()))?;
+        let inside = checkouts_inside(&top, by).map_err(unchecked)?;
         if !inside.is_empty() {
             let said = format!(
                 "{} holds other Git checkouts, which would go with it, uncommitted work included: \
@@ -114,9 +172,12 @@ impl Linked {
             );
             return Err(Failure::new("holds_worktrees", said).with("worktrees", inside));
         }
-        let branch = git(&top, &["symbolic-ref", "--quiet", "HEAD"]).ok();
+        let branch = match git(&top, &["symbolic-ref", "--quiet", "HEAD"], by) {
+            Err(why) if why == RAN_OUT => return Err(ran_out()),
+            branch => branch.ok(),
+        };
         let branch = branch.and_then(|full| Some(full.strip_prefix("refs/heads/")?.to_owned()));
-        let head = git(&top, &["rev-parse", "HEAD"]).map_err(unchecked)?;
+        let head = git(&top, &["rev-parse", "HEAD"], by).map_err(unchecked)?;
         let made = |folder: &Path| {
             let made = fs::metadata(folder).map_err(|error| unchecked(error.to_string()))?;
             Ok::<_, Failure>((made.dev(), made.ino()))
@@ -129,6 +190,7 @@ impl Linked {
             repository,
             own,
             made,
+            deadline: by,
         })
     }
 
@@ -163,13 +225,10 @@ impl Linked {
     }
 
     pub fn at_risk(&self) -> Result<Vec<Failure>, Failure> {
-        let unchecked = |why: String| {
-            let said = format!("could not check {}: {why}", self.path.display());
-            Failure::new("cannot_check", said)
-        };
+        let unchecked = |why: String| unchecked(&self.path, &why);
         let mut reasons = Vec::new();
         let status = ["status", "--porcelain", "--untracked-files=normal"];
-        let changed = git(&self.path, &status).map_err(unchecked)?;
+        let changed = self.git(&status).map_err(unchecked)?;
         let changed = changed.lines().count();
         if changed > 0 {
             reasons.push(Failure::new(
@@ -182,7 +241,8 @@ impl Linked {
         }
         // `git status` and `git worktree remove` both pass over a changed file carrying either
         // flag: `ls-files -v` tags assume-unchanged in lower case and skip-worktree `S`.
-        let tracked = git_bytes(&self.path, &["ls-files", "-v", "-z"]).map_err(unchecked)?;
+        let tracked = git_bytes(&self.path, &["ls-files", "-v", "-z"], self.deadline);
+        let tracked = tracked.map_err(unchecked)?;
         let unwatched = tracked.split(|byte| *byte == 0).filter(|entry| {
             let (tag, file) = entry.split_at(entry.len().min(2));
             let flagged = tag
@@ -228,10 +288,10 @@ impl Linked {
         let mut same_branch = Vec::new();
         if let Some(short) = &self.branch {
             let branch = format!("refs/heads/{short}");
-            for remote in git(&self.path, &["remote"])?.lines() {
+            for remote in self.git(&["remote"])?.lines() {
                 same_branch.push(format!("refs/remotes/{remote}/{short}"));
             }
-            let settings = git(&self.path, &["config", "--list", "--null"])?;
+            let settings = self.git(&["config", "--list", "--null"])?;
             for setting in settings.split('\0') {
                 let (key, spec) = setting.split_once('\n').unwrap_or((setting, ""));
                 let fetch = key
@@ -255,7 +315,7 @@ impl Linked {
                 }
             }
             let ends = ["for-each-ref", "--format=%(push) %(upstream)", &branch];
-            let ends = git(&self.path, &ends)?;
+            let ends = self.git(&ends)?;
             let (push, pull) = ends.split_once(' ').unwrap_or((&ends, ""));
             if !push.is_empty() && push != pull {
                 same_branch.push(push.to_owned());
@@ -268,32 +328,89 @@ impl Linked {
             "refs/heads",
             "refs/remotes",
         ];
-        let listed = git(&self.path, &listed)?;
+        let listed = self.git(&listed)?;
         let others = listed.lines().filter_map(|line| {
             let (name, symbolic) = line.split_once(' ').unwrap_or((line, ""));
             (symbolic.is_empty() && !same_branch.iter().any(|own| own == name)).then_some(name)
         });
         let mut counted = vec!["rev-list", "--count", "HEAD", "--not"];
         counted.extend(others);
-        git(&self.path, &counted)
+        self.git(&counted)
+    }
+
+    fn git(&self, args: &[&str]) -> Result<String, String> {
+        git(&self.path, args, self.deadline)
+    }
+
+    fn removal(&self, force: bool) -> Command {
+        let path = self.path.as_os_str();
+        let mut asked = vec![OsStr::new("worktree"), OsStr::new("remove")];
+        if force {
+            asked.push(OsStr::new("--force"));
+        }
+        asked.extend([OsStr::new("--"), path]);
+        let mut git = git_command(&self.repository, &[]);
+        git.args(asked);
+        git
+    }
+
+    fn not_removed(&self, why: &str) -> Failure {
+        let code = if why.contains("modified or untracked files") {
+            "worktree_dirty"
+        } else {
+            "worktree_remove_failed"
+        };
+        let path = self.path.display();
+        Failure::new(code, format!("Git did not remove {path}: {why}"))
     }
 
     pub fn remove(&self, force: bool) -> Result<(), Failure> {
-        let path = self.path.to_string_lossy();
-        let mut asked = vec!["worktree", "remove"];
-        if force {
-            asked.push("--force");
+        let removed = output(self.removal(force), PATIENCE);
+        let ran = removed.map_err(|error| self.not_removed(&error.to_string()))?;
+        if ran.status.success() {
+            return Ok(());
         }
-        asked.extend(["--", path.as_ref()]);
-        let removed = git(&self.repository, &asked).map(drop);
-        removed.map_err(|why| {
-            let code = if why.contains("modified or untracked files") {
-                "worktree_dirty"
-            } else {
-                "worktree_remove_failed"
-            };
-            Failure::new(code, format!("Git did not remove {path}: {why}"))
-        })
+        Err(self.not_removed(said(ran.status, &ran.stderr).trim()))
+    }
+
+    /// Stopped partway, Git would leave part of the folder deleted, so one still running at the
+    /// deadline is left to finish.
+    pub fn remove_until(&self, by: Instant) -> Result<Removal, Failure> {
+        let mut git = self.removal(false);
+        git.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut running = git
+            .spawn()
+            .map_err(|error| self.not_removed(&error.to_string()))?;
+        let mut stderr = running.stderr.take();
+        let (tell, heard) = mpsc::channel();
+        thread::spawn(move || {
+            let mut chunk = [0; 4096];
+            while let Some(Ok(read @ 1..)) = stderr.as_mut().map(|stderr| stderr.read(&mut chunk)) {
+                if tell.send(chunk[..read].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        loop {
+            match running.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(Removal::Done),
+                Ok(Some(status)) => {
+                    // Something Git started can hold its stderr open after it exits: what it
+                    // said by the deadline is what is told.
+                    let mut said_so_far = Vec::new();
+                    let left = || by.saturating_duration_since(Instant::now());
+                    while let Ok(chunk) = heard.recv_timeout(left()) {
+                        said_so_far.extend(chunk);
+                    }
+                    return Err(self.not_removed(said(status, &said_so_far).trim()));
+                }
+                Ok(None) if Instant::now() >= by => return Ok(Removal::LeftRunning(running)),
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                Err(error) => return Err(self.not_removed(&error.to_string())),
+            }
+        }
     }
 
     pub fn kept(&self) -> String {

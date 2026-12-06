@@ -5765,7 +5765,12 @@ mod tests {
             ][..],
             &look,
             &sync,
-            &["agent.view.set", "agent.get", "agent.prompt"],
+            &[
+                "agent.view.set",
+                "agent.explain",
+                "agent.get",
+                "agent.prompt",
+            ],
         ]
         .concat();
         assert_eq!(asked, expected);

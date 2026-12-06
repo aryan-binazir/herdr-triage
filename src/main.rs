@@ -17,7 +17,7 @@ mod fake_herdr;
 use std::fs::File;
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,15 +102,23 @@ fn run_picker() -> io::Result<()> {
     } else {
         File::open("/dev/tty").ok()
     };
+    let null = std::fs::metadata("/dev/null").map(|null| null.rdev()).ok();
     let stdin_is_a_device = stdin
         .as_fd()
         .try_clone_to_owned()
         .and_then(|stdin| File::from(stdin).metadata())
-        .is_ok_and(|stdin| stdin.file_type().is_char_device());
+        .is_ok_and(|stdin| stdin.file_type().is_char_device() && Some(stdin.rdev()) != null);
     let keys = controlling_terminal
         .as_ref()
         .map(AsFd::as_fd)
         .or(stdin_is_a_device.then(|| stdin.as_fd()));
+    if keys.is_none() && !hung_up.load(Ordering::Relaxed) {
+        return Err(io::Error::other(
+            "the picker needs a terminal to draw in, and was started with none: Herdr opens it \
+             in a popup through the plugin's `ar.triage.open` command (bind it to a key), or \
+             `herdr-triage open` run in a Herdr pane",
+        ));
+    }
     let terminal_gone_unsignalled = || {
         let gone = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
         keys.is_some_and(|keys| {
