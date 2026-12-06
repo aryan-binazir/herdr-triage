@@ -2147,7 +2147,7 @@ pub(super) fn removed(worktree: &Linked, closed: &[&str], left_open: &[&str]) ->
 
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// One removal of a checkout at a time, across this machine's servers: a second would close
+/// One removal of a checkout at a time, across the servers keeping state here: a second would close
 /// panes beside the first and then find the folder gone.
 struct Removing(fs::File);
 
