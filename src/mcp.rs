@@ -1854,8 +1854,9 @@ mod tests {
             let mut refused = |arguments: Value, why: &str| {
                 let error = call(name, arguments.clone()).unwrap_err();
                 assert_eq!(error["code"], "invalid_arguments", "{name} {arguments}");
-                let said = error["message"].as_str().unwrap();
+                let said = error["message"].as_str().unwrap().to_owned();
                 assert!(said.contains(why), "{name} {arguments}: {said}");
+                said
             };
             for (property, described) in tool["inputSchema"]["properties"].as_object().unwrap() {
                 let named = described["enum"].get(0).and_then(Value::as_str);
@@ -1866,12 +1867,14 @@ mod tests {
                     );
                 }
                 if let Some(minimum) = described["minimum"].as_i64() {
-                    let below = json!({"action": "snooze", "thread": "x", property: minimum - 1});
-                    let below = match name {
-                        "herdr_organize" => below,
-                        _ => json!({"thread": "x", property: minimum - 1}),
+                    let mut below = match name {
+                        "herdr_organize" => json!({"action": "snooze", "thread": "x"}),
+                        "herdr_threads" => json!({}),
+                        _ => json!({"thread": "x"}),
                     };
-                    refused(below, "");
+                    below[property] = json!(minimum - 1);
+                    let said = refused(below, "");
+                    assert!(!said.contains("unknown field"), "{name} {property}: {said}");
                 }
             }
         }

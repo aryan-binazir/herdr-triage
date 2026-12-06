@@ -941,7 +941,7 @@ fn triage_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_organize",
             title: "Triage a thread",
-            description: "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze / wake: hide it until `until` or for `minutes`, exactly one of the two. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing; a snooze asked for again starts over. Snoozing puts the thread's tab away without closing it: its agent keeps running, and the app brings the tab back when the agent finishes or blocks. Pinning a put-away thread, or marking it unread, brings it back too. Marking a working or blocked agent unread is refused with `agent_working` or `agent_blocked`. Settling is herdr_retire's.",
+            description: "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze: hide it until `until` or for `minutes`, exactly one of the two. wake: end a snooze. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing; a snooze asked for again starts over. Snoozing puts the thread's tab away without closing it: its agent keeps running, and the app brings the tab back when the agent finishes or blocks. Pinning a put-away thread, or marking it unread, brings it back too. Marking a working or blocked agent unread is refused with `agent_working` or `agent_blocked`. Settling is herdr_retire's.",
             properties: json!({
                 "action": {"type": "string", "enum": Verb::LISTED},
                 "thread": thread.clone(),

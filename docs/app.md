@@ -86,7 +86,8 @@ the app:
   puts back the rest and leaves the tab out.
 - **A blocked agent is not left put away**, in whatever way its tab got there, unless you
   snoozed it as it stood; that one comes back when it asks again. Over MCP, `herdr_retire`'s
-  `settle` is refused and `herdr_organize`'s `snooze` leaves the tab out in the same way.
+  `settle` is refused in the same way, and `herdr_organize`'s `snooze` of an agent beside a
+  blocked one is written but leaves the tab out until nothing holds it there.
 - **The list keeps it true.** Waking a snooze on time, putting a finished snoozed agent away
   again and reading an unread you came back to are the mod's doing,
   every five seconds while a layout with the list is open. Whenever the MCP server lists

@@ -293,7 +293,7 @@ missing that you turned the server off.
   starts over, and a repeated `undo` could take back a newer change. A snooze can still close an
   agent's pane, as below, and the thread stays in the list to reopen. Asked for `settle`,
   `forget` or `undo`, `herdr_organize` changes nothing and names `herdr_retire`.
-- **Arguments are checked before anything is done.** A call is refused with
+- **Arguments are checked before a call changes anything.** A call is refused with
   `invalid_arguments` when it passes an argument the tool does not list, leaves out a required
   one, gives one the wrong type (null included: leave an argument out instead), or passes one
   that belongs to another action: `until` and `minutes` are `snooze`'s, which takes exactly one
@@ -311,7 +311,8 @@ missing that you turned the server off.
   it.
 - **Settling a thread launched into a worktree leaves its workspace open.** When the agent can
   be reopened, its pane closes, and if that was the last pane there the workspace is left on a
-  blank tab; when it has no session, or other panes are open beside it, no blank tab appears.
+  blank tab; when it has no session, when other panes are open beside it, or when the pane is
+  the one the caller runs in (which is never closed), no blank tab appears.
   Either way `herdr_remove_worktree` closes the workspace and removes the
   worktree; nothing does it unasked.
 - **Removing a worktree** takes its `path`, as `herdr_launch` answers it and `herdr_projects`

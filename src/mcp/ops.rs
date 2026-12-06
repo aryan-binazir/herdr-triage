@@ -510,7 +510,7 @@ fn triage_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_organize",
             title: "Triage a thread",
-            description: "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze / wake: hide it until `until` or for `minutes`, exactly one of the two. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing; a snooze asked for again starts over. Snoozing closes the agent's pane when the agent can be reopened later and is neither working nor blocked; closing the last pane of a workspace leaves a blank tab there. Settling, forgetting and undo are herdr_retire's.",
+            description: "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze: hide it until `until` or for `minutes`, exactly one of the two. wake: end a snooze. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing; a snooze asked for again starts over. Snoozing closes the agent's pane when the agent can be reopened later and is neither working nor blocked; closing the last pane of a workspace leaves a blank tab there. Settling, forgetting and undo are herdr_retire's.",
             properties: json!({
                 "action": {"type": "string", "enum": Verb::LISTED},
                 "thread": thread,

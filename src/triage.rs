@@ -1795,15 +1795,13 @@ mod tests {
     fn renaming_a_thread_to_the_title_it_has_changes_nothing() {
         let k = resumable("k", Status::Idle, 1);
         let mut state = State::default();
-        state.reconcile(GEN, std::slice::from_ref(&k), 1_000);
-        state.rename("k", Some("title".into()), 1_001);
-        state.reconcile(GEN, &[], 1_002);
+        state.reconcile(GEN, std::slice::from_ref(&k), NOW);
+        state.rename("k", Some("title".into()), NOW);
+        state.reconcile(GEN, &[], NOW + 1);
+        state.reconcile(GEN, &[], NOW + 12);
+        assert!(!state.records["k"].live);
         let before = state.clone();
-        state.rename("k", Some(" title ".into()), 2_000);
-        assert_eq!(
-            state.records["k"].touched_at,
-            before.records["k"].touched_at
-        );
+        state.rename("k", Some(" title ".into()), NOW + 100);
         assert_eq!(state, before, "a closed thread is kept no longer for it");
     }
 
@@ -1811,10 +1809,12 @@ mod tests {
     fn a_refused_action_keeps_a_closed_thread_no_longer() {
         let k = resumable("k", Status::Idle, 1);
         let mut state = State::default();
-        state.reconcile(GEN, std::slice::from_ref(&k), 1_000);
-        state.reconcile(GEN, &[], 1_002);
+        state.reconcile(GEN, std::slice::from_ref(&k), NOW);
+        state.reconcile(GEN, &[], NOW + 1);
+        state.reconcile(GEN, &[], NOW + 12);
+        assert!(!state.records["k"].live);
         let before = state.clone();
-        let passed = state.apply("k", None, Action::Snooze(1_500), 2_000);
+        let passed = state.apply("k", None, Action::Snooze(NOW + 50), NOW + 100);
         assert_eq!(passed, Err(Refusal("that time has passed".into())));
         assert_eq!(state, before);
     }
