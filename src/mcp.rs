@@ -2745,11 +2745,14 @@ mod tests {
         let clock = Arc::new(AtomicI64::new(NOW));
         let launches = ledger_at(dir.path(), &clock);
         fs::write(dir.path().join("launches.json"), "{not json").unwrap();
+        if !Path::new("/proc/self/fd").is_dir() {
+            return;
+        }
         let lock = dir.path().canonicalize().unwrap().join("launches.lock");
         let held = fs::File::create(&lock).unwrap();
         held.lock().unwrap();
         let opened = || {
-            let open = fs::read_dir("/proc/self/fd").into_iter().flatten();
+            let open = fs::read_dir("/proc/self/fd").unwrap();
             let open = open.filter_map(|open| fs::read_link(open.ok()?.path()).ok());
             open.filter(|open| *open == lock).count()
         };
@@ -2760,14 +2763,15 @@ mod tests {
                     Ok(json!({"launch": 1}))
                 })
             });
-            // Where open files cannot be seen, the launch has most likely come to the lock by then.
             let asked = Instant::now();
-            while opened() < 2 && asked.elapsed() < Duration::from_secs(2) {
+            while opened() < 2 && asked.elapsed() < PROMPTLY {
                 thread::sleep(Duration::from_millis(5));
             }
-            let cannot_list = panic::catch_unwind(|| unlistable(dir.path()));
+            let came = opened() == 2;
+            let cannot_list = panic::catch_unwind(|| came && unlistable(dir.path()));
             held.unlock().unwrap();
             let first = waiting.join().unwrap();
+            assert!(came, "never saw the launch come to the lock");
             (
                 cannot_list.unwrap_or_else(|panicked| panic::resume_unwind(panicked)),
                 first,

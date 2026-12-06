@@ -27,8 +27,6 @@ pub struct Ledger {
     now: Box<dyn Fn() -> i64 + Send + Sync>,
 }
 
-/// What this version does not know, kept as the text it was read as, which no reading of it
-/// here can change or refuse.
 type Unknown = BTreeMap<String, Box<RawValue>>;
 
 #[derive(Serialize)]
@@ -58,7 +56,6 @@ struct KeptFailure {
     unknown: Unknown,
 }
 
-/// A newer server may share the directory, so what it wrote is written back as it was read.
 #[derive(Default, Serialize)]
 struct Record {
     #[serde(flatten)]
@@ -67,14 +64,12 @@ struct Record {
     entries: BTreeMap<String, Entry>,
 }
 
-/// A field that is absent reads as `null` does.
 fn known<T: DeserializeOwned, E: de::Error>(fields: &mut Unknown, name: &str) -> Result<T, E> {
     let written = fields.remove(name);
     let read = serde_json::from_str(written.as_deref().map_or("null", RawValue::get));
     read.map_err(|error| E::custom(format!("{name}: {error}")))
 }
 
-/// Reads the fields of one thing, refusing one of those named that is written twice.
 struct Fields(&'static [&'static str]);
 
 impl<'de> Visitor<'de> for Fields {
@@ -219,7 +214,6 @@ impl Ledger {
         Ok(latest.map(|(_, path)| path))
     }
 
-    /// Whichever way this ends, the caller hears of a record this call set aside.
     pub fn claim(
         &self,
         key: [&str; 3],
@@ -347,8 +341,6 @@ impl Ledger {
         });
     }
 
-    /// `change` is handed the path the record was set aside as when this is what did it, and
-    /// nothing is written when it fails.
     fn change<T>(
         &self,
         change: impl FnOnce(&mut Record, Option<&Path>) -> io::Result<T>,
@@ -419,8 +411,6 @@ impl Ledger {
 }
 
 impl Launching<'_> {
-    /// A record set aside since this launch began took this launch's entry with it, whether
-    /// this change did it or another server's.
     fn learn_of_set_aside(&self, record: &Record, just_set_aside: Option<&Path>) -> io::Result<()> {
         let later = match just_set_aside {
             Some(just_set_aside) => Some(just_set_aside.to_owned()),
@@ -465,7 +455,6 @@ impl Launching<'_> {
     pub fn done(self, result: Result<Value, Failure>, remembered: bool) -> Result<Value, Failure> {
         let ledger = self.ledger;
         let told = ledger.change(|record, just_set_aside| {
-            // The launch is over and is answered either way, with what is known by now.
             let _ = self.learn_of_set_aside(record, just_set_aside);
             let told = told_of(self.forgotten(), result.clone());
             if remembered {
