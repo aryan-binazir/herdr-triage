@@ -2002,3 +2002,116 @@ fn the_app_server_places_terminals_for_a_removal_without_telling_core_who_asks()
         "a terminal's news counts as seen once the terminal that started it looks at it"
     );
 }
+
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let ran = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    String::from_utf8(ran.stdout).unwrap().trim().to_owned()
+}
+
+fn in_fix_workspace(pane: &str, status: &str) -> Value {
+    let mut pane = agent(pane, status, 3);
+    pane["workspace_id"] = json!("w5");
+    pane
+}
+
+/// A repository with a linked worktree on the branch `fix`, open in Herdr as the workspace `w5`.
+fn linked_worktree(herdr: &FakeHerdr) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = herdr.dir.path().canonicalize().unwrap();
+    let (repo, tree) = (dir.join("acme"), dir.join("wt/fix"));
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    git(
+        &repo,
+        &["commit", "--quiet", "--allow-empty", "-m", "first"],
+    );
+    let at = tree.to_str().unwrap();
+    git(&repo, &["worktree", "add", "--quiet", "-b", "fix", at]);
+    herdr.workspaces.lock().unwrap().push(json!({
+        "workspace_id": "w5", "label": "fix", "tab_count": 1, "pane_count": 2,
+        "worktree": {"repo_key": repo.join(".git"), "repo_name": "acme", "repo_root": repo,
+                     "checkout_path": tree, "is_linked_worktree": true}}));
+    herdr.worktree_lists.lock().unwrap().insert(
+        "w5".into(),
+        json!({"type": "worktree_list",
+            "source": {"repo_key": repo.join(".git"), "repo_name": "acme", "repo_root": repo},
+            "worktrees": [
+                {"path": repo, "is_linked_worktree": false, "open_workspace_id": null},
+                {"path": tree, "is_linked_worktree": true, "open_workspace_id": "w5"}]}),
+    );
+    (repo, tree)
+}
+
+#[test]
+fn a_working_agent_whose_pane_opens_while_its_worktree_is_being_removed_keeps_pane_and_folder() {
+    let idle = ["w5:p1", "w5:p2"].map(|pane| in_fix_workspace(pane, "idle"));
+    let herdr = FakeHerdr::start(idle.into());
+    let (repo, tree) = linked_worktree(&herdr);
+    let head = git(&repo, &["rev-parse", "fix"]);
+    let mut late = Some(in_fix_workspace("w5:p3", "working"));
+    herdr.on("pane.list", move |agents| agents.extend(late.take()));
+
+    let mut client = Client::start(&herdr, "one");
+    let refused = client.tool("herdr_remove_worktree", &json!({"path": tree}));
+
+    let error = &refused["error"];
+    assert_eq!(error["code"], "agent_working", "{refused}");
+    let said = error["message"].as_str().unwrap();
+    assert!(
+        said.contains("The agent `w5:p3` there is working"),
+        "{said}"
+    );
+    assert!(tree.is_dir(), "the folder was deleted");
+    assert_eq!(git(&repo, &["rev-parse", "fix"]), head);
+    assert!(herdr.take("worktree.remove").is_empty());
+    assert!(herdr.take("workspace.close").is_empty());
+    let open: Vec<Value> = (herdr.agents.lock().unwrap().iter())
+        .map(|pane| pane["pane_id"].clone())
+        .collect();
+    assert_eq!(
+        open,
+        ["w5:p2", "w5:p3"],
+        "only the pane closed before the agent's was listed is gone"
+    );
+    assert_eq!(error["closed_panes"], json!(["w5:p1"]), "{refused}");
+    assert!(said.contains("closed before that: `w5:p1`"), "{said}");
+}
+
+#[test]
+fn a_second_server_removing_the_same_worktree_meanwhile_is_refused_and_closes_nothing() {
+    let herdr = FakeHerdr::start(vec![in_fix_workspace("w5:p1", "idle")]);
+    let (_, tree) = linked_worktree(&herdr);
+    let (mut one, mut other) = (Client::start(&herdr, "one"), Client::start(&herdr, "other"));
+    herdr.hold("pane.list");
+    one.ask("herdr_remove_worktree", &json!({"path": tree}));
+    until("the first is listing the panes there", || {
+        herdr.holding() == 1
+    });
+
+    let refused = other.tool("herdr_remove_worktree", &json!({"path": tree}));
+    assert_eq!(
+        refused["error"]["code"], "worktree_operation_in_progress",
+        "{refused}"
+    );
+    assert!(herdr.take("pane.close").is_empty());
+
+    herdr.release();
+    let removed = one.hear();
+    assert_eq!(
+        removed["result"]["structuredContent"]["removed"], true,
+        "{removed}"
+    );
+    assert!(!tree.exists());
+}

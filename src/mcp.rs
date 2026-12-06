@@ -5042,9 +5042,19 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_worktree_closes_its_workspace_through_herdr_and_keeps_the_branch() {
+    fn removing_a_worktree_closes_the_panes_of_its_workspace_and_keeps_the_branch() {
         let mut rig = rig(vec![in_workspace("w5", "w5:p1", "idle")], Some("w1:p1"));
         let (repo, tree) = linked_worktree(&rig);
+        let shell = in_workspace("w5", "w5:p2", "unknown");
+        rig.fake.shells.lock().unwrap().push(shell);
+        let mut exits_once_listed = true;
+        rig.fake.on("pane.list", move |agents| {
+            if std::mem::take(&mut exits_once_listed) {
+                agents.push(in_workspace("w5", "w5:p3", "idle"));
+            } else {
+                agents.retain(|pane| pane["pane_id"] != "w5:p3");
+            }
+        });
         let head = git(&repo, &["rev-parse", "fix"]);
         let removed = rig.ok("herdr_remove_worktree", json!({"path": tree}));
         assert_eq!(
@@ -5054,10 +5064,15 @@ mod tests {
                    "head": head,
                    "note": "The branch `fix` is kept, with every commit on it."})
         );
+        let closed = rig.fake.take("pane.close");
         assert_eq!(
-            rig.fake.take("worktree.remove"),
-            [json!({"workspace_id": "w5", "force": false})]
+            closed,
+            ["w5:p1", "w5:p3", "w5:p2"].map(|pane| json!({"pane_id": pane})),
+            "each pane it listed, one that had exited by then included"
         );
+        assert!(rig.fake.take("worktree.remove").is_empty());
+        assert!(!tree.exists());
+        assert_eq!(git(&repo, &["rev-parse", "fix"]), head);
     }
 
     #[test]
@@ -5441,22 +5456,29 @@ mod tests {
     }
 
     #[test]
-    fn a_tree_herdr_finds_dirty_or_one_with_no_workspace_open_is_not_removed() {
-        let mut rig = rig(vec![], Some("w1:p1"));
+    fn a_tree_git_finds_dirty_as_it_deletes_or_one_with_no_workspace_open_is_not_removed() {
+        let mut rig = rig(vec![in_workspace("w5", "w5:p1", "idle")], Some("w1:p1"));
         let (_, tree) = linked_worktree(&rig);
-        rig.refuse("worktree.remove", "dirty_worktree_requires_force");
+        let written_after_the_last_look = tree.join("notes.txt");
+        rig.fake.on("pane.list", move |agents| {
+            if agents.iter().all(|pane| pane["workspace_id"] != "w5") {
+                fs::write(&written_after_the_last_look, "kept only here").unwrap();
+            }
+        });
         let dirty = rig.failure("herdr_remove_worktree", json!({"path": tree}));
         assert_eq!(dirty["code"], "worktree_dirty");
         assert_eq!(dirty["reasons"], json!(["worktree_dirty"]));
-        rig.fake.stop_failing();
+        assert_eq!(dirty["closed_panes"], json!(["w5:p1"]));
+        let said = dirty["message"].as_str().unwrap();
+        let closed = "Its folder is kept, but panes of its workspace `w5` were closed before \
+                      that: `w5:p1`.";
+        assert!(said.contains(closed), "{said}");
+        assert!(tree.join("notes.txt").is_file());
 
         rig.fake.worktree_lists.lock().unwrap().clear();
         let closed = rig.failure("herdr_remove_worktree", json!({"path": tree}));
         assert_eq!(closed["code"], "workspace_not_open");
-        assert!(
-            rig.fake.take("worktree.remove").len() == 1,
-            "only the refused one"
-        );
+        assert!(rig.fake.take("worktree.remove").is_empty());
     }
 
     #[test]

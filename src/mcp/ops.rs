@@ -544,7 +544,7 @@ fn triage_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_remove_worktree",
             title: "Remove a worktree",
-            description: "Close the workspace open on a linked Git worktree and delete the worktree's folder: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. Any other workspace on that worktree, or with a pane in that folder, is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a pane of your workspace is in (`own_workspace`). Refused, with nothing removed, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any of those workspaces, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. `force` removes it anyway: it ends every agent in the workspace it closes, leaves those of a workspace it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
+            description: "Close the workspace open on a linked Git worktree and delete the worktree's folder: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. Any other workspace on that worktree, or with a pane in that folder, is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a pane of your workspace is in (`own_workspace`). Refused, with nothing removed, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any of those workspaces, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. A refusal that comes once panes there were already closed names them in `closed_panes`: the folder is kept all the same. `force` removes it anyway: it ends every agent in the workspace it closes, leaves those of a workspace it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
             properties: remove_worktree_properties(),
             required: &["path"],
             read_only: false,
@@ -2147,35 +2147,58 @@ pub(super) fn removed(worktree: &Linked, closed: &[&str], left_open: &[&str]) ->
 
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn remove_worktree_tool(call: &mut Call, arguments: Value) -> Done {
-    let args: RemoveArgs = decode(arguments)?;
-    let worktree = Linked::at(Path::new(&args.path))?;
+/// One removal of a checkout at a time, across this machine's servers: a second would close
+/// panes beside the first and then find the folder gone.
+struct Removing(fs::File);
+
+impl Removing {
+    fn of(env: &Env, worktree: &Linked) -> Result<Self, Failure> {
+        let dir = env.state.join("removing");
+        fs::create_dir_all(&dir)?;
+        let at = worktree.path.as_os_str().as_encoded_bytes();
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(format!("{:016x}.lock", crate::store::fnv1a(at))))?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Self(lock)),
+            Err(fs::TryLockError::Error(error)) => Err(error.into()),
+            Err(fs::TryLockError::WouldBlock) => Err(Failure::new(
+                "worktree_operation_in_progress",
+                "worktree operation is already in progress for this checkout.",
+            )),
+        }
+    }
+}
+
+/// Git, run meanwhile, shares the file until it execs, so closing alone may not release it.
+impl Drop for Removing {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+struct OnWorktree {
+    /// The panes of the workspace that closes, as Herdr lists them now.
+    panes: Vec<String>,
+    left_open: Vec<String>,
+}
+
+/// What Herdr has on the worktree now, refused when the caller is there or, unforced, when an
+/// agent there is busy or `at_risk` names a reason. Asked afresh before each thing a removal
+/// closes or deletes: Herdr has no call that closes only while what was checked still holds.
+fn on_worktree(
+    call: &mut Call,
+    worktree: &Linked,
+    id: &str,
+    force: bool,
+    at_risk: Vec<Failure>,
+) -> Result<OnWorktree, Failure> {
     let inside = |pane: &Value| {
         let folders = [&pane["cwd"], &pane["foreground_cwd"]];
         let mut folders = folders.into_iter().filter_map(Value::as_str);
         folders.any(|folder| worktree.holds(folder))
-    };
-    let of = Repository::Containing(&args.path);
-    let listed = call.herdr.worktrees(of, QUICK);
-    let listed = listed.map_err(|error| call.late(error))??;
-    let open = listed.open_by_workspace_id.into_iter();
-    let Some((id, _)) = open
-        .into_iter()
-        .find(|(_, c)| worktree.holds(&c.checkout_path))
-    else {
-        return Err(Failure::new(
-            "workspace_not_open",
-            format!(
-                "no workspace is open on {}, and Herdr removes a worktree through its workspace: \
-                 the user can open it there, or remove it with `git worktree remove`.",
-                worktree.path.display()
-            ),
-        ));
-    };
-    let at_risk = if args.force {
-        Vec::new()
-    } else {
-        worktree.at_risk()?
     };
     let own = match call.env.caller_pane.clone() {
         None => None,
@@ -2190,8 +2213,8 @@ fn remove_worktree_tool(call: &mut Call, arguments: Value) -> Done {
             Some(own)
         }
     };
-    // `worktree.remove` closes the one workspace `worktree.list` names. Herdr can have others
-    // on the same worktree, and a workspace is on it too while one of its panes is in there.
+    // Herdr can have other workspaces on the same worktree, and a workspace is on it too while
+    // one of its panes is in there. Those are left open.
     let bound = call.ask("workspace.list", &json!({}), QUICK)?;
     let bound = bound["workspaces"].as_array().into_iter().flatten();
     let bound = bound.filter(|workspace| {
@@ -2223,7 +2246,7 @@ fn remove_worktree_tool(call: &mut Call, arguments: Value) -> Done {
             return Err(own_worktree());
         }
     }
-    if !args.force {
+    if !force {
         let busy = panes.iter().filter(|pane| there(pane)).filter_map(|pane| {
             let pane_id = pane["pane_id"].as_str().unwrap_or_default();
             let status = pane["agent_status"].as_str().unwrap_or_default();
@@ -2231,21 +2254,101 @@ fn remove_worktree_tool(call: &mut Call, arguments: Value) -> Done {
         });
         if let Some(refusal) = checkout::refusal(busy.chain(at_risk).collect()) {
             return Err(refusal
-                .with("path", args.path.as_str())
+                .with("path", worktree.path.to_string_lossy())
                 .with("workspace_id", id));
         }
     }
-    let asked = json!({"workspace_id": id, "force": args.force});
-    match call.request("worktree.remove", &asked, REMOVE_TIMEOUT)? {
-        Ok(_) => Ok(removed(&worktree, &[&id], &others)),
-        Err(refused) if refused.code == "dirty_worktree_requires_force" => {
-            let dirty = Failure::new(
-                "worktree_dirty",
-                "Files there are modified or untracked, in no commit, and `force` deletes them: \
-                 have its agent commit them to keep them",
-            );
-            Err(checkout::refusal(vec![dirty]).unwrap_or_else(|| refused.into()))
+    let closing = panes.iter().filter(|pane| pane["workspace_id"] == *id);
+    let closing = closing.filter_map(|pane| pane["pane_id"].as_str());
+    Ok(OnWorktree {
+        panes: closing.map(str::to_owned).collect(),
+        left_open: others.into_iter().map(str::to_owned).collect(),
+    })
+}
+
+/// Herdr's `worktree.remove` closes the whole workspace, a pane opened since the last listing
+/// included, so an unforced removal closes the panes it listed itself, one at a time, each after
+/// a fresh look, and only then has Git delete the folder.
+fn remove_what_was_checked(
+    call: &mut Call,
+    path: &Path,
+    id: &str,
+    closed: &mut Vec<String>,
+) -> Done {
+    let by = Instant::now() + REMOVE_TIMEOUT;
+    loop {
+        let worktree = Linked::at(path)?;
+        let at_risk = worktree.at_risk()?;
+        let seen = on_worktree(call, &worktree, id, false, at_risk)?;
+        let Some(next) = seen.panes.first() else {
+            // A file written since the look above: Git checks again as it deletes.
+            worktree
+                .remove(false)
+                .map_err(|kept| match kept.code.as_str() {
+                    "worktree_dirty" => {
+                        let dirty = Failure::new(
+                            "worktree_dirty",
+                            "Files there are modified or untracked, in no commit, and `force` \
+                         deletes them: have its agent commit them to keep them",
+                        );
+                        checkout::refusal(vec![dirty]).unwrap_or(kept)
+                    }
+                    _ => kept,
+                })?;
+            let left_open: Vec<&str> = seen.left_open.iter().map(String::as_str).collect();
+            return Ok(removed(&worktree, &[id], &left_open));
+        };
+        in_time(by)?;
+        match call.request("pane.close", &json!({"pane_id": next}), QUICK) {
+            Ok(Ok(_)) => closed.push(next.clone()),
+            Ok(Err(gone)) if gone.code == "pane_not_found" => {}
+            Ok(Err(refused)) => return Err(refused.into()),
+            Err(unanswered) => return Err(unanswered.with("close_unconfirmed", next.as_str())),
         }
-        Err(refused) => Err(refused.into()),
     }
+}
+
+fn remove_worktree_tool(call: &mut Call, arguments: Value) -> Done {
+    let args: RemoveArgs = decode(arguments)?;
+    let worktree = Linked::at(Path::new(&args.path))?;
+    let _removing = Removing::of(call.env, &worktree)?;
+    let of = Repository::Containing(&args.path);
+    let listed = call.herdr.worktrees(of, QUICK);
+    let listed = listed.map_err(|error| call.late(error))??;
+    let open = listed.open_by_workspace_id.into_iter();
+    let Some((id, _)) = open
+        .into_iter()
+        .find(|(_, c)| worktree.holds(&c.checkout_path))
+    else {
+        return Err(Failure::new(
+            "workspace_not_open",
+            format!(
+                "no workspace is open on {}, and Herdr removes a worktree through its workspace: \
+                 the user can open it there, or remove it with `git worktree remove`.",
+                worktree.path.display()
+            ),
+        ));
+    };
+    if !args.force {
+        let mut closed = Vec::new();
+        let done = remove_what_was_checked(call, &worktree.path, &id, &mut closed);
+        return done.map_err(|mut failure| {
+            if !closed.is_empty() {
+                failure.message = format!(
+                    "{} Its folder is kept, but panes of its workspace `{id}` were closed before \
+                     that: `{}`.",
+                    failure.message,
+                    closed.join("`, `")
+                );
+                failure = failure.with("closed_panes", closed);
+            }
+            failure
+        });
+    }
+    let seen = on_worktree(call, &worktree, &id, true, Vec::new())?;
+    let left_open: Vec<&str> = seen.left_open.iter().map(String::as_str).collect();
+    let asked = json!({"workspace_id": id, "force": true});
+    Ok(call
+        .request("worktree.remove", &asked, REMOVE_TIMEOUT)?
+        .map(|_| removed(&worktree, &[&id], &left_open))?)
 }
