@@ -310,13 +310,7 @@ fn agent_api(
             agents.push(started.clone());
             json!({"type": "agent_started", "agent": started, "argv": params["args"]})
         }
-        "agent.prompt" => {
-            if let Some(agent) = agents.iter_mut().find(|a| a["pane_id"] == params["target"]) {
-                agent["agent_status"] = json!("working");
-                agent["state_change_seq"] = json!(agent["state_change_seq"].as_u64().unwrap() + 1);
-            }
-            json!({"type": "agent_prompted"})
-        }
+        "agent.prompt" => prompt(agents, params),
         "agent.get" => {
             let mut found = agents
                 .iter()
@@ -363,6 +357,19 @@ fn agent_api(
         "agent.read" | "pane.read" => read_pane(agents, &screen.lock().unwrap(), params),
         _ => json!({"type": "ok"}),
     }
+}
+
+fn prompt(agents: &mut [Value], params: &Value) -> Value {
+    // Herdr types only to an agent it has taken in, a few seconds after it starts.
+    let found = agents.iter_mut().find(|a| a["pane_id"] == params["target"]);
+    if found.as_ref().is_some_and(|a| a["launch_pending"] == true) {
+        return json!({"refused": "agent_not_ready"});
+    }
+    if let Some(agent) = found {
+        agent["agent_status"] = json!("working");
+        agent["state_change_seq"] = json!(agent["state_change_seq"].as_u64().unwrap() + 1);
+    }
+    json!({"type": "agent_prompted"})
 }
 
 fn process_info(agents: &[Value], params: &Value) -> Value {
@@ -468,7 +475,9 @@ fn remove_worktree(
 }
 
 fn reply(id: &Value, result: &Value, refused: Option<String>) -> Value {
-    let refused = refused.or_else(|| result.is_null().then(|| "pane_not_found".to_owned()));
+    let refused = refused
+        .or_else(|| result["refused"].as_str().map(str::to_owned))
+        .or_else(|| result.is_null().then(|| "pane_not_found".to_owned()));
     match refused {
         Some(code) => json!({"id": id, "error": {"code": code, "message": "injected"}}),
         None => json!({"id": id, "result": result}),

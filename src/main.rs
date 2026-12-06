@@ -111,6 +111,13 @@ fn run_picker() -> io::Result<()> {
         .as_ref()
         .map(AsFd::as_fd)
         .or(stdin_is_a_device.then(|| stdin.as_fd()));
+    if keys.is_none() && !hung_up.load(Ordering::Relaxed) {
+        return Err(io::Error::other(
+            "the picker needs a terminal to draw in, and was started with none: Herdr opens it \
+             in a popup through the plugin's `ar.triage.open` command (bind it to a key), or \
+             `herdr-triage open` run in a Herdr pane",
+        ));
+    }
     let terminal_gone_unsignalled = || {
         let gone = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
         keys.is_some_and(|keys| {

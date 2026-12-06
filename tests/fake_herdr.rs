@@ -1568,11 +1568,13 @@ struct Client {
 
 impl Client {
     fn start(herdr: &FakeHerdr, id: &str) -> Self {
+        Self::of(herdr.command(&["mcp"]).env("HERDR_TRIAGE_CLIENT_ID", id))
+    }
+
+    fn of(server: &mut Command) -> Self {
         use std::process::Stdio;
 
-        let mut server = herdr
-            .command(&["mcp"])
-            .env("HERDR_TRIAGE_CLIENT_ID", id)
+        let mut server = server
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -1894,6 +1896,31 @@ mod on_a_terminal {
 
         assert!(on_a_terminal.left("ctrl-c was typed").success());
     }
+
+    #[test]
+    fn the_picker_started_with_no_terminal_at_all_says_it_needs_one_and_draws_nothing() {
+        use std::process::Stdio;
+
+        let herdr = FakeHerdr::start(vec![agent("p1", "idle", 1)]);
+        let picker = herdr.command(&["picker"]);
+        // `setsid` leaves it no controlling terminal, so `/dev/tty` cannot be opened either.
+        let mut no_terminal = Command::new("setsid");
+        no_terminal
+            .arg("--wait")
+            .arg(picker.get_program())
+            .args(picker.get_args())
+            .envs(picker.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+            .env_remove("HERDR_PANE_ID")
+            .stdin(Stdio::piped());
+        let ran = no_terminal.output().unwrap();
+
+        assert_eq!(ran.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), "");
+        let said = String::from_utf8_lossy(&ran.stderr);
+        assert!(said.contains("the picker needs a terminal"), "{said}");
+        assert!(said.contains("ar.triage.open"), "{said}");
+        assert!(herdr.take("agent.list").is_empty(), "it read Herdr first");
+    }
 }
 
 /// Stands in for `hc` and `herdr-app`: answers from the file named for what it was asked, and
@@ -2142,4 +2169,126 @@ fn a_second_server_removing_the_same_worktree_meanwhile_is_refused_and_closes_no
         "{removed}"
     );
     assert!(!tree.exists());
+}
+
+/// An agent Herdr has not taken in yet, a few seconds into its start: Herdr's `agent.prompt`
+/// refuses it, and only `agent.explain` reads its screen.
+fn just_started(explained_as: &str) -> Value {
+    let mut starting = agent("w1:p1", "unknown", 0);
+    starting["launch_pending"] = json!(true);
+    starting["explained_as"] = json!(explained_as);
+    starting
+}
+
+#[test]
+fn a_message_to_an_agent_at_a_dialog_herdr_has_not_taken_in_yet_is_refused_as_blocked() {
+    for registered in [false, true] {
+        let mut at_dialog = just_started("blocked");
+        if registered {
+            at_dialog["launch_pending"] = json!(false);
+            at_dialog["agent_status"] = json!("idle");
+        }
+        let herdr = FakeHerdr::start(vec![at_dialog]);
+        let mut client = Client::start(&herdr, "one");
+
+        let refused = client.tool("herdr_send", &json!({"thread": "w1:p1", "message": "go"}));
+
+        let error = &refused["error"];
+        assert_eq!(error["code"], "agent_blocked", "{registered}: {refused}");
+        let said = error["message"].as_str().unwrap();
+        assert!(
+            said.contains("herdr_read") && said.contains("ask the user"),
+            "{said}"
+        );
+        assert!(herdr.take("agent.prompt").is_empty(), "{registered}");
+    }
+}
+
+#[test]
+fn a_message_to_an_agent_at_its_prompt_before_herdr_takes_it_in_is_typed_once_it_has() {
+    let herdr = FakeHerdr::start(vec![just_started("idle")]);
+    let mut looks = 0;
+    herdr.on("agent.get", move |agents| {
+        looks += 1;
+        if looks == 4 {
+            let agent = &mut agents[0];
+            agent["launch_pending"] = json!(false);
+            agent["agent_status"] = json!("idle");
+        }
+    });
+    let mut client = Client::start(&herdr, "one");
+
+    let sent = client.tool("herdr_send", &json!({"thread": "w1:p1", "message": "go"}));
+
+    assert_eq!(sent["sent"], true, "{sent}");
+    let typed = herdr.take("agent.prompt");
+    assert_eq!(typed.len(), 1, "{typed:?}");
+    assert_eq!(typed[0]["text"], "go");
+}
+
+/// Git whose `worktree remove` starts only once the file `go` exists, or after 90s.
+const SLOW_GIT: &str = r#"#!/bin/sh
+if [ "$3" = worktree ] && [ "$4" = remove ]; then
+    waited=0
+    while [ ! -e "$(dirname "$0")/go" ] && [ "$waited" -lt 1800 ]; do
+        sleep 0.05
+        waited=$((waited + 1))
+    done
+fi
+exec "$REAL_GIT" "$@"
+"#;
+
+#[test]
+fn a_git_still_deleting_when_the_minute_runs_out_is_left_to_finish_and_said_so() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let herdr = FakeHerdr::start(vec![in_fix_workspace("w5:p1", "idle")]);
+    let (repo, tree) = linked_worktree(&herdr);
+    let slow = herdr.dir.path().join("slow-git");
+    std::fs::create_dir(&slow).unwrap();
+    std::fs::write(slow.join("git"), SLOW_GIT).unwrap();
+    std::fs::set_permissions(slow.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let found = Command::new("sh").args(["-c", "command -v git"]).output();
+    let real = String::from_utf8(found.unwrap().stdout).unwrap();
+    let path = format!("{}:{}", slow.display(), std::env::var("PATH").unwrap());
+    let mut client = Client::of(
+        herdr
+            .command(&["mcp"])
+            .env("PATH", path)
+            .env("REAL_GIT", real.trim()),
+    );
+
+    let asked = std::time::Instant::now();
+    let told = client.tool("herdr_remove_worktree", &json!({"path": tree}));
+    let took = asked.elapsed();
+
+    let error = &told["error"];
+    assert_eq!(error["code"], "removal_unfinished", "{told}");
+    assert!(
+        (59.0..62.0).contains(&took.as_secs_f64()),
+        "answered after {took:?}"
+    );
+    assert_eq!(error["closed_panes"], json!(["w5:p1"]), "{told}");
+    let said = error["message"].as_str().unwrap();
+    assert!(
+        said.contains("was left to finish rather than stopped"),
+        "{said}"
+    );
+    assert!(!said.contains("not removed"), "{said}");
+    assert!(tree.is_dir(), "Git had not started deleting");
+    let mut other = Client::start(&herdr, "other");
+    let meanwhile = other.tool("herdr_remove_worktree", &json!({"path": tree}));
+    assert_eq!(
+        meanwhile["error"]["code"], "worktree_operation_in_progress",
+        "{meanwhile}"
+    );
+
+    std::fs::write(slow.join("go"), "").unwrap();
+    until("Git has removed it", || !tree.exists());
+    let listed = git(&repo, &["worktree", "list", "--porcelain"]);
+    assert!(!listed.contains("wt/fix"), "{listed}");
+    until("the removal is no longer in progress", || {
+        let again = other.tool("herdr_remove_worktree", &json!({"path": tree}));
+        again["error"]["code"] != "worktree_operation_in_progress"
+    });
 }

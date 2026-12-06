@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::Env;
 use super::app;
-use super::checkout::{self, Linked};
+use super::checkout::{self, Linked, Removal};
 use super::config::{Config, HARNESSES, Selection};
 use crate::herdr::{self, Herdr, Reach, Refused, Repository, Workspace};
 use crate::picker::Item;
@@ -29,6 +29,8 @@ const UNSURE_AFTER: Duration = Duration::from_secs(10);
 const ENDED_UNSEEN_AFTER: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(200);
 const TURN_START_MS: u64 = 10_000;
+/// Herdr takes a started agent in about 3s after it sees the agent's process.
+const TAKEN_IN_WITHIN: Duration = Duration::from_secs(10);
 pub(super) const WAIT_DEFAULT_MS: u64 = 30_000;
 pub(super) const WAIT_MAX_MS: u64 = 50_000;
 pub(super) const READ_DEFAULT_LINES: u64 = 100;
@@ -75,6 +77,10 @@ impl From<Refused> for Failure {
         let hint = match refused.code.as_str() {
             "agent_blocked" => {
                 " The agent is waiting on an approval or a question: read it and ask the user."
+            }
+            "agent_not_ready" => {
+                " Herdr takes an agent in a few seconds after it starts: herdr_read it, and send \
+                 again once it is at its prompt."
             }
             "agent_prompt_stalled" => {
                 " Herdr saw no turn start, but the message was typed and may have been taken: \
@@ -544,7 +550,7 @@ fn triage_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_remove_worktree",
             title: "Remove a worktree",
-            description: "Close the workspace open on a linked Git worktree and delete the worktree's folder: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. Any other workspace on that worktree, or with a pane in that folder, is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a pane of your workspace is in (`own_workspace`). Refused, with the worktree kept, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any of those workspaces, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. A removal stopped partway names the panes it had already closed in `closed_panes` and says whether the folder is still there. `force` removes it anyway: it ends every agent in the workspace it closes, leaves those of a workspace it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
+            description: "Close the workspace open on a linked Git worktree and delete the worktree's folder: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. Any other workspace on that worktree, or with a pane in that folder, is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a pane of your workspace is in (`own_workspace`). Refused, with the worktree kept, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any of those workspaces, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. A removal stopped partway names the panes it had already closed in `closed_panes` and says whether the folder is still there. One whose Git delete is still running when its minute is up answers `removal_unfinished`: Git was left to finish, so look at the folder before acting on it. `force` removes it anyway: it ends every agent in the workspace it closes, leaves those of a workspace it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
             properties: remove_worktree_properties(),
             required: &["path"],
             read_only: false,
@@ -1235,22 +1241,32 @@ fn prompt(
     let another_senders_turn = QUICK + Duration::from_millis(TURN_START_MS) + MARGIN;
     let until = deadline.min(Instant::now() + another_senders_turn);
     let _typing = Typing::at(call.env, pane, until)?;
-    let status = call.ask("agent.get", &json!({"target": pane}), QUICK)?;
-    let busy = match status["agent"]["agent_status"].as_str() {
-        Some("working") => Some((
-            "agent_working",
-            "it is in the middle of a turn: herdr_wait for it to end, then send.",
-        )),
-        Some("blocked") => Some((
-            "agent_blocked",
-            "it is waiting on an approval or a question, so nothing was typed: herdr_read it \
-             and ask the user.",
-        )),
-        _ => None,
+    let taken_in_by = Instant::now() + TAKEN_IN_WITHIN;
+    let status = loop {
+        let status = call.ask("agent.get", &json!({"target": pane}), QUICK)?;
+        let busy = match status["agent"]["agent_status"].as_str() {
+            Some("working") => Some((
+                "agent_working",
+                "it is in the middle of a turn: herdr_wait for it to end, then send.",
+            )),
+            // Until Herdr takes the agent in, a few seconds after it starts, its status is
+            // unknown and only Herdr's reading of the screen shows a dialog.
+            status if status == Some("blocked") || at_dialog(call, pane) => Some((
+                "agent_blocked",
+                "it is waiting on an approval or a question, so nothing was typed: herdr_read \
+                 it and ask the user.",
+            )),
+            _ => None,
+        };
+        if let Some((code, why)) = busy {
+            return Err(Failure::new(code, why));
+        }
+        let taken_in = status["agent"]["launch_pending"] != true;
+        if taken_in || Instant::now() + POLL >= taken_in_by.min(deadline) {
+            break status;
+        }
+        thread::sleep(POLL);
     };
-    if let Some((code, why)) = busy {
-        return Err(Failure::new(code, why));
-    }
     let before = &status["agent"];
     let seq_before = before["state_change_seq"].as_u64();
     let said_before = user_said(call, before);
@@ -1285,6 +1301,11 @@ fn prompt(
         }
         asked => asked.map(drop),
     }
+}
+
+fn at_dialog(call: &mut Call, pane: &str) -> bool {
+    let explained = call.ask("agent.explain", &json!({"target": pane}), QUICK);
+    explained.is_ok_and(|explained| explained["explain"]["state"] == "blocked")
 }
 
 /// The session an agent reports and what the user has said in it, when it can be read.
@@ -1375,7 +1396,7 @@ fn send_tool(call: &mut Call, arguments: Value) -> Done {
     let threads = call.threads()?;
     let (item, pane) = threads.pane(&args.thread)?;
     let mine = threads.mine(item);
-    let deadline = Instant::now() + Duration::from_millis(TURN_START_MS) + MARGIN;
+    let deadline = Instant::now() + TAKEN_IN_WITHIN + Duration::from_millis(TURN_START_MS) + MARGIN;
     prompt(call, &pane, &args.message, deadline, false)?;
     Ok(json!({
         "thread": item.row.key,
@@ -2146,6 +2167,8 @@ pub(super) fn removed(worktree: &Linked, closed: &[&str], left_open: &[&str]) ->
 }
 
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Git's delete starts only with this much of the minute left.
+const GIT_DELETES_WITHIN: Duration = Duration::from_secs(5);
 
 /// One removal of a checkout at a time, across the servers keeping state here: a second would close
 /// panes beside the first and then find the folder gone.
@@ -2306,8 +2329,8 @@ fn on_worktree(
 
 /// The checkout as Git has it now, refused once it is no longer the one the removal began with,
 /// and the reasons an unforced removal leaves it alone.
-fn checked_now(began_with: &Linked) -> Result<(Linked, Vec<Failure>), Failure> {
-    let now = Linked::at(&began_with.path)?;
+fn checked_now(began_with: &Linked, by: Instant) -> Result<(Linked, Vec<Failure>), Failure> {
+    let now = Linked::until(&began_with.path, Some(by))?;
     if !began_with.is(&now) {
         return Err(Failure::new(
             "worktree_changed",
@@ -2339,17 +2362,13 @@ fn remove_what_was_checked(
     worktree: &Linked,
     id: &str,
     closed: &mut Vec<String>,
+    (removing, by): (Removing, Instant),
 ) -> Done {
-    let by = Instant::now() + REMOVE_TIMEOUT;
     let in_time = || {
         if Instant::now() < by {
             return Ok(());
         }
-        Err(Failure::new(
-            "removal_timeout",
-            "the removal ran past a minute, with panes still opening in its workspace or Herdr \
-             slow to answer, so it stopped: call again once that has settled.",
-        ))
+        Err(checkout::ran_out())
     };
     let mut first: Option<OnWorktree> = None;
     // The pane to close next, held against another server typing into it from before the look
@@ -2357,7 +2376,7 @@ fn remove_what_was_checked(
     let mut held: Option<(String, Typing)> = None;
     loop {
         in_time()?;
-        let (now, at_risk) = checked_now(worktree)?;
+        let (now, at_risk) = checked_now(worktree, by)?;
         let seen = on_worktree(call, &now, id, false, at_risk)?;
         if first.is_none() && !seen.open {
             return Err(Failure::new(
@@ -2381,25 +2400,39 @@ fn remove_what_was_checked(
         let Some(next) = seen.panes.first() else {
             // Whatever came while Herdr was asked: Git checks for loose files again as it
             // deletes, and for nothing else.
-            let (now, at_risk) = checked_now(worktree)?;
+            let (now, at_risk) = checked_now(worktree, by)?;
             if let Some(refusal) = checkout::refusal(at_risk) {
                 return Err(refusal);
             }
             if let Some(unremovable) = now.unremovable() {
                 return Err(unremovable);
             }
-            in_time()?;
-            now.remove(false).map_err(|kept| match kept.code.as_str() {
-                "worktree_dirty" => {
-                    let dirty = Failure::new(
-                        "worktree_dirty",
-                        "Files there are modified or untracked, in no commit, and `force` \
+            // Git is not stopped once it may be deleting: started this late, it would more
+            // likely still be running at the deadline, with no telling how far it got.
+            if Instant::now() + GIT_DELETES_WITHIN > by {
+                return Err(checkout::ran_out());
+            }
+            let deleting = now
+                .remove_until(by)
+                .map_err(|kept| match kept.code.as_str() {
+                    "worktree_dirty" => {
+                        let dirty = Failure::new(
+                            "worktree_dirty",
+                            "Files there are modified or untracked, in no commit, and `force` \
                          deletes them: have its agent commit them to keep them",
-                    );
-                    checkout::refusal(vec![dirty]).unwrap_or(kept)
-                }
-                _ => kept,
-            })?;
+                        );
+                        checkout::refusal(vec![dirty]).unwrap_or(kept)
+                    }
+                    _ => kept,
+                })?;
+            if let Removal::Running(mut git) = deleting {
+                // Held until Git is done, so a call meanwhile is told one is in progress.
+                thread::spawn(move || {
+                    let _removing = removing;
+                    let _ = git.wait();
+                });
+                return Err(unfinished(&now));
+            }
             let left_open: Vec<&str> = seen.left_open.iter().map(String::as_str).collect();
             return Ok(removed(&now, &[id], &left_open));
         };
@@ -2435,13 +2468,46 @@ fn remove_what_was_checked(
     }
 }
 
+/// Git still deleting at the deadline: not stopped, as it may have deleted part of the folder
+/// already, and whatever it does next is not seen here.
+fn unfinished(worktree: &Linked) -> Failure {
+    Failure::new(
+        "removal_unfinished",
+        format!(
+            "Git was still removing {} when the minute ran out, and was left to finish rather \
+             than stopped: it may already have deleted files there, and whether it removes the \
+             worktree is not known. {} Look at the folder before calling again: while this \
+             server waits on Git, another removal of it is refused with \
+             `worktree_operation_in_progress`.",
+            worktree.path.display(),
+            worktree.kept()
+        ),
+    )
+}
+
+/// An unforced removal's Herdr requests end by its deadline as a launch's do; past it, what
+/// stopped them is that deadline.
+fn timed_out(failure: Failure) -> Failure {
+    if failure.code != out_of_time().code {
+        return failure;
+    }
+    let mut ran_out = checkout::ran_out();
+    ran_out.detail = failure.detail;
+    ran_out
+}
+
 fn remove_worktree_tool(call: &mut Call, arguments: Value) -> Done {
     let args: RemoveArgs = decode(arguments)?;
-    let worktree = Linked::at(Path::new(&args.path))?;
-    let _removing = Removing::of(call.env, &worktree)?;
+    // The minute an unforced removal is given runs from here, through every Git check and
+    // Herdr request.
+    let by = (!args.force).then(|| Instant::now() + REMOVE_TIMEOUT);
+    call.herdr.deadline = by;
+    let worktree = Linked::until(Path::new(&args.path), by)?;
+    let removing = Removing::of(call.env, &worktree)?;
     let of = Repository::Containing(&args.path);
     let listed = call.herdr.worktrees(of, QUICK);
-    let listed = listed.map_err(|error| call.late(error))??;
+    let listed = listed.map_err(|error| timed_out(call.late(error)))?;
+    let listed = listed?;
     let open = listed.open_by_workspace_id.into_iter();
     let Some((id, _)) = open
         .into_iter()
@@ -2461,12 +2527,25 @@ fn remove_worktree_tool(call: &mut Call, arguments: Value) -> Done {
             .with("path", args.path.as_str())
             .with("workspace_id", id.as_str())
     };
-    if !args.force {
+    if let Some(by) = by {
         let mut closed = Vec::new();
-        let done = remove_what_was_checked(call, &worktree, &id, &mut closed);
-        return done.map_err(|mut failure| {
+        let done = remove_what_was_checked(call, &worktree, &id, &mut closed, (removing, by));
+        return done.map_err(|failure| {
+            let mut failure = timed_out(failure);
             if failure.detail.contains_key("reasons") {
                 failure = placed(failure);
+            }
+            let unfinished = failure.code == "removal_unfinished";
+            if unfinished {
+                failure = placed(failure).with("closed_panes", closed.clone());
+                if !closed.is_empty() {
+                    failure.message = format!(
+                        "{} These panes of its workspace `{id}` were closed first: `{}`.",
+                        failure.message,
+                        closed.join("`, `")
+                    );
+                }
+                return failure;
             }
             if closed.is_empty() && !failure.detail.contains_key("close_unconfirmed") {
                 return failure;
