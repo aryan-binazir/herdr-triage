@@ -1337,6 +1337,15 @@ fn the_app_threads_feed_fails_loudly_with_nothing_on_stdout_when_it_cannot_answe
         "a typo leaves the user's settings alone"
     );
 
+    let listed = std::fs::read_to_string(app.path().join("ls.json")).unwrap();
+    std::fs::write(app.path().join("ls.json"), r#"{"recent": []}"#).unwrap();
+    let said = failed(&["--json", "--app"]);
+    assert!(
+        said.contains("herdr_unavailable: `herdr-app ls` answered something else"),
+        "a list with no spaces is not an empty one: {said}"
+    );
+    std::fs::write(app.path().join("ls.json"), listed).unwrap();
+
     std::fs::write(app.path().join("down"), "").unwrap();
     let said = failed(&["--json", "--app"]);
     assert!(

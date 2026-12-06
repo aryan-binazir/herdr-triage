@@ -460,12 +460,31 @@ impl Call<'_> {
 
     fn listed(&self, listed: Value) -> Result<Listing, Failure> {
         let listing: Result<Listing, _> = serde_json::from_value(listed);
-        let listing = listing.map_err(|error| {
+        let unlisted = |why: &dyn std::fmt::Display| {
             Failure::new(
                 "herdr_unavailable",
-                format!("`herdr-app ls` answered something else than its spaces: {error}"),
+                format!("`herdr-app ls` answered something else than its spaces: {why}"),
             )
-        })?;
+        };
+        let listing = listing.map_err(|error| unlisted(&error))?;
+        let tabs = listing.spaces.iter().flat_map(|space| &space.tabs);
+        let unnamed = listing.spaces.iter().find_map(|space| {
+            let tabs = space.tabs.iter();
+            let unnamed = tabs.flat_map(|tab| &tab.terminals);
+            let mut unnamed = unnamed.filter(|terminal| !is_address(&terminal.address));
+            match unnamed.next() {
+                Some(terminal) => Some(format!("a terminal `{}`", terminal.address)),
+                None if space.id.is_empty() => Some("a space with no id".to_owned()),
+                None => None,
+            }
+        });
+        let unnamed = unnamed.or_else(|| {
+            let mut tabs = tabs.filter(|tab| tab.id.is_empty());
+            tabs.next().map(|_| "a tab with no id".to_owned())
+        });
+        if let Some(unnamed) = unnamed {
+            return Err(unlisted(&unnamed));
+        }
         Ok(Listing {
             until: self.deadline,
             ..listing
@@ -577,9 +596,9 @@ impl Call<'_> {
     }
 }
 
+/// What `herdr-app ls` prints: every key is always there, so one missing is not an empty list.
 #[derive(Deserialize)]
 struct Listing {
-    #[serde(default)]
     spaces: Vec<Space>,
     /// When the launch that asked for it has to have answered: Git is given no longer.
     #[serde(skip)]
@@ -595,7 +614,6 @@ struct Space {
     machine: Option<String>,
     #[serde(default)]
     active: bool,
-    #[serde(default)]
     tabs: Vec<Tab>,
 }
 
@@ -608,7 +626,6 @@ struct Tab {
     settled: bool,
     #[serde(default)]
     active: bool,
-    #[serde(default)]
     terminals: Vec<Terminal>,
 }
 
@@ -7966,6 +7983,49 @@ exit 0
     }
 
     #[test]
+    fn an_app_list_of_the_wrong_shape_is_an_error_for_every_tool_and_starts_nothing() {
+        let rig = rig();
+        let (acme, _, _) = launching(&rig);
+        let shown = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let mut tabless: Value = serde_json::from_str(&shown).unwrap();
+        tabless["spaces"][0].as_object_mut().unwrap().remove("tabs");
+        let mut terminalless: Value = serde_json::from_str(&shown).unwrap();
+        terminalless["spaces"][0]["tabs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("terminals");
+        let mut unaddressed: Value = serde_json::from_str(&shown).unwrap();
+        unaddressed["spaces"][0]["tabs"][0]["terminals"][0]["terminal"] = json!("");
+        let launch = json!({"title": "fix it", "project": acme, "branch": "fix-shape"});
+        let checkouts = worktrees(&acme);
+        for (listed, why) in [
+            (json!({"recent": []}), "no spaces"),
+            (json!({"unexpected": true}), "something else"),
+            (json!({"spaces": {}, "recent": []}), "spaces that are no list"),
+            (tabless, "a space with no tabs"),
+            (terminalless, "a tab with no terminals"),
+            (unaddressed, "a terminal with no address"),
+        ] {
+            rig.says("herdr-app ls", &listed);
+            for (tool, arguments) in [
+                ("herdr_threads", json!({})),
+                ("herdr_projects", json!({})),
+                ("herdr_send", json!({"thread": "t1", "message": "go"})),
+                ("herdr_read", json!({"thread": "t1"})),
+                ("herdr_wait", json!({"thread": "t1", "timeout_ms": 1})),
+                ("herdr_interrupt", json!({"thread": "t1"})),
+                ("herdr_organize", json!({"action": "pin", "thread": "t1"})),
+                ("herdr_launch", launch.clone()),
+            ] {
+                let error = rig.failure(tool, arguments);
+                assert_eq!(error["code"], "herdr_unavailable", "{why}, {tool}: {error}");
+            }
+            assert_eq!(worktrees(&acme), checkouts, "{why}: no worktree is added");
+            assert!(rig.started().is_empty(), "{why}");
+        }
+    }
+
+    #[test]
     fn a_refusal_the_app_gives_with_no_failing_exit_is_a_refusal_all_the_same() {
         let rig = rig();
         triaged(&rig);
@@ -7979,6 +8039,7 @@ exit 0
     #[test]
     fn every_app_tool_takes_the_arguments_it_lists_and_no_others() {
         let rig = rig();
+        rig.shows(&json!([]));
         let listed = rig.request("tools/list", json!({}));
         crate::mcp::tests::takes_the_arguments_it_lists(
             &listed["tools"],
