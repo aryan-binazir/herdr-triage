@@ -599,8 +599,8 @@ and a client outside the app's terminals owns its threads across restarts only w
   worktree no space shows is removed too, such as one a launch left when its space would not
   open. A space whose folder is elsewhere counts as on it while one of its terminals is in
   that folder: its agents and a caller in it are guarded the same, and it is left open and
-  named in `left_open`. Whether an agent is working or blocked, and where a terminal is, is
-  core's word on each terminal here that the app shows, those they started (`sub_agents`, and
+  named in `left_open`. An agent is working or blocked when core or any place the app shows
+  it says so. Where a terminal is is core's word on each terminal here that the app shows, those they started (`sub_agents`, and
   those further down by core's `parent`, through another machine too) included: the folder
   its shell started in (`cwd`) and the one its program is in now (`foreground.cwd`). Core
   places a terminal once one of its replies names both as folders that exist; it is then in

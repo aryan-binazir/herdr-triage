@@ -2586,7 +2586,17 @@ fn shown_terminals<'l>(
     while found < shown.len() {
         let (space, parent, _) = shown[found];
         found += 1;
-        for got in core.iter().filter(|got| got["parent"] == parent) {
+        // Another machine goes by its name or its id: a terminal there is taken for any
+        // terminal there with the same id, which can only guard more.
+        let same_id_far_off = |other: &str| match (parent.split_once('/'), other.split_once('/')) {
+            (Some((_, id)), Some((_, other))) => id == other,
+            _ => false,
+        };
+        let started = |got: &&Value| {
+            let named = got["parent"].as_str();
+            named.is_some_and(|named| named == parent || same_id_far_off(named))
+        };
+        for got in core.iter().filter(started) {
             let Some(address) = got["address"].as_str().filter(|a| is_address(a)) else {
                 let why = "core lists a terminal it started with no address";
                 return Err(unplaced(parent, why));
@@ -2659,21 +2669,34 @@ fn shown_terminals<'l>(
 /// `t7`, or `rohan/t7` for one on another machine: core's address for a terminal, by its
 /// rules for ids and names.
 fn is_address(address: &str) -> bool {
-    let id = |id: &str| {
-        let counted = |rest: &str| {
-            rest.bytes()
-                .all(|b| b"0123456789bcdfghjkmnpqrstvwxyz".contains(&b))
-        };
-        id.strip_prefix('t')
-            .is_some_and(|rest| rest.starts_with(|c: char| matches!(c, '1'..='9')) && counted(rest))
-    };
     let Some((machine, here)) = address.split_once('/') else {
-        return id(address);
+        return terminal_id(address).is_some();
     };
     let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_.".contains(c);
     let starts = machine.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit());
-    let named = starts && machine.len() <= 32 && machine.chars().all(allowed) && !id(machine);
-    named && id(here)
+    let named = starts && machine.len() <= 32 && machine.chars().all(allowed);
+    named && terminal_id(machine).is_none() && terminal_id(here).is_some()
+}
+
+/// The number core counts a terminal by from its id (`t1`..`t9`, `t10`..`t9z`, ...), if the id
+/// is one core could give.
+fn terminal_id(id: &str) -> Option<u32> {
+    const SYMBOLS: &[u8; 30] = b"0123456789bcdfghjkmnpqrstvwxyz";
+    let rest = id.strip_prefix('t')?;
+    if !rest.starts_with(|c: char| matches!(c, '1'..='9')) {
+        return None;
+    }
+    let mut symbols = rest.bytes().map(|b| SYMBOLS.iter().position(|&s| s == b));
+    let mut counted = u64::try_from(symbols.next()??).ok()? - 1;
+    let (mut before, mut size) = (0u64, 9u64);
+    for symbol in symbols {
+        counted = counted
+            .checked_mul(30)?
+            .checked_add(u64::try_from(symbol?).ok()?)?;
+        before = before.checked_add(size)?;
+        size = size.checked_mul(30)?;
+    }
+    u32::try_from(before.checked_add(counted)?.checked_add(1)?).ok()
 }
 
 fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
@@ -7441,6 +7464,7 @@ exit 0
             no_address("bad!/t7"),
             no_address("far/t1a"),
             no_address("t7/t8"),
+            no_address("far/t60000000"),
         ] {
             rig.says("herdr-app ls", &not_its_spaces);
             for force in [false, true] {
@@ -7651,11 +7675,18 @@ exit 0
         let far = json!({"address": "far/t2", "parent": "t3"});
         let mut below = row("t7", "working", &inside, Some(&inside));
         below["parent"] = json!("far/t2");
-        core_lists_also(&rig, &[far, below]);
+        core_lists_also(&rig, &[far.clone(), below.clone()]);
         let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
         assert_eq!(kept["code"], "agent_working", "{kept}");
         let said = kept["message"].as_str().unwrap();
         assert!(said.contains("The agent `t7` there is working"), "{said}");
+        below["parent"] = json!("far-id/t2");
+        core_lists_also(&rig, &[far, below]);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(
+            kept["code"], "agent_working",
+            "the machine by its id: {kept}"
+        );
 
         started_by(&rig, 2, &json!([]));
         let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
@@ -7680,6 +7711,7 @@ exit 0
             json!("far/"),
             json!("bad!/t7"),
             json!("far/t1a"),
+            json!("far/t60000000"),
         ] {
             let row = json!({"address": address, "parent": "t3", "cwd": acme});
             core_lists_also(&rig, &[row]);
