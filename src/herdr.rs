@@ -269,14 +269,18 @@ impl Herdr {
         let id = format!("triage-{}", self.next_id);
         let request = json!({"id": id, "method": method, "params": params});
         // Herdr answers one request per connection, then closes it.
-        let mut stream = connect(&self.path, timeout, stop.as_deref())?;
         let until = Instant::now() + timeout;
+        let mut stream = connect(&self.path, timeout, stop.as_deref())?;
+        // Connecting and answering share the one allowance.
+        let left = until
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
         let patience = match &stop {
-            Some(_) => timeout.min(STOP_CHECK),
-            None => timeout,
+            Some(_) => left.min(STOP_CHECK),
+            None => left,
         };
         stream.set_read_timeout(Some(patience))?;
-        stream.set_write_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(left))?;
         // A socket whose Herdr accepts nothing still queues the connection; the request then
         // times out, which macOS reports as EAGAIN, and neither names the socket.
         let unanswered = |error: io::Error| match error.kind() {

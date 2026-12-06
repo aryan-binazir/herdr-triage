@@ -5767,8 +5767,8 @@ mod tests {
             &sync,
             &[
                 "agent.view.set",
-                "agent.get",
                 "agent.explain",
+                "agent.get",
                 "agent.prompt",
             ],
         ]

@@ -433,9 +433,9 @@ missing that you turned the server off.
     running out (`removal_timeout`, before Git has deleted anything).
   - A pane moved to another workspace is left where it is.
 
-  The minute runs from the call, and every Git check and Herdr request ends by then. Git is
-  asked to delete the folder only with five seconds of it left, and once it is deleting it is
-  not stopped: stopped partway, it would leave part of the folder deleted. If it is still
+  The minute runs from the call, and every Git check and Herdr request ends by then. Git's own
+  `git worktree remove`, once started, is not stopped: stopped partway, it would leave part of
+  the folder deleted. If it is still
   running when the minute is up, the call answers `removal_unfinished`: Git was left to finish,
   it may already have deleted files, and whether the worktree goes is not known, so look at the
   folder before acting on it. `closed_panes` names the panes closed before it. While that

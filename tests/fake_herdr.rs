@@ -1902,24 +1902,26 @@ mod on_a_terminal {
         use std::process::Stdio;
 
         let herdr = FakeHerdr::start(vec![agent("p1", "idle", 1)]);
-        let picker = herdr.command(&["picker"]);
-        // `setsid` leaves it no controlling terminal, so `/dev/tty` cannot be opened either.
-        let mut no_terminal = Command::new("setsid");
-        no_terminal
-            .arg("--wait")
-            .arg(picker.get_program())
-            .args(picker.get_args())
-            .envs(picker.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
-            .env_remove("HERDR_PANE_ID")
-            .stdin(Stdio::piped());
-        let ran = no_terminal.output().unwrap();
+        for stdin in [Stdio::piped(), Stdio::null()] {
+            let picker = herdr.command(&["picker"]);
+            // `setsid` leaves it no controlling terminal, so `/dev/tty` cannot be opened either.
+            let mut no_terminal = Command::new("setsid");
+            no_terminal
+                .arg("--wait")
+                .arg(picker.get_program())
+                .args(picker.get_args())
+                .envs(picker.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+                .env_remove("HERDR_PANE_ID")
+                .stdin(stdin);
+            let ran = no_terminal.output().unwrap();
 
-        assert_eq!(ran.status.code(), Some(1));
-        assert_eq!(String::from_utf8_lossy(&ran.stdout), "");
-        let said = String::from_utf8_lossy(&ran.stderr);
-        assert!(said.contains("the picker needs a terminal"), "{said}");
-        assert!(said.contains("ar.triage.open"), "{said}");
-        assert!(herdr.take("agent.list").is_empty(), "it read Herdr first");
+            assert_eq!(ran.status.code(), Some(1));
+            assert_eq!(String::from_utf8_lossy(&ran.stdout), "");
+            let said = String::from_utf8_lossy(&ran.stderr);
+            assert!(said.contains("the picker needs a terminal"), "{said}");
+            assert!(said.contains("ar.triage.open"), "{said}");
+            assert!(herdr.take("agent.list").is_empty(), "it read Herdr first");
+        }
     }
 }
 
@@ -2182,11 +2184,12 @@ fn just_started(explained_as: &str) -> Value {
 
 #[test]
 fn a_message_to_an_agent_at_a_dialog_herdr_has_not_taken_in_yet_is_refused_as_blocked() {
-    for registered in [false, true] {
+    // Herdr's own state for an agent it has taken in can lag its reading of the screen.
+    for registered in [None, Some("idle"), Some("working")] {
         let mut at_dialog = just_started("blocked");
-        if registered {
+        if let Some(status) = registered {
             at_dialog["launch_pending"] = json!(false);
-            at_dialog["agent_status"] = json!("idle");
+            at_dialog["agent_status"] = json!(status);
         }
         let herdr = FakeHerdr::start(vec![at_dialog]);
         let mut client = Client::start(&herdr, "one");
@@ -2194,36 +2197,41 @@ fn a_message_to_an_agent_at_a_dialog_herdr_has_not_taken_in_yet_is_refused_as_bl
         let refused = client.tool("herdr_send", &json!({"thread": "w1:p1", "message": "go"}));
 
         let error = &refused["error"];
-        assert_eq!(error["code"], "agent_blocked", "{registered}: {refused}");
+        assert_eq!(error["code"], "agent_blocked", "{registered:?}: {refused}");
         let said = error["message"].as_str().unwrap();
         assert!(
             said.contains("herdr_read") && said.contains("ask the user"),
             "{said}"
         );
-        assert!(herdr.take("agent.prompt").is_empty(), "{registered}");
+        assert!(herdr.take("agent.prompt").is_empty(), "{registered:?}");
     }
 }
 
 #[test]
 fn a_message_to_an_agent_at_its_prompt_before_herdr_takes_it_in_is_typed_once_it_has() {
-    let herdr = FakeHerdr::start(vec![just_started("idle")]);
-    let mut looks = 0;
-    herdr.on("agent.get", move |agents| {
-        looks += 1;
-        if looks == 4 {
-            let agent = &mut agents[0];
-            agent["launch_pending"] = json!(false);
-            agent["agent_status"] = json!("idle");
-        }
-    });
-    let mut client = Client::start(&herdr, "one");
+    // Herdr can still say `blocked` for a dialog already answered until it takes the agent in.
+    for said_before in ["unknown", "blocked"] {
+        let mut answered = just_started("idle");
+        answered["agent_status"] = json!(said_before);
+        let herdr = FakeHerdr::start(vec![answered]);
+        let mut looks = 0;
+        herdr.on("agent.get", move |agents| {
+            looks += 1;
+            if looks == 4 {
+                let agent = &mut agents[0];
+                agent["launch_pending"] = json!(false);
+                agent["agent_status"] = json!("idle");
+            }
+        });
+        let mut client = Client::start(&herdr, "one");
 
-    let sent = client.tool("herdr_send", &json!({"thread": "w1:p1", "message": "go"}));
+        let sent = client.tool("herdr_send", &json!({"thread": "w1:p1", "message": "go"}));
 
-    assert_eq!(sent["sent"], true, "{sent}");
-    let typed = herdr.take("agent.prompt");
-    assert_eq!(typed.len(), 1, "{typed:?}");
-    assert_eq!(typed[0]["text"], "go");
+        assert_eq!(sent["sent"], true, "{said_before}: {sent}");
+        let typed = herdr.take("agent.prompt");
+        assert_eq!(typed.len(), 1, "{typed:?}");
+        assert_eq!(typed[0]["text"], "go");
+    }
 }
 
 /// Git whose `worktree remove` starts only once the file `go` exists, or after 90s.
@@ -2283,12 +2291,13 @@ fn a_git_still_deleting_when_the_minute_runs_out_is_left_to_finish_and_said_so()
         "{meanwhile}"
     );
 
+    assert_eq!(error["left_open"], json!([]), "{told}");
     std::fs::write(slow.join("go"), "").unwrap();
-    until("Git has removed it", || !tree.exists());
-    let listed = git(&repo, &["worktree", "list", "--porcelain"]);
-    assert!(!listed.contains("wt/fix"), "{listed}");
+    until("Git has removed it", || {
+        !tree.exists() && !git(&repo, &["worktree", "list", "--porcelain"]).contains("wt/fix")
+    });
     until("the removal is no longer in progress", || {
         let again = other.tool("herdr_remove_worktree", &json!({"path": tree}));
-        again["error"]["code"] != "worktree_operation_in_progress"
+        again["error"]["code"] == "not_linked_worktree"
     });
 }

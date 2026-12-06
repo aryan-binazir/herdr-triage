@@ -6,6 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,8 @@ fn git_command(dir: &Path, args: &[&str]) -> Command {
     let mut git = Command::new("git");
     // Git's refusals are told apart by their wording.
     git.arg("-C").arg(dir).args(args).env("LC_ALL", "C");
+    // A check stopped at a deadline leaves no `index.lock` behind.
+    git.env("GIT_OPTIONAL_LOCKS", "0");
     git
 }
 
@@ -106,12 +109,13 @@ fn unchecked(path: &Path, why: &str) -> Failure {
 fn checkouts_inside(top: &Path, by: Option<Instant>) -> Result<Vec<String>, String> {
     let mut found = Vec::new();
     let mut folders = vec![top.to_owned()];
+    let late = || by.is_some_and(|by| Instant::now() >= by);
     while let Some(folder) = folders.pop() {
-        if by.is_some_and(|by| Instant::now() >= by) {
-            return Err(RAN_OUT.to_owned());
-        }
         let unread = |error: io::Error| error.to_string();
         for entry in fs::read_dir(&folder).map_err(unread)? {
+            if late() {
+                return Err(RAN_OUT.to_owned());
+            }
             let entry = entry.map_err(unread)?;
             if entry.file_name() == ".git" {
                 if folder != top {
@@ -379,18 +383,21 @@ impl Linked {
             .spawn()
             .map_err(|error| self.not_removed(&error.to_string()))?;
         let mut stderr = running.stderr.take();
-        let heard = thread::spawn(move || {
+        let (tell, heard) = mpsc::channel();
+        thread::spawn(move || {
             let mut said = Vec::new();
             if let Some(stderr) = &mut stderr {
                 let _ = stderr.read_to_end(&mut said);
             }
-            said
+            let _ = tell.send(said);
         });
         loop {
             match running.try_wait() {
                 Ok(Some(status)) if status.success() => return Ok(Removal::Done),
                 Ok(Some(status)) => {
-                    let heard = heard.join().unwrap_or_default();
+                    // Something Git started can hold its stderr open after it exits.
+                    let left = by.saturating_duration_since(Instant::now());
+                    let heard = heard.recv_timeout(left).unwrap_or_default();
                     return Err(self.not_removed(said(status, &heard).trim()));
                 }
                 Ok(None) if Instant::now() >= by => return Ok(Removal::Running(running)),

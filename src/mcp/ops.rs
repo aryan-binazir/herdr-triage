@@ -1242,30 +1242,36 @@ fn prompt(
     let until = deadline.min(Instant::now() + another_senders_turn);
     let _typing = Typing::at(call.env, pane, until)?;
     let taken_in_by = Instant::now() + TAKEN_IN_WITHIN;
+    let mut within = QUICK;
     let status = loop {
-        let status = call.ask("agent.get", &json!({"target": pane}), QUICK)?;
-        let busy = match status["agent"]["agent_status"].as_str() {
-            Some("working") => Some((
-                "agent_working",
-                "it is in the middle of a turn: herdr_wait for it to end, then send.",
-            )),
-            // Until Herdr takes the agent in, a few seconds after it starts, its status is
-            // unknown and only Herdr's reading of the screen shows a dialog.
-            status if status == Some("blocked") || at_dialog(call, pane) => Some((
+        // The screen first and Herdr's state last, as near the typing as it can be. Until Herdr
+        // takes the agent in, a few seconds after it starts, only its reading of the screen
+        // shows a dialog, and its own `blocked` can outlast one already answered.
+        let dialog = at_dialog(call, pane, within);
+        let status = call.ask("agent.get", &json!({"target": pane}), within)?;
+        let agent = &status["agent"];
+        let pending = agent["launch_pending"] == true;
+        if dialog || (agent["agent_status"] == "blocked" && !pending) {
+            return Err(Failure::new(
                 "agent_blocked",
                 "it is waiting on an approval or a question, so nothing was typed: herdr_read \
                  it and ask the user.",
-            )),
-            _ => None,
-        };
-        if let Some((code, why)) = busy {
-            return Err(Failure::new(code, why));
+            ));
         }
-        let taken_in = status["agent"]["launch_pending"] != true;
-        if taken_in || Instant::now() + POLL >= taken_in_by.min(deadline) {
+        if agent["agent_status"] == "working" {
+            return Err(Failure::new(
+                "agent_working",
+                "it is in the middle of a turn: herdr_wait for it to end, then send.",
+            ));
+        }
+        let left = taken_in_by
+            .min(deadline)
+            .saturating_duration_since(Instant::now());
+        if !pending || left < POLL {
             break status;
         }
         thread::sleep(POLL);
+        within = QUICK.min(left.saturating_sub(POLL).max(POLL));
     };
     let before = &status["agent"];
     let seq_before = before["state_change_seq"].as_u64();
@@ -1303,8 +1309,8 @@ fn prompt(
     }
 }
 
-fn at_dialog(call: &mut Call, pane: &str) -> bool {
-    let explained = call.ask("agent.explain", &json!({"target": pane}), QUICK);
+fn at_dialog(call: &mut Call, pane: &str, within: Duration) -> bool {
+    let explained = call.ask("agent.explain", &json!({"target": pane}), within);
     explained.is_ok_and(|explained| explained["explain"]["state"] == "blocked")
 }
 
@@ -2167,18 +2173,18 @@ pub(super) fn removed(worktree: &Linked, closed: &[&str], left_open: &[&str]) ->
 }
 
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Git's delete starts only with this much of the minute left.
-const GIT_DELETES_WITHIN: Duration = Duration::from_secs(5);
 
 /// One removal of a checkout at a time, across the servers keeping state here: a second would close
 /// panes beside the first and then find the folder gone.
 struct Removing(fs::File);
 
 impl Removing {
-    fn of(env: &Env, worktree: &Linked) -> Result<Self, Failure> {
+    /// Taken before the checkout is checked: one Git is still deleting fails that check.
+    fn of(env: &Env, path: &Path) -> Result<Self, Failure> {
         let dir = env.state.join("removing");
         fs::create_dir_all(&dir)?;
-        let at = worktree.path.as_os_str().as_encoded_bytes();
+        let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let at = path.as_os_str().as_encoded_bytes();
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -2231,16 +2237,17 @@ fn on_worktree(
     };
     let own = match call.env.caller_pane.clone() {
         None => None,
-        Some(pane) => {
-            let Ok(own) = call.ask("pane.get", &json!({"pane_id": pane}), QUICK) else {
+        Some(pane) => match call.ask("pane.get", &json!({"pane_id": pane}), QUICK) {
+            Ok(own) => Some(own),
+            Err(late) if late.code == out_of_time().code => return Err(late),
+            Err(_) => {
                 return Err(Failure::new(
                     "herdr_unavailable",
-                    "Herdr did not say where you are running, so the worktree was not removed: \
-                     it could have been your own.",
+                    "Herdr did not say where you are running, so the worktree was not \
+                         removed: it could have been your own.",
                 ));
-            };
-            Some(own)
-        }
+            }
+        },
     };
     // Workspaces and panes in one answer: read apart, a workspace bound to the worktree between
     // the two would have its panes listed and not counted.
@@ -2407,11 +2414,7 @@ fn remove_what_was_checked(
             if let Some(unremovable) = now.unremovable() {
                 return Err(unremovable);
             }
-            // Git is not stopped once it may be deleting: started this late, it would more
-            // likely still be running at the deadline, with no telling how far it got.
-            if Instant::now() + GIT_DELETES_WITHIN > by {
-                return Err(checkout::ran_out());
-            }
+            in_time()?;
             let deleting = now
                 .remove_until(by)
                 .map_err(|kept| match kept.code.as_str() {
@@ -2431,14 +2434,22 @@ fn remove_what_was_checked(
                     let _removing = removing;
                     let _ = git.wait();
                 });
-                return Err(unfinished(&now));
+                let left_open = seen.left_open.clone();
+                return Err(unfinished(&now).with("left_open", left_open));
             }
             let left_open: Vec<&str> = seen.left_open.iter().map(String::as_str).collect();
             return Ok(removed(&now, &[id], &left_open));
         };
         if held.as_ref().is_none_or(|(pane, _)| pane != next) {
             drop(held.take());
-            held = Some((next.clone(), Typing::at(call.env, next, by)?));
+            let typing = Typing::at(call.env, next, by).map_err(|refused| {
+                if Instant::now() >= by {
+                    checkout::ran_out()
+                } else {
+                    refused
+                }
+            })?;
+            held = Some((next.clone(), typing));
             continue;
         }
         // Asked once more, as near to closing it as a caller can get.
@@ -2502,8 +2513,8 @@ fn remove_worktree_tool(call: &mut Call, arguments: Value) -> Done {
     // Herdr request.
     let by = (!args.force).then(|| Instant::now() + REMOVE_TIMEOUT);
     call.herdr.deadline = by;
+    let removing = Removing::of(call.env, Path::new(&args.path))?;
     let worktree = Linked::until(Path::new(&args.path), by)?;
-    let removing = Removing::of(call.env, &worktree)?;
     let of = Repository::Containing(&args.path);
     let listed = call.herdr.worktrees(of, QUICK);
     let listed = listed.map_err(|error| timed_out(call.late(error)))?;
