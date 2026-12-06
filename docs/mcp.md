@@ -300,12 +300,19 @@ missing that you turned the server off.
   is refused rather than guessed. A path into a local Git checkout with no workspace open works
   too: Herdr opens a workspace for the checkout alongside the new worktree's. Other tools take
   only projects already open.
-- **A launch waits for the agent to come up**, usually a few seconds and at most 40. Herdr can
-  call an agent ready before it has drawn anything, on a busy machine above all, so the launch
-  also waits until the agent has drawn its screen and left it alone for two seconds . An
-  agent Herdr has called ready for ten seconds whose screen never settled that way is reported as
-  launched with the message unsent (`ready: true, sent: false`), and `next` says to read its
-  screen before sending. If its
+- **A launch waits for the agent to come up**, usually a few seconds and at most 40. Herdr calls
+  a starting agent idle and ready as a guess, before it can tell: while the agent has drawn nothing
+  yet, while the shell still shows the command, and while a launcher such as mise or a wrapper
+  script prints or asks something of its own. So the launch also waits until Herdr has more than
+  that guess (it found the agent's prompt on the screen, or the agent's Herdr integration reported
+  in) and the screen has stayed the same for two seconds since. An agent Herdr has called ready
+  for ten seconds without that is reported as launched with the message unsent (`ready: true,
+  sent: false`), nothing typed, and `next` says to read its screen before sending. That is also
+  the answer for an agent Herdr can only ever guess at: pi or Antigravity without their Herdr
+  integration (`herdr integration status`), and Codex set not to title its terminal, since the
+  title is where Herdr finds Codex idle. Herdr's rule for Codex takes any title, the shell's or a
+  launcher's too, so an idle read off the title counts only once Herdr has read the agent some
+  other way first: guessing, or working from the spinner Codex titles its start with. If its
   command exits instead, for example on a flag it does not know, the launch fails with
   `agent_start_failed` within a few seconds and the error carries what the pane printed.
 - **Git's own checks on a repository still apply**: one Git refuses, such as a checkout owned by
@@ -317,10 +324,18 @@ missing that you turned the server off.
   never answers an agent that is blocked on an approval or a question, and tells the calling
   agent to read the screen and ask you; `herdr_send` gives the agent its message once you have
   answered. Claude Code's and Codex's trust dialogs are caught this way. A dialog Herdr does not
-  recognize as one looks like a prompt to the server too.
-- **A send Herdr saw no turn start for** fails with `agent_prompt_stalled`, though the message
-  was typed and the agent may have taken it: Herdr can miss a short turn. The error says to read
-  the thread before sending again.
+  recognize gets the unsure answer above (`ready: true, sent: false`) when Herdr is left guessing
+  at it, as with Claude Code's question about imports from outside the folder; where Herdr still
+  reads the agent as idle, as it does from the terminal title Codex sets, such a dialog looks
+  like a prompt to the server too.
+- **A send Herdr saw no turn start for** is still a message sent when the turn shows elsewhere:
+  Herdr watches by looking every so often and can miss a turn that ends within a second. The
+  server then checks whether Herdr has since recorded a finished turn, and whether the agent's
+  own session file holds the message as one more thing the user said: the same session, read
+  before and after, or for a launch's first message, a session that had nothing to read before
+  the message was typed and holds nothing else the user said after. With neither, the send
+  fails with `agent_prompt_stalled`, though the message was typed and the agent may have taken
+  it; the error says to read the thread before sending again.
 - **A launch that fails partway** leaves what it opened (the worktree, the workspace) in place and
   names it in the error, branch, path and pane included (only the branch, when Herdr's answer to
   the worktree request never came); nothing is deleted for you, and `herdr_remove_worktree`
