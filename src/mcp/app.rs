@@ -1245,7 +1245,6 @@ fn bring_up(
                     Err(failure) if failure.code == "agent_working" => {
                         Ok((true, false, WORKS_UNSENT))
                     }
-                    // A dialog that came up after the app listed the agent at rest.
                     Err(failure) if failure.code == "agent_blocked" => {
                         Ok((false, false, after_launch(false, false)))
                     }

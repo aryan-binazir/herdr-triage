@@ -348,9 +348,6 @@ fn agent_api(
     }
 }
 
-/// The agent's own process, started with no options unless `started_as` says how, beside
-/// whatever else `foreground` lists. `at_shell` is the pane whose agent's command has ended:
-/// only its shell is left.
 fn process_info(agents: &[Value], params: &Value) -> Value {
     let found = agents.iter().find(|a| a["pane_id"] == params["pane_id"]);
     let cwd = found.map(|a| a.get("started_in").unwrap_or(&a["cwd"]));
@@ -372,7 +369,6 @@ fn process_info(agents: &[Value], params: &Value) -> Value {
     }})
 }
 
-/// With nothing staged on `screen`, the pane of an agent Herdr started shows what it drew.
 fn read_pane(agents: &[Value], screen: &str, params: &Value) -> Value {
     let started = agents
         .iter()

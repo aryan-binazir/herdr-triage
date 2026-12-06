@@ -4994,7 +4994,6 @@ mod tests {
             .iter()
             .map(|request| request["method"].as_str().unwrap().to_owned())
             .collect();
-        // However many looks the agent takes to come up, each is these three.
         let look = ["agent.get", "pane.process_info", "pane.read"];
         while asked.len() >= 11 && asked[5..8] == asked[8..11] {
             asked.drain(5..8);
