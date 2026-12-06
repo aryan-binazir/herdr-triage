@@ -17,6 +17,7 @@ mod fake_herdr;
 use std::fs::File;
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsFd;
+use std::os::unix::fs::FileTypeExt;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,18 +94,23 @@ fn run_picker() -> io::Result<()> {
     for signal in [SIGHUP, SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&hung_up))?;
     }
-    // crossterm reads keys from stdin, or from the controlling terminal when stdin is not one.
+    // crossterm reads keys from stdin, or from the controlling terminal when stdin is not one. A
+    // terminal that has hung up is no longer one to `isatty`, but is still a character device.
     let stdin = io::stdin();
     let controlling_terminal = if stdin.is_terminal() {
         None
     } else {
         File::open("/dev/tty").ok()
     };
-    let keys = if stdin.is_terminal() {
-        Some(stdin.as_fd())
-    } else {
-        controlling_terminal.as_ref().map(AsFd::as_fd)
-    };
+    let stdin_is_a_device = stdin
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|stdin| File::from(stdin).metadata())
+        .is_ok_and(|stdin| stdin.file_type().is_char_device());
+    let keys = controlling_terminal
+        .as_ref()
+        .map(AsFd::as_fd)
+        .or(stdin_is_a_device.then(|| stdin.as_fd()));
     let terminal_gone_unsignalled = || {
         let gone = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
         keys.is_some_and(|keys| {

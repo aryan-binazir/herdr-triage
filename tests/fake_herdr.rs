@@ -1740,6 +1740,12 @@ mod on_a_terminal {
 
     impl OnATerminal {
         fn open(herdr: &FakeHerdr) -> Self {
+            let mut on_a_terminal = Self::start(herdr, false);
+            on_a_terminal.shows("to search");
+            on_a_terminal
+        }
+
+        fn start(herdr: &FakeHerdr, hung_up_first: bool) -> Self {
             use nix::fcntl::OFlag;
             use std::os::unix::fs::OpenOptionsExt;
             use std::process::Stdio;
@@ -1762,6 +1768,10 @@ mod on_a_terminal {
                 ws_ypixel: 0,
             };
             rustix::termios::tcsetwinsize(&pane, size).unwrap();
+            let mut terminal = std::fs::File::from(std::os::fd::OwnedFd::from(terminal));
+            if hung_up_first {
+                terminal = std::fs::File::open("/dev/null").unwrap();
+            }
             let picker = herdr
                 .command(&["picker"])
                 .stdin(Stdio::from(pane.try_clone().unwrap()))
@@ -1769,10 +1779,7 @@ mod on_a_terminal {
                 .stderr(Stdio::from(pane))
                 .spawn()
                 .unwrap();
-            let terminal = std::fs::File::from(std::os::fd::OwnedFd::from(terminal));
-            let mut on_a_terminal = Self { picker, terminal };
-            on_a_terminal.shows("to search");
-            on_a_terminal
+            Self { picker, terminal }
         }
 
         fn typing(&mut self, keys: &[u8]) {
@@ -1790,9 +1797,11 @@ mod on_a_terminal {
             let mut drawn = Vec::new();
             while !String::from_utf8_lossy(&drawn).contains(text) {
                 let mut readable = [PollFd::new(&self.terminal, PollFlags::IN)];
-                assert!(
-                    poll(&mut readable, 10_000).unwrap() == 1
-                        && asked.elapsed() < std::time::Duration::from_secs(10),
+                let left = std::time::Duration::from_secs(10).saturating_sub(asked.elapsed());
+                let left = i32::try_from(left.as_millis()).unwrap();
+                assert_eq!(
+                    poll(&mut readable, left).unwrap(),
+                    1,
                     "the picker drew no {text} in ten seconds"
                 );
                 let mut bytes = [0; 4096];
@@ -1827,6 +1836,18 @@ mod on_a_terminal {
             let _ = self.picker.kill();
             let _ = self.picker.wait();
         }
+    }
+
+    #[test]
+    fn the_picker_leaves_a_terminal_gone_before_it_started() {
+        let herdr = FakeHerdr::start(vec![agent("p1", "idle", 1)]);
+        let mut on_a_terminal = OnATerminal::start(&herdr, true);
+
+        assert!(
+            on_a_terminal
+                .left("it started on a terminal gone")
+                .success()
+        );
     }
 
     #[test]
