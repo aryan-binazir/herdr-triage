@@ -694,89 +694,123 @@ pub(super) fn decode<T: for<'de> Deserialize<'de>>(arguments: Value) -> Result<T
         .map_err(|error| Failure::new("invalid_arguments", error.to_string()))
 }
 
-struct Project<'a> {
-    key: String,
-    name: String,
-    root: Option<String>,
-    workspaces: Vec<&'a Workspace>,
+/// A workspace as one backend lists it, with the words that backend's messages use for it.
+pub(super) trait Member {
+    const SPACE: &'static str;
+    const HERDR: &'static str;
+    const PATH: &'static str;
+    fn id(&self) -> &str;
+    fn label(&self) -> &str;
+    fn path(&self) -> Option<&str>;
+    fn linked(&self) -> bool;
 }
 
-impl<'a> Project<'a> {
-    /// Herdr refuses a linked worktree's workspace as a new worktree's source.
-    fn worktree_source(&self) -> Option<&'a Workspace> {
-        self.workspaces
-            .iter()
-            .find(|w| w.worktree.as_ref().is_none_or(|c| !c.is_linked_worktree))
-            .copied()
+impl Member for &Workspace {
+    const SPACE: &'static str = "workspace";
+    const HERDR: &'static str = "Herdr";
+    const PATH: &'static str = "a path";
+    fn id(&self) -> &str {
+        &self.workspace_id
     }
-
-    fn names(&self) -> Vec<&str> {
-        let named_for_a_branch =
-            |w: &Workspace| w.worktree.as_ref().is_some_and(|c| c.is_linked_worktree);
-        let labels = self.workspaces.iter().filter(|w| !named_for_a_branch(w));
-        let labels = labels.map(|w| w.label.as_str());
-        std::iter::once(self.name.as_str()).chain(labels).collect()
+    fn label(&self) -> &str {
+        &self.label
     }
-
-    fn holds(&self, workspace_id: Option<&str>) -> bool {
-        self.workspaces
-            .iter()
-            .any(|w| Some(w.workspace_id.as_str()) == workspace_id)
+    fn path(&self) -> Option<&str> {
+        self.worktree.as_ref().map(|c| c.checkout_path.as_str())
+    }
+    fn linked(&self) -> bool {
+        self.worktree.as_ref().is_some_and(|c| c.is_linked_worktree)
     }
 }
 
-fn projects(workspaces: &[Workspace]) -> Vec<Project<'_>> {
-    let mut projects: Vec<Project> = Vec::new();
-    for workspace in workspaces {
-        let (key, name, root) = match &workspace.worktree {
-            Some(c) => (&c.repo_key, &c.repo_name, Some(&c.repo_root)),
-            None => (&workspace.workspace_id, &workspace.label, None),
-        };
-        match projects.iter_mut().find(|project| &project.key == key) {
-            Some(project) => project.workspaces.push(workspace),
-            None => projects.push(Project {
-                key: key.clone(),
-                name: name.clone(),
-                root: root.cloned(),
-                workspaces: vec![workspace],
-            }),
+pub(super) struct Project<K, M> {
+    pub(super) key: K,
+    pub(super) name: String,
+    pub(super) root: Option<String>,
+    pub(super) members: Vec<M>,
+}
+
+impl<K, M: Member> Project<K, M> {
+    pub(super) fn new(key: K, name: String, root: Option<String>) -> Self {
+        let members = Vec::new();
+        Self {
+            key,
+            name,
+            root,
+            members,
         }
+    }
+
+    /// A linked worktree's workspace is named for its branch, not the project.
+    pub(super) fn names(&self) -> Vec<&str> {
+        let own = self.members.iter().filter(|m| !m.linked());
+        std::iter::once(self.name.as_str())
+            .chain(own.map(Member::label))
+            .collect()
+    }
+
+    pub(super) fn holds(&self, workspace_id: Option<&str>) -> bool {
+        self.members.iter().any(|m| Some(m.id()) == workspace_id)
+    }
+}
+
+/// Puts each member in the project `project_of` gives it, the first member naming the project.
+pub(super) fn grouped<K: PartialEq, M>(
+    members: impl IntoIterator<Item = M>,
+    project_of: impl Fn(&M) -> Project<K, M>,
+) -> Vec<Project<K, M>> {
+    let mut projects: Vec<Project<K, M>> = Vec::new();
+    for member in members {
+        let project = project_of(&member);
+        let known = projects.iter().position(|known| known.key == project.key);
+        let at = known.unwrap_or_else(|| {
+            projects.push(project);
+            projects.len() - 1
+        });
+        projects[at].members.push(member);
     }
     projects
 }
 
-fn find_project<'a>(
-    call: &mut Call,
-    workspaces: &'a [Workspace],
+fn projects(workspaces: &[Workspace]) -> Vec<Project<String, &Workspace>> {
+    grouped(workspaces, |workspace| {
+        let (key, name, root) = match &workspace.worktree {
+            Some(c) => (&c.repo_key, &c.repo_name, Some(&c.repo_root)),
+            None => (&workspace.workspace_id, &workspace.label, None),
+        };
+        Project::new(key.clone(), name.clone(), root.cloned())
+    })
+}
+
+/// What a query that is a path found: its repository's key, if any, and the project a launch
+/// may start there while no workspace has that repository open.
+pub(super) type AtPath<K, M> = Option<(Option<K>, Option<Project<K, M>>)>;
+
+/// Finds the project a workspace id, a path (`at_path`, `None` when the query is not one), or a
+/// name answers to.
+pub(super) fn lookup_project<K: PartialEq, M: Member>(
+    mut all: Vec<Project<K, M>>,
     query: &str,
     launching: bool,
-) -> Result<Project<'a>, Failure> {
-    let mut all = projects(workspaces);
+    at_path: impl FnOnce() -> Result<AtPath<K, M>, Failure>,
+) -> Result<Project<K, M>, Failure> {
     let known: Vec<String> = all.iter().map(|project| project.name.clone()).collect();
-    let by_id = all
-        .iter()
-        .position(|p| p.workspaces.iter().any(|w| w.workspace_id == query));
-    if let Some(at) = by_id {
+    if let Some(at) = all.iter().position(|project| project.holds(Some(query))) {
         return Ok(all.swap_remove(at));
     }
-    if Path::new(query).is_absolute() {
-        let found = call.herdr.worktrees(Repository::Containing(query), QUICK);
-        let found = found.map_err(|error| call.late(error))??;
+    if let Some((key, unopened)) = at_path()? {
         let open = all
             .iter()
-            .position(|project| Some(&project.key) == found.repo_key.as_ref());
-        return match (open, found.repo_key, found.repo_name, found.repo_root) {
-            (Some(at), ..) => Ok(all.swap_remove(at)),
-            (None, Some(key), Some(name), Some(root)) if launching => Ok(Project {
-                key,
-                name,
-                root: Some(root),
-                workspaces: Vec::new(),
-            }),
+            .position(|project| key.as_ref() == Some(&project.key));
+        return match (open, unopened) {
+            (Some(at), _) => Ok(all.swap_remove(at)),
+            (None, Some(unopened)) if launching => Ok(unopened),
             _ => Err(Failure::new(
                 "project_not_open",
                 format!(
-                    "`{query}` is in a repository with no workspace open in Herdr: open one first"
+                    "`{query}` is in a repository with no {} open in {}: open one first",
+                    M::SPACE,
+                    M::HERDR
                 ),
             )
             .with("projects", known)),
@@ -792,50 +826,74 @@ fn find_project<'a>(
         [at] => Ok(all.swap_remove(at)),
         [] => Err(Failure::new(
             "project_not_found",
-            format!("no open project `{query}`: pass a name from herdr_projects, a workspace id, or a path"),
+            format!(
+                "no open project `{query}`: pass a name from herdr_projects, a {} id, or {}",
+                M::SPACE,
+                M::PATH
+            ),
         )
         .with("projects", known)),
         _ => {
             let ids: Vec<&str> = named
                 .iter()
-                .flat_map(|&at| all[at].workspaces.iter().map(|w| w.workspace_id.as_str()))
+                .flat_map(|&at| all[at].members.iter().map(Member::id))
                 .collect();
             Err(Failure::new(
                 "project_ambiguous",
-                format!("more than one open project answers to `{query}`: pass a workspace id or a path"),
+                format!(
+                    "more than one open project answers to `{query}`: pass a {} id or a path",
+                    M::SPACE
+                ),
             )
             .with("workspace_ids", ids))
         }
     }
 }
 
+fn find_project<'a>(
+    call: &mut Call,
+    workspaces: &'a [Workspace],
+    query: &str,
+    launching: bool,
+) -> Result<Project<String, &'a Workspace>, Failure> {
+    lookup_project(projects(workspaces), query, launching, || {
+        if !Path::new(query).is_absolute() {
+            return Ok(None);
+        }
+        let found = call.herdr.worktrees(Repository::Containing(query), QUICK);
+        let found = found.map_err(|error| call.late(error))??;
+        let unopened = match (&found.repo_key, found.repo_name, found.repo_root) {
+            (Some(key), Some(name), Some(root)) => {
+                Some(Project::new(key.clone(), name, Some(root)))
+            }
+            _ => None,
+        };
+        Ok(Some((found.repo_key, unopened)))
+    })
+}
+
 pub(super) fn selection_json(selection: &Selection) -> Value {
     json!({"harness": selection.harness, "model": selection.model, "effort": selection.effort})
 }
 
-fn projects_tool(call: &mut Call, arguments: Value) -> Done {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Args {}
-    let Args {} = decode(arguments)?;
-    let config = call.config;
-    let workspaces = call.workspaces()?;
-    let threads = call.threads()?;
-    let listed: Vec<Value> = projects(&workspaces)
+/// `open` holds the workspace id of each open thread.
+pub(super) fn list_projects<K, M: Member>(
+    config: &Config,
+    projects: &[Project<K, M>],
+    open: &[Option<&str>],
+) -> Value {
+    let listed: Vec<Value> = projects
         .iter()
         .map(|project| {
-            let open = threads.items.iter().filter(|item| {
-                item.row.live() && project.holds(item.row.thread.workspace_id.as_deref())
-            });
             let workspaces: Vec<Value> = project
-                .workspaces
+                .members
                 .iter()
-                .map(|w| {
+                .map(|m| {
                     json!({
-                        "workspace_id": w.workspace_id,
-                        "label": w.label,
-                        "path": w.worktree.as_ref().map(|c| &c.checkout_path),
-                        "linked_worktree": w.worktree.as_ref().is_some_and(|c| c.is_linked_worktree),
+                        "workspace_id": m.id(),
+                        "label": m.label(),
+                        "path": m.path(),
+                        "linked_worktree": m.linked(),
                     })
                 })
                 .collect();
@@ -843,19 +901,31 @@ fn projects_tool(call: &mut Call, arguments: Value) -> Done {
                 "project": project.name,
                 "repo_root": project.root,
                 "workspaces": workspaces,
-                "open_threads": open.count(),
+                "open_threads": open.iter().filter(|&&id| project.holds(id)).count(),
                 "launches": selection_json(&config.select(&project.names(), None, None, None)),
             })
         })
         .collect();
-    Ok(json!({"projects": listed}))
+    json!({"projects": listed})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NoArgs {}
+
+fn projects_tool(call: &mut Call, arguments: Value) -> Done {
+    let NoArgs {} = decode(arguments)?;
+    let workspaces = call.workspaces()?;
+    let threads = call.threads()?;
+    let live = threads.items.iter().filter(|item| item.row.live());
+    let open: Vec<_> = live
+        .map(|item| item.row.thread.workspace_id.as_deref())
+        .collect();
+    Ok(list_projects(call.config, &projects(&workspaces), &open))
 }
 
 fn capabilities_tool(call: &mut Call, arguments: Value) -> Done {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Args {}
-    let Args {} = decode(arguments)?;
+    let NoArgs {} = decode(arguments)?;
     Ok(capabilities(call.config, call.env.config.as_ref()))
 }
 
@@ -1188,7 +1258,7 @@ fn at_shell(call: &mut Call, pane: &str, within: Duration) -> bool {
 fn open_worktree(
     call: &mut Call,
     config: &Config,
-    project: &Project,
+    project: &Project<String, &Workspace>,
     branch: &str,
     label: &str,
     base: Option<&str>,
@@ -1200,7 +1270,8 @@ fn open_worktree(
         "label": label,
         "focus": false,
     });
-    match project.worktree_source() {
+    // Herdr refuses a linked worktree's workspace as a new worktree's source.
+    match project.members.iter().find(|w| !w.linked()) {
         Some(source) => worktree["workspace_id"] = json!(source.workspace_id),
         None => worktree["cwd"] = json!(project.root),
     }

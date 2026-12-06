@@ -14,10 +14,11 @@ use super::Env;
 use super::checkout::{self, Linked, Removal};
 use super::config::Config;
 use super::ops::{
-    Awaited, Backend, Done, Failure, GONE, KEY_GAP, LIST_DEFAULT, LaunchArgs, NEVER_STOPPED,
-    NOT_MID_TURN, ReadArgs, RemoveArgs, Run, SENT, Tool, UNSURE_NEXT, WaitArgs, after_interrupt,
-    after_launch, after_wait, busy_agent, cancelled, capabilities, checked_now, decode,
-    for_its_action, in_use, interrupt_keys, moved_to_retire, one_line, out_of_time, own_thread,
+    Awaited, Backend, Done, Failure, GONE, KEY_GAP, LIST_DEFAULT, LaunchArgs, Member,
+    NEVER_STOPPED, NOT_MID_TURN, NoArgs, Project, ReadArgs, RemoveArgs, Run, SENT, Tool,
+    UNSURE_NEXT, WaitArgs, after_interrupt, after_launch, after_wait, busy_agent, cancelled,
+    capabilities, checked_now, decode, for_its_action, grouped, in_use, interrupt_keys,
+    list_projects, lookup_project, moved_to_retire, one_line, out_of_time, own_thread,
     own_worktree, removed, rfc3339, selection_json, slug, snooze_until, stopped_thread, suffix,
     tools_of, transcript_read, typeable, waited_for_several,
 };
@@ -962,137 +963,67 @@ fn checkout(folder: &Path, until: Option<Instant>) -> Option<Checkout> {
     })
 }
 
-struct Project<'l> {
-    key: PathBuf,
-    name: String,
-    root: Option<PathBuf>,
-    spaces: Vec<(&'l Space, Option<Checkout>)>,
-    named_at: Option<PathBuf>,
+impl Member for (&Space, Option<Checkout>) {
+    const SPACE: &'static str = "space";
+    const HERDR: &'static str = "the Herdr app";
+    const PATH: &'static str = "a path inside a Git checkout";
+    fn id(&self) -> &str {
+        &self.0.id
+    }
+    fn label(&self) -> &str {
+        &self.0.name
+    }
+    fn path(&self) -> Option<&str> {
+        self.0.folder.as_deref()
+    }
+    fn linked(&self) -> bool {
+        self.1.as_ref().is_some_and(|c| c.linked)
+    }
 }
 
-impl Project<'_> {
+type Repo<'l> = Project<PathBuf, (&'l Space, Option<Checkout>)>;
+
+impl Repo<'_> {
     fn of_repository(common: &Path) -> Self {
         let in_checkout = common.file_name().is_some_and(|name| name == ".git");
         let root = common.parent().filter(|_| in_checkout).unwrap_or(common);
         let name = root.file_name().unwrap_or_default().to_string_lossy();
         let bare = name.strip_suffix(".git").filter(|name| !name.is_empty());
-        Self {
-            key: common.to_owned(),
-            name: bare.unwrap_or(&name).to_owned(),
-            root: Some(root.to_owned()),
-            spaces: Vec::new(),
-            named_at: None,
-        }
+        let root = Some(root.to_string_lossy().into_owned());
+        Self::new(common.to_owned(), bare.unwrap_or(&name).to_owned(), root)
     }
 
     fn checkout(&self) -> Option<&Path> {
         let shown = |own: bool| {
-            let spaces = self.spaces.iter();
+            let spaces = self.members.iter();
             let mut on = spaces.filter(move |(_, c)| c.as_ref().is_some_and(|c| !own || !c.linked));
             on.find_map(|(space, _)| space.folder.as_deref())
         };
-        let folder = shown(true).or_else(|| shown(false)).map(Path::new);
-        folder.or(self.named_at.as_deref())
-    }
-
-    fn names(&self) -> Vec<&str> {
-        let own = |checkout: &Option<Checkout>| checkout.as_ref().is_none_or(|c| !c.linked);
-        let spaces = self.spaces.iter().filter(|(_, checkout)| own(checkout));
-        let spaces = spaces.map(|(space, _)| space.name.as_str());
-        std::iter::once(self.name.as_str()).chain(spaces).collect()
-    }
-
-    fn holds(&self, space: &Space) -> bool {
-        self.spaces.iter().any(|(held, _)| held.id == space.id)
+        shown(true).or_else(|| shown(false)).map(Path::new)
     }
 }
 
-fn projects(listing: &Listing) -> Vec<Project<'_>> {
-    let mut projects: Vec<Project> = Vec::new();
-    for space in &listing.spaces {
+fn projects(listing: &Listing) -> Vec<Repo<'_>> {
+    let spaces = listing.spaces.iter().map(|space| {
         let here = space.folder.as_deref().filter(|_| space.machine.is_none());
         let checkout = checkout(Path::new(here.unwrap_or_default()), listing.until);
-        let project = match &checkout {
-            Some(checkout) => Project::of_repository(&checkout.common),
-            None => Project {
-                key: PathBuf::from(&space.id),
-                name: space.name.clone(),
-                root: None,
-                spaces: Vec::new(),
-                named_at: None,
-            },
-        };
-        let known = projects.iter().position(|known| known.key == project.key);
-        let at = known.unwrap_or_else(|| {
-            projects.push(project);
-            projects.len() - 1
-        });
-        projects[at].spaces.push((space, checkout));
-    }
-    projects
+        (space, checkout)
+    });
+    grouped(spaces, |(space, checkout)| match checkout {
+        Some(checkout) => Project::of_repository(&checkout.common),
+        None => Project::new(PathBuf::from(&space.id), space.name.clone(), None),
+    })
 }
 
 fn find_project<'l>(
     listing: &'l Listing,
     query: &str,
     launching: bool,
-) -> Result<Project<'l>, Failure> {
-    let mut all = projects(listing);
-    let known: Vec<String> = all.iter().map(|project| project.name.clone()).collect();
-    let by_id = all
-        .iter()
-        .position(|project| project.spaces.iter().any(|(space, _)| space.id == query));
-    if let Some(at) = by_id {
-        return Ok(all.swap_remove(at));
-    }
-    if let Some(checkout) = checkout(Path::new(query), listing.until) {
-        let open = all.iter().position(|open| open.key == checkout.common);
-        return match open {
-            Some(at) => Ok(all.swap_remove(at)),
-            None if launching => Ok(Project {
-                named_at: Some(PathBuf::from(query)),
-                ..Project::of_repository(&checkout.common)
-            }),
-            None => Err(Failure::new(
-                "project_not_open",
-                format!(
-                    "`{query}` is in a repository with no space open in the Herdr app: open one \
-                     first"
-                ),
-            )
-            .with("projects", known)),
-        };
-    }
-    let named: Vec<usize> = (0..all.len())
-        .filter(|&at| {
-            let names = all[at].names();
-            names.iter().any(|name| name.eq_ignore_ascii_case(query))
-        })
-        .collect();
-    match named[..] {
-        [at] => Ok(all.swap_remove(at)),
-        [] => Err(Failure::new(
-            "project_not_found",
-            format!(
-                "no open project `{query}`: pass a name from herdr_projects, a space id, or a \
-                 path inside a Git checkout"
-            ),
-        )
-        .with("projects", known)),
-        _ => {
-            let ids: Vec<&str> = named
-                .iter()
-                .flat_map(|&at| all[at].spaces.iter().map(|(space, _)| space.id.as_str()))
-                .collect();
-            Err(Failure::new(
-                "project_ambiguous",
-                format!(
-                    "more than one open project answers to `{query}`: pass a space id or a path"
-                ),
-            )
-            .with("workspace_ids", ids))
-        }
-    }
+) -> Result<Repo<'l>, Failure> {
+    lookup_project(projects(listing), query, launching, || {
+        let key = checkout(Path::new(query), listing.until).map(|c| c.common);
+        Ok(key.map(|key| (Some(key.clone()), Some(Project::of_repository(&key)))))
+    })
 }
 
 pub fn tools() -> Vec<Tool> {
@@ -1187,40 +1118,14 @@ impl Verb {
     ];
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NoArgs {}
-
 fn projects_tool(call: &Call, arguments: Value) -> Done {
     let NoArgs {} = decode(arguments)?;
     let listing = call.listing()?;
-    let listed: Vec<Value> = projects(&listing)
-        .iter()
-        .map(|project| {
-            let spaces: Vec<Value> = project
-                .spaces
-                .iter()
-                .map(|(space, checkout)| {
-                    json!({
-                        "workspace_id": space.id,
-                        "label": space.name,
-                        "path": space.folder,
-                        "linked_worktree": checkout.as_ref().is_some_and(|c| c.linked),
-                    })
-                })
-                .collect();
-            let open = listing.agents().filter(|place| project.holds(place.space));
-            let launches = call.config.select(&project.names(), None, None, None);
-            json!({
-                "project": project.name,
-                "repo_root": project.root.as_deref().map(Path::to_string_lossy),
-                "workspaces": spaces,
-                "open_threads": open.count(),
-                "launches": selection_json(&launches),
-            })
-        })
+    let open: Vec<_> = listing
+        .agents()
+        .map(|place| Some(place.space.id.as_str()))
         .collect();
-    Ok(json!({"projects": listed}))
+    Ok(list_projects(call.config, &projects(&listing), &open))
 }
 
 fn capabilities_tool(call: &Call, arguments: Value) -> Done {
@@ -1232,7 +1137,7 @@ fn launch_project<'l>(
     call: &Call,
     listing: &'l Listing,
     named: Option<&str>,
-) -> Result<(Project<'l>, PathBuf), Failure> {
+) -> Result<(Repo<'l>, PathBuf), Failure> {
     let own = call.app.caller_terminal.as_deref();
     let own_space = own.and_then(|own| listing.space_of(own));
     let query = named
@@ -1244,7 +1149,7 @@ fn launch_project<'l>(
             )
         })?;
     let project = find_project(listing, query, true)?;
-    let far = project.spaces.iter().find_map(|(space, _)| {
+    let far = project.members.iter().find_map(|(space, _)| {
         let machine = space.machine.as_deref()?;
         Some(Failure::new(
             "remote_project",
@@ -1257,7 +1162,8 @@ fn launch_project<'l>(
     if let Some(far) = far {
         return Err(far);
     }
-    let Some(checkout) = project.checkout().map(Path::to_owned) else {
+    let unopened = project.members.is_empty().then(|| Path::new(query));
+    let Some(checkout) = project.checkout().or(unopened).map(Path::to_owned) else {
         return Err(Failure::new(
             "not_git_worktree",
             format!(
@@ -2285,7 +2191,10 @@ pub(super) fn threads_tool(call: &Call, arguments: Value) -> Done {
     };
     let mut read = Vec::new();
     for place in listing.agents() {
-        if project.as_ref().is_some_and(|p| !p.holds(place.space)) {
+        if project
+            .as_ref()
+            .is_some_and(|p| !p.holds(Some(&place.space.id)))
+        {
             continue;
         }
         match call.thread(place) {
@@ -6502,6 +6411,13 @@ done
             let unknown = rig.failure("herdr_threads", json!({"project": nowhere}));
             assert_eq!(unknown["code"], "project_not_found", "{nowhere}");
             assert_eq!(unknown["projects"], json!(["acme-api", "notes"]));
+            assert_eq!(
+                unknown["message"],
+                format!(
+                    "no open project `{nowhere}`: pass a name from herdr_projects, a space id, \
+                     or a path inside a Git checkout"
+                )
+            );
         }
 
         let other = rig.repo("other");
@@ -6512,6 +6428,13 @@ done
         assert!(
             said.ends_with("no space open in the Herdr app: open one first"),
             "{said}"
+        );
+        assert_eq!(
+            unopened["message"],
+            format!(
+                "`{}` is in a repository with no space open in the Herdr app: open one first",
+                other.display()
+            )
         );
     }
 
@@ -6527,6 +6450,10 @@ done
         let ambiguous = rig.failure("herdr_threads", json!({"project": "notes"}));
         assert_eq!(ambiguous["code"], "project_ambiguous");
         assert_eq!(ambiguous["workspace_ids"], json!(["sp1", "sp2"]));
+        assert_eq!(
+            ambiguous["message"],
+            "more than one open project answers to `notes`: pass a space id or a path"
+        );
         let listed = rig.ok("herdr_threads", json!({"project": "sp2"}));
         assert_eq!(listed["threads"][0]["thread"], "t2");
         assert_eq!(listed["threads"].as_array().unwrap().len(), 1);
