@@ -332,8 +332,8 @@ missing that you turned the server off.
   Herdr watches by looking every so often and can miss a turn that ends within a second. The
   server then checks whether Herdr has since recorded a finished turn, and whether the agent's
   own session file holds the message as one more thing the user said: the same session, read
-  before and after, or for a launch's first message, a session the new agent reported only after
-  the message was typed and that holds nothing else the user said. With neither, the send
+  before and after, or for a launch's first message, a session that had nothing to read before
+  the message was typed and holds nothing else the user said after. With neither, the send
   fails with `agent_prompt_stalled`, though the message was typed and the agent may have taken
   it; the error says to read the thread before sending again.
 - **A launch that fails partway** leaves what it opened (the worktree, the workspace) in place and

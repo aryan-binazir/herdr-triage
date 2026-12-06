@@ -1223,8 +1223,8 @@ impl Drop for Typing {
 /// is refused before it goes. The wait samples the agent's state, so it misses a turn that ends
 /// between two looks and calls the message stalled: a turn Herdr has since recorded as finished,
 /// or the message in the agent's own session, says it was taken: one more time than that session
-/// held before, or, for a launch's `first` message, as the only thing yet said in a session the
-/// new agent reported only after it was typed.
+/// held before, or, for a launch's `first` message, as the only thing yet said in a session that
+/// had nothing to read before it was typed.
 fn prompt(
     call: &mut Call,
     pane: &str,
@@ -1254,7 +1254,6 @@ fn prompt(
     let before = &status["agent"];
     let seq_before = before["state_change_seq"].as_u64();
     let said_before = user_said(call, before);
-    let unreported = first && before["agent_session"].is_null();
     let params = json!({
         "target": pane,
         "text": text,
@@ -1275,7 +1274,7 @@ fn prompt(
                 (Some((session, before)), Some((still, now))) => {
                     *session == still && ours(&now) > ours(before)
                 }
-                (None, Some((_, now))) => unreported && now == [one_line(text)],
+                (None, Some((_, now))) => first && now == [one_line(text)],
                 _ => false,
             };
             if same_terminal && (finished || said_more()) {

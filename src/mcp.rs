@@ -4220,7 +4220,7 @@ mod tests {
     }
 
     #[test]
-    fn a_launch_whose_agent_reports_its_session_only_after_typing_is_judged_by_that_session() {
+    fn a_launch_whose_session_had_nothing_to_read_before_typing_is_judged_by_what_it_holds_after() {
         let fresh: &[(&str, &str)] = &[("user", "go"), ("assistant", "Went.")];
         let resumed: &[(&str, &str)] = &[
             ("user", "go"),
@@ -4228,14 +4228,25 @@ mod tests {
             ("user", "go"),
             ("assistant", "Went again."),
         ];
-        for (said, sent) in [(fresh, true), (resumed, false)] {
+        let reports = |agent: &mut Value| {
+            agent["agent"] = json!("claude");
+            agent["agent_session"] = json!({"source": "herdr:claude", "agent": "claude",
+                                           "kind": "id", "value": SESSION});
+        };
+        for (said, reported_early, sent) in [
+            (fresh, false, true),
+            (fresh, true, true),
+            (resumed, false, false),
+        ] {
             let mut rig = stalling(vec![]);
+            if reported_early {
+                rig.fake.on("agent.start", move |agents| {
+                    reports(agents.last_mut().unwrap());
+                });
+            }
             let claude = rig.server.env.transcripts.claude.clone();
             rig.fake.on("agent.prompt", move |agents| {
-                let agent = agents.last_mut().unwrap();
-                agent["agent"] = json!("claude");
-                agent["agent_session"] = json!({"source": "herdr:claude", "agent": "claude",
-                                               "kind": "id", "value": SESSION});
+                reports(agents.last_mut().unwrap());
                 claude_said_in(&claude, SESSION, said);
             });
             let asked = json!({"project": "acme-api", "title": "Quick turn", "message": "go"});
