@@ -179,7 +179,8 @@ Every thread row, here and in the tools, carries two fields to compare between p
   when the plugin runs in that Herdr session, and by up to a poll when it does not.
 
 With `--app` the rows are the app's: a thread's id is its terminal, `turn` stands in for
-`state_change_seq`, and `--mine` goes by `HC_TERMINAL_ID`, which the app sets in its terminals.
+`state_change_seq`, `changed_at` is core's time for the agent's last status change, and
+`--mine` goes by `HC_TERMINAL_ID`, which the app sets in its terminals.
 The socket path, pane id and state directory above are the plugin's and play no part; a closed
 app is `herdr_unavailable` just the same.
 
@@ -292,17 +293,26 @@ missing that you turned the server off.
   starts over, and a repeated `undo` could take back a newer change. A snooze can still close an
   agent's pane, as below, and the thread stays in the list to reopen. Asked for `settle`,
   `forget` or `undo`, `herdr_organize` changes nothing and names `herdr_retire`.
+- **Arguments are checked before anything is done.** A call is refused with
+  `invalid_arguments` when it passes an argument the tool does not list, leaves out a required
+  one, gives one the wrong type (null included: leave an argument out instead), or passes one
+  that belongs to another action: `until` and `minutes` are `snooze`'s, which takes exactly one
+  of them, and `title` is `rename`'s.
 - **Triage follows the [triage rules](plugin.md#triage-rules)**, with one difference: the caller names the state it wants, so
   settling a settled thread changes nothing where the picker's key would unsettle it. Settling or
-  snoozing can close an agent's pane; settling a working or blocked agent is refused and snoozing
+  snoozing closes an agent's pane only when the agent can be reopened later, which takes a session
+  Herdr reported for it: an agent with no session keeps its pane open, running, and only moves in
+  the list. Settling a working or blocked agent is refused and snoozing
   one leaves its pane open, so an agent cannot close the pane it is running in. Reopening leaves
   focus alone: it starts a tab in the background only when neither another reopen's tab nor the
   thread itself is already back. `undo` takes back the last change whoever made it, yours included.
   A snooze taken in the picker on the pane the caller runs in never closes that pane through
   these calls; a sidebar they could not update does not fail them, and the plugin's hooks report
   it.
-- **Settling a thread launched into a worktree leaves its workspace open** on a blank tab, because
-  its pane was the only one there. `herdr_remove_worktree` closes the workspace and removes the
+- **Settling a thread launched into a worktree leaves its workspace open.** When the agent can
+  be reopened, its pane closes, and if that was the last pane there the workspace is left on a
+  blank tab; when it has no session, or other panes are open beside it, no blank tab appears.
+  Either way `herdr_remove_worktree` closes the workspace and removes the
   worktree; nothing does it unasked.
 - **Removing a worktree** takes its `path`, as `herdr_launch` answers it and `herdr_projects`
   lists it, and asks Herdr to remove it, which closes its workspace and deletes its folder. The
@@ -322,7 +332,8 @@ missing that you turned the server off.
   or rebase merge leaves them unmerged. `force: true` removes it despite those reasons, ending
   the agents and deleting the files, and the tools tell agents to pass it only when you ask;
   the three refusals before them stand even then. The threads that ran there stay in the
-  triage list, closed.
+  triage list, closed, when their agents can be reopened; one with no session leaves the list
+  with its pane.
 - **Reading** returns the terminal's recent rows, not a transcript; an agent showing a full-screen
   dialog is read as it shows now. That stays the default, because approval and question dialogs,
   an agent that failed to start and an agent with no session show only there.
@@ -357,7 +368,10 @@ missing that you turned the server off.
   server's has no transcript here.
 - **Waiting** holds for 30 seconds by default (50 at most) and then says the agent is still
   working. An agent stopped at a prompt Herdr does not recognize as one also reads as working, so
-  the answer tells the caller to read the thread.
+  the answer tells the caller to read the thread. A wait on a thread whose pane is closed is
+  refused with `thread_closed`, and the refusal points the caller at `herdr_organize`'s
+  `reopen`. A wait takes exactly one of `thread` and `threads`: neither, or both, is
+  `invalid_arguments`.
 - **Waiting on several threads** takes `threads` (up to 20 ids) in place of `thread` and returns
   when the first of them stops, or at the timeout. The answer lists every one at rest by then
   under `stopped`, each as a wait on it alone would answer and with its own `next` (a blocked one
@@ -369,7 +383,8 @@ missing that you turned the server off.
   times a second, once however many threads are named.
 - **A wait or a launch holds up nothing else**: the other calls are answered in the order they
   were sent while it runs, and its own answer comes when it is done. Launches run one at a
-  time. A client that cancels a call (`notifications/cancelled`, as on Esc) ends a wait within
+  time within one server process; two servers, each started by its own client, can launch at
+  the same moment. A client that cancels a call (`notifications/cancelled`, as on Esc) ends a wait within
   a second and gets no answer to it. A wait caught looking its thread up finishes that first,
   since the lookup also lands the triage changes that were due: with Herdr slow to answer that
   takes a few seconds more. Anything else it cancels is finished rather than left half done,
@@ -431,7 +446,8 @@ the plugin's state directory even here. What changes:
 
 - A thread's id is its terminal (`t7`).
 - `herdr_launch` makes the worktree itself, under the app's `worktrees.directory`, and opens it
-  as a new space named by `label` (left out: the branch). A new branch starts from `base`, or
+  as a new space named by `label` (left out: the branch you passed, or for a branch made from
+  the title, its name without the random suffix). A new branch starts from `base`, or
   from `worktree.base`, or with neither from where the repository's own checkout is, whichever
   of its checkouts the app has open. It then waits up to 40 seconds for the
   agent to come up and types the first message, as `herdr_send` would. An agent that comes up
@@ -442,8 +458,8 @@ the plugin's state directory even here. What changes:
   thread it made (`agent_prompt_stalled` when the first message was being typed, which may have
   gone in). A client started outside a Herdr terminal
   has to pass `project`, and a space on another machine takes no launch.
-- `herdr_organize` has no `reopen` and its `rename` names the tab; `herdr_retire` has `settle`
-  alone, with no `forget` or `undo`, and always takes a `thread`. Settling there puts a tab away
+- Both triage tools require `thread`. `herdr_organize` has no `reopen` and its `rename` names
+  the tab; `herdr_retire` has `settle` alone, with no `forget` or `undo`. Settling there puts a tab away
   with its agent still running and closes nothing, so neither tool is marked destructive, and
   `herdr_retire` is marked safe to repeat. As in
   the plugin, settling a working or blocked agent and marking one unread are refused, and an
@@ -467,7 +483,9 @@ the plugin's state directory even here. What changes:
   takes core's word (`hc get`) for whether the agent is mid-turn and when it has stopped; its
   answer carries the state core gave.
 - Thread rows carry `turn` (the agent's turn count) in place of `state_change_seq`; compare it
-  and `changed_at` between calls.
+  and `changed_at` between calls. Here `changed_at` is core's own time for the agent's last
+  status change (`status_ms` in `hc get`, to the second, null when core gives none), not the
+  time triage saw a counter move.
 - `herdr_read` with `source: "transcript"` reads Claude Code and Codex only, and only on this
   machine. The app reports no session, so the server finds it as the list does: Claude Code's
   from the `sessions/<pid>.json` its process writes, taken only when the entry also carries

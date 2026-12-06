@@ -1740,6 +1740,10 @@ mod tests {
             let answered = rig.tool(name, arguments);
             answered.map_err(|content| content["error"].clone())
         });
+        refuses_what_its_schemas_forbid(&listed["result"]["tools"], &mut |name, arguments| {
+            let answered = rig.tool(name, arguments);
+            answered.map_err(|content| content["error"].clone())
+        });
         assert!(rig.worktrees().is_empty());
     }
 
@@ -1779,8 +1783,10 @@ mod tests {
                 "herdr_retire" if required_only.get("thread").is_none() => {
                     (Some("thread_not_found"), Some("invalid_arguments"))
                 }
-                "herdr_send" | "herdr_read" | "herdr_interrupt" | "herdr_organize"
-                | "herdr_retire" => (Some("thread_not_found"), Some("thread_not_found")),
+                "herdr_organize" => (Some("invalid_arguments"), Some("thread_not_found")),
+                "herdr_send" | "herdr_read" | "herdr_interrupt" | "herdr_retire" => {
+                    (Some("thread_not_found"), Some("thread_not_found"))
+                }
                 "herdr_remove_worktree" => {
                     (Some("not_linked_worktree"), Some("not_linked_worktree"))
                 }
@@ -1835,6 +1841,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What serde alone would take: null for a field left out, a map for an enum's name, a
+    /// number under its minimum.
+    pub(in crate::mcp) fn refuses_what_its_schemas_forbid(
+        listed: &Value,
+        call: &mut dyn FnMut(&str, Value) -> Result<Value, Value>,
+    ) {
+        for tool in listed.as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            let mut refused = |arguments: Value, why: &str| {
+                let error = call(name, arguments.clone()).unwrap_err();
+                assert_eq!(error["code"], "invalid_arguments", "{name} {arguments}");
+                let said = error["message"].as_str().unwrap();
+                assert!(said.contains(why), "{name} {arguments}: {said}");
+            };
+            for (property, described) in tool["inputSchema"]["properties"].as_object().unwrap() {
+                let named = described["enum"].get(0).and_then(Value::as_str);
+                for wrong in [Value::Null, json!({named.unwrap_or("x"): null})] {
+                    refused(
+                        json!({property: wrong}),
+                        &format!("`{property}`: invalid type"),
+                    );
+                }
+                if let Some(minimum) = described["minimum"].as_i64() {
+                    let below = json!({"action": "snooze", "thread": "x", property: minimum - 1});
+                    let below = match name {
+                        "herdr_organize" => below,
+                        _ => json!({"thread": "x", property: minimum - 1}),
+                    };
+                    refused(below, "");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_argument_meant_for_another_action_is_refused_and_changes_nothing() {
+        let mut rig = rig(vec![resumable("w1:p1", "idle", 3)], None);
+        for (action, with, value, takes) in [
+            ("rename", "minutes", json!(5), "snooze"),
+            ("pin", "until", json!("2099-01-01T00:00:00Z"), "snooze"),
+            ("snooze", "title", json!("later"), "rename"),
+            ("pin", "title", json!("pinned"), "rename"),
+        ] {
+            let mut arguments = json!({"action": action, "thread": "w1:p1", "minutes": 5});
+            if action != "snooze" {
+                arguments.as_object_mut().unwrap().remove("minutes");
+            }
+            arguments[with] = value;
+            let error = rig.failure("herdr_organize", arguments.clone());
+            assert_eq!(error["code"], "invalid_arguments", "{arguments}");
+            let said = error["message"].as_str().unwrap();
+            assert!(said.contains(&format!("`{with}`")), "{said}");
+            assert!(said.contains(takes), "{said}");
+        }
+        let thread = &rig.threads()[0];
+        assert_eq!(
+            [&thread["pinned"], &thread["parked"], &thread["title"]],
+            [&json!(false), &Value::Null, &json!("Untitled thread")],
+            "{thread}"
+        );
     }
 
     #[test]
@@ -3855,15 +3923,15 @@ mod tests {
             "herdr_organize",
             json!({"action": "pin", "thread": "w1:p1"}),
         );
-        for thread in [json!("w1:p1"), Value::Null] {
+        for (thread, why) in [
+            (json!("w1:p1"), "undo takes only `action`"),
+            (Value::Null, "`thread`: invalid type"),
+        ] {
             let on_a_thread = json!({"action": "undo", "thread": thread});
             let error = rig.failure("herdr_retire", on_a_thread);
             assert_eq!(error["code"], "invalid_arguments", "{thread}");
             let said = error["message"].as_str().unwrap();
-            assert!(
-                said.contains("undo takes only `action`"),
-                "{thread}: {said}"
-            );
+            assert!(said.contains(why), "{thread}: {said}");
         }
         let undone = rig.ok("herdr_retire", json!({"action": "undo"}));
         assert_eq!(undone["thread"]["pinned"], false);
