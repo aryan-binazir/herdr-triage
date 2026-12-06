@@ -2691,6 +2691,16 @@ mod tests {
         assert_eq!(aside.len(), 2, "the first one set aside is kept");
         let told = again["request_ids_forgotten"].as_str().unwrap();
         assert!(told.contains(aside[1].to_str().unwrap()), "{told}");
+        let at = NOW + 24 * 60 * 60;
+        for nth in 1..=10 {
+            let earlier = dir
+                .path()
+                .join(format!("launches.unparsed-{at}-{nth}.json"));
+            fs::write(earlier, "").unwrap();
+        }
+        fs::write(dir.path().join("launches.json"), "[]").unwrap();
+        let eleventh = launch_r1(&launches, nth(3)).unwrap().to_string();
+        assert!(eleventh.contains(&format!("{at}-11.json")), "{eleventh}");
 
         clock.store(NOW + 2 * 24 * 60 * 60 + 1, Ordering::Relaxed);
         let later = launch_r1(&launches, nth(4));
@@ -2714,6 +2724,27 @@ mod tests {
         assert_eq!(set_aside(dir.path()).len(), 2);
         let retried = launch_r1(&launches, |_| Ok(json!({"launch": 2})));
         assert_eq!(retried, Ok(first));
+    }
+
+    #[test]
+    fn a_record_of_launches_whose_directory_cannot_be_listed_refuses_the_launch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let launches = ledger_at(dir.path(), &clock);
+        fs::write(dir.path().join("launches.json"), "{not json").unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        if fs::read_dir(dir.path()).is_ok() {
+            return;
+        }
+
+        let refused = launch_r1(&launches, |_| panic!("launched")).unwrap_err();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(refused.code, "state_unavailable");
+        let listing = format!("can't list {}", dir.path().display());
+        assert!(refused.message.contains(&listing), "{}", refused.message);
+        assert_eq!(set_aside(dir.path()), Vec::<PathBuf>::new());
     }
 
     #[test]

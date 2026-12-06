@@ -1675,7 +1675,6 @@ fn two_server_processes_sending_together_to_one_agent_do_not_both_type() {
     // Each server's first call makes or opens the triage store, which is not what is timed here.
     one.tool("herdr_threads", &json!({}));
     other.tool("herdr_threads", &json!({}));
-    herdr.take("agent.view.set");
     herdr.hold("agent.get");
     let message = |message: &str| json!({"thread": "w1:p1", "message": message});
     one.ask("herdr_send", &message("first"));
@@ -1692,6 +1691,7 @@ fn two_server_processes_sending_together_to_one_agent_do_not_both_type() {
         matches!(prompt.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
         "the first asked about the agent without holding its prompt"
     );
+    herdr.take("agent.view.set");
     other.ask("herdr_send", &message("second"));
     // Time for the second to get as far as the first, without counting on it: the first is
     // not kept waiting past what it allows Herdr for an answer.

@@ -136,11 +136,11 @@ things carry over from one server process to the next:
 
 The reconnecting server has to be started with the same `HERDR_SOCKET_PATH` and state directory
 as the one before it: the triage database, and with it who launched what, goes by the socket
-path as it is written. A remembered launch belongs to the Herdr at that socket, by the
-directory the socket is in once links in its path are followed. A server started with `--app`
-goes by the app instead: its remembered launches belong to the app whose settings file it
-reads (`$HERDR_APP_HOME/settings.json`, or `~/.config/herdr-app/settings.json`), again by the
-directory that file is in, so starting it with a `HERDR_APP_HOME` that is another directory
+path as it is written. A remembered launch belongs to the Herdr at that socket: the socket's
+own name, in the directory it is in once links in that directory's path are followed. A server
+started with `--app` goes by the app instead: its remembered launches belong to the app whose
+settings file it reads (`$HERDR_APP_HOME/settings.json`, or `~/.config/herdr-app/settings.json`),
+told apart the same way, so starting it with a `HERDR_APP_HOME` that is another directory
 makes a retry a new launch, and `HERDR_SOCKET_PATH` changes nothing there. Who launched what
 is written on the app's own terminals. The id works the same in both.
 

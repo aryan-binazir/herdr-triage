@@ -96,9 +96,10 @@ impl Ledger {
     fn telling_what_was_forgotten(&self, answer: Result<Value, Failure>) -> Result<Value, Failure> {
         let now = (self.now)();
         let set_aside_at = |path: &PathBuf| {
-            let name = path.file_name()?.to_str()?;
-            let (at, _) = name.strip_prefix(SET_ASIDE)?.split_once('-')?;
-            at.parse().ok().filter(|at: &i64| now - at <= KEPT_SECS)
+            let name = path.file_name()?.to_str()?.strip_suffix(".json")?;
+            let (at, nth) = name.strip_prefix(SET_ASIDE)?.split_once('-')?;
+            let (at, nth): (i64, u64) = (at.parse().ok()?, nth.parse().ok()?);
+            (now - at <= KEPT_SECS).then_some((at, nth))
         };
         let latest = fs::read_dir(&self.dir)
             .into_iter()
@@ -208,6 +209,8 @@ impl Ledger {
 
     fn change<T>(&self, change: impl FnOnce(&mut Entries) -> T) -> io::Result<T> {
         fs::create_dir_all(&self.dir).map_err(naming("make", &self.dir))?;
+        // What was set aside is found by listing, so a launch is not let through unlisted.
+        fs::read_dir(&self.dir).map_err(naming("list", &self.dir))?;
         let lock = Held(self.open("launches.lock")?);
         let locked = lock.0.lock();
         locked.map_err(naming("lock", &self.dir.join("launches.lock")))?;
