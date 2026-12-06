@@ -13,7 +13,7 @@ ratatui = "0.29"
 crossterm = { version = "0.28", features = ["use-dev-tty"] }
 rustix = { version = "0.38", features = ["event", "termios"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 toml = "0.8"
 toml_edit = "0.22"

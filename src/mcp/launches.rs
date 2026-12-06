@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::de::{Deserializer, MapAccess, Visitor};
+use serde::de::{self, DeserializeOwned, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use super::ops::Failure;
@@ -26,38 +27,77 @@ pub struct Ledger {
     now: Box<dyn Fn() -> i64 + Send + Sync>,
 }
 
-#[derive(Serialize, Deserialize)]
+/// What this version does not know, kept as the text it was read as, which no reading of it
+/// here can change or refuse.
+type Unknown = BTreeMap<String, Box<RawValue>>;
+
+#[derive(Serialize)]
 struct Entry {
     arguments: String,
     at: i64,
     branch: Option<String>,
     result: Option<Kept>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     forgotten: Option<String>,
     #[serde(flatten)]
-    unknown: Map<String, Value>,
+    unknown: Unknown,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Kept {
     Launched(Value),
-    Failed {
-        code: String,
-        message: String,
-        detail: Map<String, Value>,
-        #[serde(flatten)]
-        unknown: Map<String, Value>,
-    },
+    Failed(KeptFailure),
 }
 
-/// What this version does not know is written back as it was read: a newer server may share the
-/// directory.
+#[derive(Serialize)]
+struct KeptFailure {
+    code: String,
+    message: String,
+    detail: Map<String, Value>,
+    #[serde(flatten)]
+    unknown: Unknown,
+}
+
+/// A newer server may share the directory, so what it wrote is written back as it was read.
 #[derive(Default, Serialize)]
 struct Record {
     #[serde(flatten)]
-    unknown: Map<String, Value>,
+    unknown: Unknown,
     #[serde(flatten)]
     entries: BTreeMap<String, Entry>,
+}
+
+/// A field that is absent reads as `null` does.
+fn known<T: DeserializeOwned, E: de::Error>(fields: &mut Unknown, name: &str) -> Result<T, E> {
+    let written = fields.remove(name);
+    let read = serde_json::from_str(written.as_deref().map_or("null", RawValue::get));
+    read.map_err(|error| E::custom(format!("{name}: {error}")))
+}
+
+impl<'de> Deserialize<'de> for Entry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut fields = Unknown::deserialize(deserializer)?;
+        Ok(Self {
+            arguments: known(&mut fields, "arguments")?,
+            at: known(&mut fields, "at")?,
+            branch: known(&mut fields, "branch")?,
+            result: known(&mut fields, "result")?,
+            forgotten: known(&mut fields, "forgotten")?,
+            unknown: fields,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for KeptFailure {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut fields = Unknown::deserialize(deserializer)?;
+        Ok(Self {
+            code: known(&mut fields, "code")?,
+            message: known(&mut fields, "message")?,
+            detail: known(&mut fields, "detail")?,
+            unknown: fields,
+        })
+    }
 }
 
 impl<'de> Deserialize<'de> for Record {
@@ -167,6 +207,7 @@ impl Ledger {
         let claimed = self.claim_noting(key, arguments, within, unheard, &mut set_aside);
         let forgotten = set_aside.as_deref().map(says_set_aside);
         match claimed {
+            Ok(Claim::Answered(answer)) if tells(&answer) => Ok(Claim::Answered(answer)),
             Ok(Claim::Answered(answer)) => Ok(Claim::Answered(told_of(forgotten, answer))),
             Ok(first) => Ok(first),
             Err(failure) => Err(match forgotten {
@@ -214,17 +255,20 @@ impl Ledger {
                     return Ok(Some(Claim::Answered(told_of(forgotten, Err(told)))));
                 }
                 let forgotten = match set_aside.clone() {
-                    None => self.set_aside_lately()?,
+                    None => self.set_aside_lately().inspect_err(|_| {
+                        let _ = fs::remove_file(self.running(&key));
+                    })?,
                     by_this_call => by_this_call,
                 };
                 let forgotten = forgotten.as_deref().map(says_set_aside);
+                let unknown = record.entries.remove(&key).map(|begun| begun.unknown);
                 let entry = Entry {
                     arguments: arguments.clone(),
                     at: now,
                     branch: None,
                     result: None,
                     forgotten: forgotten.clone(),
-                    unknown: Map::new(),
+                    unknown: unknown.unwrap_or_default(),
                 };
                 record.entries.insert(key.clone(), entry);
                 Ok(Some(Claim::First(Launching {
@@ -365,7 +409,7 @@ impl Launching<'_> {
                 branch: None,
                 result: None,
                 forgotten: self.forgotten.borrow().clone(),
-                unknown: Map::new(),
+                unknown: Unknown::new(),
             })
     }
 
@@ -399,6 +443,13 @@ impl Launching<'_> {
     }
 }
 
+fn tells(answer: &Result<Value, Failure>) -> bool {
+    match answer {
+        Ok(launched) => launched.get(FORGOTTEN).is_some(),
+        Err(failure) => failure.detail.contains_key(FORGOTTEN),
+    }
+}
+
 fn says_set_aside(set_aside: &Path) -> String {
     format!(
         "the record of earlier launches could not be read as one and was set aside as {} less \
@@ -429,27 +480,22 @@ impl Kept {
     fn of(result: &Result<Value, Failure>) -> Self {
         match result.clone() {
             Ok(launched) => Self::Launched(launched),
-            Err(failure) => Self::Failed {
+            Err(failure) => Self::Failed(KeptFailure {
                 code: failure.code,
                 message: failure.message,
                 detail: failure.detail,
-                unknown: Map::new(),
-            },
+                unknown: Unknown::new(),
+            }),
         }
     }
 
     fn answer(&self) -> Result<Value, Failure> {
         match self {
             Self::Launched(launched) => Ok(launched.clone()),
-            Self::Failed {
-                code,
-                message,
-                detail,
-                unknown: _,
-            } => Err(Failure {
-                code: code.clone(),
-                message: message.clone(),
-                detail: detail.clone(),
+            Self::Failed(failed) => Err(Failure {
+                code: failed.code.clone(),
+                message: failed.message.clone(),
+                detail: failed.detail.clone(),
             }),
         }
     }

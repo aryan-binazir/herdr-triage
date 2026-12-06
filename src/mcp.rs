@@ -2745,11 +2745,23 @@ mod tests {
         let clock = Arc::new(AtomicI64::new(NOW));
         let launches = ledger_at(dir.path(), &clock);
         fs::write(dir.path().join("launches.json"), "{not json").unwrap();
-        if !unlistable(dir.path()) {
+        let held = fs::File::create(dir.path().join("launches.lock")).unwrap();
+        held.lock().unwrap();
+        let (cannot_list, first) = thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                launch_r1(&launches, |asking| {
+                    asking("fix-1")?;
+                    Ok(json!({"launch": 1}))
+                })
+            });
+            thread::sleep(Duration::from_millis(50));
+            let cannot_list = unlistable(dir.path());
+            held.unlock().unwrap();
+            (cannot_list, waiting.join().unwrap())
+        });
+        if !cannot_list {
             return;
         }
-
-        let first = launch_r1(&launches, |_| Ok(json!({"launch": 1})));
         let retried = launch_r1(&launches, |_| panic!("launched again"));
         listable(dir.path());
         let first = first.unwrap();
@@ -2788,6 +2800,9 @@ mod tests {
         let listing = format!("can't list {}", dir.path().display());
         assert!(refused.message.contains(&listing), "{}", refused.message);
         assert_eq!(fs::read(dir.path().join("launches.json")).unwrap(), kept);
+        let left = fs::read_dir(dir.path()).unwrap();
+        let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left.len(), 2, "the record and its lock: {left:?}");
     }
 
     #[test]
@@ -2845,11 +2860,12 @@ mod tests {
         assert_eq!(launch_r1(&launches, |_| failed.clone()), failed);
         let mut record: Value = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
         let entry = record.as_object_mut().unwrap().values_mut().next().unwrap();
-        entry["newer_entry_field"] = json!({"opaque": [1, 2, 3]});
-        entry["result"]["Failed"]["newer_failure_field"] = json!("kept");
-        record["newer_top_level_field"] = json!({"version": 2});
-        let newer = record.clone();
-        fs::write(&kept, record.to_string()).unwrap();
+        entry["newer_entry_field"] = json!({"opaque": [1, 2, "1e400"]});
+        entry["result"]["Failed"]["newer_failure_field"] = json!("18446744073709551617");
+        record["newer_top_level_field"] = json!({"version": "1e400"});
+        let newer = record.to_string().replace("\"1e400\"", "1e400");
+        let newer = newer.replace("\"18446744073709551617\"", "18446744073709551617");
+        fs::write(&kept, &newer).unwrap();
 
         let unheard = AtomicBool::new(false);
         let another = launch_once(
@@ -2860,12 +2876,39 @@ mod tests {
             |_, _| Ok(json!({"launch": 2})),
         );
         assert_eq!(another, Ok(json!({"launch": 2})));
-        let mut rewritten: Value = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
-        let written = rewritten.as_object_mut().unwrap();
-        assert_eq!(written.len(), 3, "{written:?}");
-        written.retain(|_, entry| entry["result"]["Launched"].is_null());
-        assert_eq!(rewritten, newer);
+        let rewritten = fs::read_to_string(&kept).unwrap();
+        for written in [
+            r#""newer_entry_field":{"opaque":[1,2,1e400]}"#,
+            r#""newer_failure_field":18446744073709551617"#,
+            r#""newer_top_level_field":{"version":1e400}"#,
+            r#"{"launch":2}"#,
+        ] {
+            assert!(rewritten.contains(written), "{written} in {rewritten}");
+        }
         assert_eq!(launch_r1(&launches, |_| panic!("launched again")), failed);
+        assert_eq!(set_aside(dir.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_launch_begun_again_keeps_what_a_newer_server_wrote_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let kept = dir.path().join("launches.json");
+        let died = panic::catch_unwind(AssertUnwindSafe(|| {
+            launch_r1(&ledger_at(dir.path(), &clock), |_| {
+                let begun = fs::read_to_string(&kept).unwrap();
+                let newer = begun.replacen("{\"arguments\"", "{\"newer\":1e400,\"arguments\"", 1);
+                assert_ne!(newer, begun);
+                fs::write(&kept, newer).unwrap();
+                panic!("the server died here")
+            })
+        }));
+        assert!(died.is_err());
+
+        let again = launch_r1(&ledger_at(dir.path(), &clock), |_| Ok(json!({"launch": 2})));
+        assert_eq!(again, Ok(json!({"launch": 2})));
+        let rewritten = fs::read_to_string(&kept).unwrap();
+        assert!(rewritten.contains("\"newer\":1e400"), "{rewritten}");
         assert_eq!(set_aside(dir.path()), Vec::<PathBuf>::new());
     }
 
