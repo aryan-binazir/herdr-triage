@@ -1755,7 +1755,6 @@ pub(super) fn own_thread() -> Failure {
 
 const NOT_MID_TURN: &str = "It is not mid-turn as far as Herdr can tell, so no key was pressed.";
 
-/// The thread `herdr_interrupt` names.
 pub(super) fn interrupt_target(arguments: Value) -> Result<String, Failure> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]

@@ -3985,7 +3985,7 @@ mod tests {
     }
 
     #[test]
-    fn an_interrupt_answers_in_one_shape_whether_or_not_it_pressed_a_key() {
+    fn an_interrupt_answer_keeps_its_key_order_whether_or_not_it_pressed_a_key() {
         let tail = |answer: &Value| {
             let keys: Vec<String> = answer.as_object().unwrap().keys().cloned().collect();
             keys[keys.len() - 3..].to_vec()
