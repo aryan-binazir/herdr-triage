@@ -424,7 +424,7 @@ missing that you turned the server off.
     by (`removal_timeout`).
   - A pane moved to another workspace is left where it is.
 
-  A removal stopped partway has kept the folder but may have closed panes already. The error
+  A removal stopped partway may have closed panes already. The error
   names them in `closed_panes` and says whether the folder is still there, and the workspace
   stays open on whatever is left; if its last pane was closed, open the worktree in Herdr again
   before retrying. A worktree Git would refuse whatever its files, one that is locked or holds
@@ -450,8 +450,9 @@ missing that you turned the server off.
     it. Calls to this tool guard each other instead, with the same error and nothing closed,
     across every server on the machine. Herdr's own operations are not covered: one started
     through Herdr on the same worktree meanwhile (`herdr worktree remove`, or the app's own
-    menu) runs alongside, and whichever reaches the folder second fails, usually as
-    `not_linked_worktree` once the folder is gone.
+    menu) runs alongside: neither waits for the other, and either can close panes or delete
+    the folder while the other is still checking. This call stops at its next look once the
+    folder or the workspace is gone (`not_linked_worktree` or `workspace_not_open`).
 
   Deleting through Git also means Herdr sends no `worktree.removed` event for it. `force: true`
   is unchanged: it asks Herdr to remove the worktree in one step, which closes the workspace

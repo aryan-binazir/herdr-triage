@@ -2086,6 +2086,38 @@ fn a_working_agent_whose_pane_opens_while_its_worktree_is_being_removed_keeps_pa
 }
 
 #[test]
+fn a_working_agent_whose_pane_opens_as_another_pane_is_being_closed_keeps_pane_and_folder() {
+    let idle = ["w5:p1", "w5:p2"].map(|pane| in_fix_workspace(pane, "idle"));
+    let herdr = FakeHerdr::start(idle.into());
+    let (repo, tree) = linked_worktree(&herdr);
+    let head = git(&repo, &["rev-parse", "fix"]);
+    // Asked about the pane it is about to close, after the look that cleared that close.
+    let mut late = Some(in_fix_workspace("w5:p3", "working"));
+    herdr.on("pane.get", move |agents| agents.extend(late.take()));
+
+    let mut client = Client::start(&herdr, "one");
+    let refused = client.tool("herdr_remove_worktree", &json!({"path": tree}));
+
+    let error = &refused["error"];
+    assert_eq!(error["code"], "agent_working", "{refused}");
+    assert_eq!(error["closed_panes"], json!(["w5:p1"]), "{refused}");
+    let said = error["message"].as_str().unwrap();
+    assert!(said.starts_with("The worktree was not removed."), "{said}");
+    assert!(
+        said.ends_with("The folder is still there; these panes of its workspace `w5` were closed first: `w5:p1`."),
+        "{said}"
+    );
+    assert!(tree.is_dir(), "the folder was deleted");
+    assert_eq!(git(&repo, &["rev-parse", "fix"]), head);
+    assert_eq!(herdr.take("pane.close"), [json!({"pane_id": "w5:p1"})]);
+    assert!(herdr.take("worktree.remove").is_empty());
+    let open: Vec<Value> = (herdr.agents.lock().unwrap().iter())
+        .map(|pane| pane["pane_id"].clone())
+        .collect();
+    assert_eq!(open, ["w5:p2", "w5:p3"]);
+}
+
+#[test]
 fn a_second_server_removing_the_same_worktree_meanwhile_is_refused_and_closes_nothing() {
     let herdr = FakeHerdr::start(vec![in_fix_workspace("w5:p1", "idle")]);
     let (_, tree) = linked_worktree(&herdr);

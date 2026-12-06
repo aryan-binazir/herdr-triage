@@ -5456,23 +5456,23 @@ mod tests {
         assert!(rig.fake.take("worktree.remove").is_empty());
     }
 
-    #[test]
-    fn what_changes_while_a_worktree_is_being_removed_is_seen_before_the_next_step() {
-        let idle = || vec![in_workspace("w5", "w5:p1", "idle")];
-        let staged = |change: fn(&mut Vec<Value>, &Path)| {
-            let rig = rig(idle(), Some("w1:p1"));
-            let (_, tree) = linked_worktree(&rig);
-            let (folder, mut looks) = (tree.clone(), 0);
-            rig.fake.on("session.snapshot", move |agents| {
-                looks += 1;
-                // The second look clears the first pane for closing; the third follows its close.
-                if looks == 2 {
-                    change(agents, &folder);
-                }
-            });
-            (rig, tree)
-        };
+    /// A worktree whose workspace has one idle pane, and `change` made in Herdr or in the folder
+    /// once the second look has cleared that pane for closing: the third look follows its close.
+    fn staged(change: fn(&mut Vec<Value>, &Path)) -> (Rig, PathBuf) {
+        let rig = rig(vec![in_workspace("w5", "w5:p1", "idle")], Some("w1:p1"));
+        let (_, tree) = linked_worktree(&rig);
+        let (folder, mut looks) = (tree.clone(), 0);
+        rig.fake.on("session.snapshot", move |agents| {
+            looks += 1;
+            if looks == 2 {
+                change(agents, &folder);
+            }
+        });
+        (rig, tree)
+    }
 
+    #[test]
+    fn what_changes_in_herdr_while_a_worktree_is_being_removed_is_seen_before_the_next_step() {
         let (mut rig, tree) = staged(|agents, _| agents[0]["agent_status"] = json!("working"));
         let prompted = rig.failure("herdr_remove_worktree", json!({"path": tree}));
         assert_eq!(
@@ -5505,7 +5505,10 @@ mod tests {
         assert!(said.ends_with(closed), "{said}");
         assert_eq!(came["closed_panes"], json!(["w5:p1"]));
         assert!(tree.is_dir());
+    }
 
+    #[test]
+    fn what_changes_in_the_folder_while_a_worktree_is_being_removed_stops_it_before_git_deletes() {
         let (mut rig, tree) = staged(|_, _| {});
         let written_after_the_last_look = tree.join("notes.txt");
         rig.fake.on("session.snapshot", move |agents| {
@@ -5518,6 +5521,26 @@ mod tests {
         assert_eq!(dirty["reasons"], json!(["worktree_dirty"]));
         assert_eq!(dirty["closed_panes"], json!(["w5:p1"]));
         assert!(tree.join("notes.txt").is_file());
+
+        let (mut rig, tree) = staged(|_, _| {});
+        let marked = tree.join("marked.txt");
+        fs::write(&marked, "first").unwrap();
+        git(&tree, &["add", "marked.txt"]);
+        commit(&tree, "marked");
+        git(&tree, &["branch", "--quiet", "kept", "fix"]);
+        rig.fake.on("session.snapshot", move |agents| {
+            if agents.iter().all(|pane| pane["workspace_id"] != "w5") && marked.exists() {
+                let at = marked.parent().unwrap();
+                git(at, &["update-index", "--assume-unchanged", "marked.txt"]);
+                fs::write(&marked, "changed in the last look").unwrap();
+            }
+        });
+        let hidden = rig.failure("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(
+            hidden["code"], "worktree_dirty",
+            "a change Git's own check passes over"
+        );
+        assert!(tree.join("marked.txt").is_file());
 
         let (mut rig, tree) = staged(|_, tree| {
             let aside = tree.with_extension("aside");

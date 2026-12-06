@@ -2212,8 +2212,8 @@ fn on_worktree(
             let Ok(own) = call.ask("pane.get", &json!({"pane_id": pane}), QUICK) else {
                 return Err(Failure::new(
                     "herdr_unavailable",
-                    "Herdr did not say where you are running, so nothing was removed: the \
-                     worktree could have been your own.",
+                    "Herdr did not say where you are running, so the worktree was not removed: \
+                     it could have been your own.",
                 ));
             };
             Some(own)
@@ -2356,6 +2356,7 @@ fn remove_what_was_checked(
     // that clears it until it is closed.
     let mut held: Option<(String, Typing)> = None;
     loop {
+        in_time()?;
         let (now, at_risk) = checked_now(worktree)?;
         let seen = on_worktree(call, &now, id, false, at_risk)?;
         if first.is_none() && !seen.open {
@@ -2378,8 +2379,16 @@ fn remove_what_was_checked(
             return Err(unremovable);
         }
         let Some(next) = seen.panes.first() else {
+            // Whatever came while Herdr was asked: Git checks for loose files again as it
+            // deletes, and for nothing else.
+            let (now, at_risk) = checked_now(worktree)?;
+            if let Some(refusal) = checkout::refusal(at_risk) {
+                return Err(refusal);
+            }
+            if let Some(unremovable) = now.unremovable() {
+                return Err(unremovable);
+            }
             in_time()?;
-            // Git checks for loose files again as it deletes, and for nothing else.
             now.remove(false).map_err(|kept| match kept.code.as_str() {
                 "worktree_dirty" => {
                     let dirty = Failure::new(
