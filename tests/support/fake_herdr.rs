@@ -341,6 +341,15 @@ fn agent_api(
                 "cwd": found.map(|a| a["cwd"].clone()),
             }})
         }
+        "agent.explain" => {
+            let found = agents.iter().find(|a| a["pane_id"] == params["target"]);
+            let guess = found
+                .filter(|a| a["guessed_idle"] == true)
+                .map(|_| "default_known_agent_idle_fallback");
+            json!({"type": "agent_explain", "explain": {
+                "state": found.map(|a| a["agent_status"].clone()), "fallback_reason": guess,
+            }})
+        }
         "pane.process_info" => process_info(agents, params),
         "agent.wait" => json!({"type": "wait_matched"}),
         "agent.read" | "pane.read" => read_pane(agents, &screen.lock().unwrap(), params),

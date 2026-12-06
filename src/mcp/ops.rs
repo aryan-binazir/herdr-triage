@@ -16,9 +16,9 @@ use super::checkout::{self, Linked};
 use super::config::{Config, HARNESSES, Selection};
 use crate::herdr::{self, Herdr, Reach, Refused, Repository, Workspace};
 use crate::picker::Item;
-use crate::session::{Outcome, Session, shell_command};
-use crate::transcript::{self, Transcript};
-use crate::triage::{Action, Display, Park, Status, Want};
+use crate::session::{Outcome, Session};
+use crate::transcript::{self, Message, Transcript};
+use crate::triage::{Action, Display, Park, SessionRef, Status, Want};
 
 /// Inside the five minutes docs/mcp.md tells Codex to allow (it allows 60 by default).
 pub const LAUNCH_BUDGET: Duration = Duration::from_secs(240);
@@ -1020,28 +1020,22 @@ pub(super) const SENT: &str = "herdr_wait for the turn to end, then herdr_read. 
                     same instant would end first.";
 
 /// Herdr's `agent.start` answers before the agent is up, and refuses a pane whose shell has not
-/// reached its first prompt yet. Herdr calls an agent ready about 3s after it sees the agent's
-/// process, whatever the screen shows by then, and blocked only once a dialog has painted.
+/// reached its first prompt yet. Herdr calls an agent idle and ready about 3s after it sees the
+/// agent's process, whatever the screen shows by then, and blocked only once a dialog has painted.
 fn start_agent(call: &mut Call, start: &Value, deadline: Instant) -> Result<Up, Failure> {
     let pane_id = start["pane_id"].as_str().unwrap_or_default();
     let pane = json!({"target": pane_id});
     let by = (Instant::now() + START_TIMEOUT).min(deadline);
     let left = |by: Instant| QUICK.min(by.saturating_duration_since(Instant::now()));
-    let words = [&start["kind"]]
-        .into_iter()
-        .chain(start["args"].as_array().into_iter().flatten());
-    let words: Vec<String> = words.filter_map(Value::as_str).map(str::to_owned).collect();
-    let command = shell_command(&words);
-    let before = loop {
-        let before = pane_text(call, pane_id, "visible", left(by)).unwrap_or_default();
+    loop {
         match call.request("agent.start", start, QUICK)? {
-            Ok(_) => break before,
+            Ok(_) => break,
             Err(refused) if refused.code == "agent_pane_busy" && Instant::now() < by => {
                 thread::sleep(POLL);
             }
             Err(refused) => return Err(refused.into()),
         }
-    };
+    }
     let ended = || {
         Failure::new(
             "agent_start_failed",
@@ -1049,7 +1043,7 @@ fn start_agent(call: &mut Call, start: &Value, deadline: Instant) -> Result<Up, 
         )
     };
     let started = Instant::now();
-    let (mut seen, mut screen, mut changed, mut drawn) = (false, None, started, false);
+    let (mut seen, mut screen, mut at_prompt_since) = (false, None, None);
     let mut ready_since = None;
     loop {
         let mut found = match call.request("agent.get", &pane, QUICK)? {
@@ -1068,15 +1062,15 @@ fn start_agent(call: &mut Call, start: &Value, deadline: Instant) -> Result<Up, 
         if at_shell(call, pane_id, left(by)) && (seen || started.elapsed() >= ENDED_UNSEEN_AFTER) {
             return Err(ended());
         }
-        if let Some(shows) = pane_text(call, pane_id, "visible", left(by)) {
-            drawn = drew(&before, &shows, &command);
-            if screen.as_ref() != Some(&shows) {
-                (screen, changed) = (Some(shows), Instant::now());
-            }
-        }
+        // Codex names its terminal, which Herdr reads as idle, just before its dialog paints.
+        let shows = pane_text(call, pane_id, "visible", left(by));
+        let same = shows.is_some() && shows == screen;
+        screen = shows;
+        let at_prompt = same && at_its_prompt(call, pane_id, left(by));
+        at_prompt_since = at_prompt.then(|| at_prompt_since.unwrap_or_else(Instant::now));
         let ready = agent["interactive_ready"] == true;
         ready_since = ready.then(|| ready_since.unwrap_or_else(Instant::now));
-        if ready && drawn && changed.elapsed() >= SCREEN_STILL_FOR {
+        if ready && at_prompt_since.is_some_and(|since| since.elapsed() >= SCREEN_STILL_FOR) {
             return Ok(Up::Ready);
         }
         if ready_since.is_some_and(|since| since.elapsed() >= UNSURE_AFTER) {
@@ -1092,13 +1086,13 @@ fn start_agent(call: &mut Call, start: &Value, deadline: Instant) -> Result<Up, 
     }
 }
 
-/// Herdr types the agent's command into the pane: the shell shows it once ahead of its prompt
-/// and once after it.
-fn drew(before: &str, screen: &str, command: &str) -> bool {
-    let added = screen.strip_prefix(before.trim_end()).unwrap_or(screen);
-    let lines = added.lines().map(str::trim);
-    let agents = lines.filter(|line| !line.is_empty() && !line.ends_with(command));
-    agents.count() >= 2
+/// Herdr falls back to calling a known agent idle while it cannot tell: the agent is still
+/// starting, its launcher is printing or asking something, or it shows a dialog Herdr has no rule
+/// for. Only an idle Herdr found on the agent's screen, or had from the agent, is a prompt.
+fn at_its_prompt(call: &mut Call, pane: &str, within: Duration) -> bool {
+    let asked = call.ask("agent.explain", &json!({"target": pane}), within);
+    let explain = asked.unwrap_or_default()["explain"].take();
+    explain["state"] == "idle" && explain.get("fallback_reason") == Some(&Value::Null)
 }
 
 fn at_shell(call: &mut Call, pane: &str, within: Duration) -> bool {
@@ -1212,7 +1206,9 @@ impl Drop for Typing {
 }
 
 /// Herdr's `agent.prompt` wait counts a turn already running, so a message to an agent mid-turn
-/// is refused before it goes.
+/// is refused before it goes. The wait samples the agent's state, so it misses a turn that ends
+/// between two looks and calls the message stalled: a turn Herdr has since recorded as finished,
+/// or the message in the agent's own session, says it was taken.
 fn prompt(call: &mut Call, pane: &str, text: &str, deadline: Instant) -> Result<(), Failure> {
     let another_senders_turn = QUICK + Duration::from_millis(TURN_START_MS) + MARGIN;
     let until = deadline.min(Instant::now() + another_senders_turn);
@@ -1233,6 +1229,8 @@ fn prompt(call: &mut Call, pane: &str, text: &str, deadline: Instant) -> Result<
     if let Some((code, why)) = busy {
         return Err(Failure::new(code, why));
     }
+    let seq_before = status["agent"]["state_change_seq"].as_u64();
+    let said_before = said(call, &status["agent"], text);
     let params = json!({
         "target": pane,
         "text": text,
@@ -1240,7 +1238,36 @@ fn prompt(call: &mut Call, pane: &str, text: &str, deadline: Instant) -> Result<
     });
     let within = (Duration::from_millis(TURN_START_MS) + MARGIN)
         .min(deadline.saturating_duration_since(Instant::now()));
-    call.ask("agent.prompt", &params, within).map(drop)
+    match call.ask("agent.prompt", &params, within) {
+        Err(stalled) if stalled.code == "agent_prompt_stalled" => {
+            let now = call.ask("agent.get", &json!({"target": pane}), QUICK);
+            let agent = now.unwrap_or_default()["agent"].take();
+            let finished =
+                seq_before.is_some_and(|seq| agent["completion_seq"].as_u64() > Some(seq));
+            if finished || said(call, &agent, text) > said_before {
+                Ok(())
+            } else {
+                Err(stalled)
+            }
+        }
+        asked => asked.map(drop),
+    }
+}
+
+/// How often the agent's own session holds `text` as something the user said.
+fn said(call: &Call, agent: &Value, text: &str) -> usize {
+    let session = &agent["agent_session"];
+    let (Some(name), Ok(reported)) = (agent["agent"].as_str(), SessionRef::deserialize(session))
+    else {
+        return 0;
+    };
+    if session["agent"] != name {
+        return 0;
+    }
+    let read = transcript::read(&call.env.transcripts, name, Some(&reported), usize::MAX);
+    let messages = read.map(|read| read.messages).unwrap_or_default();
+    let ours = |said: &&Message| said.role == "user" && one_line(&said.text) == one_line(text);
+    messages.iter().filter(ours).count()
 }
 
 pub(super) fn slug(text: &str, max: usize) -> String {
