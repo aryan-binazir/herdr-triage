@@ -18,9 +18,9 @@ use super::ops::{
     NOT_MID_TURN, NoArgs, Project, ReadArgs, RemoveArgs, Run, SENT, ThreadsArgs, Tool, UNSURE_NEXT,
     WaitArgs, after_interrupt, after_launch, after_wait, busy_agent, cancelled, capabilities,
     checked_now, decode, for_its_action, grouped, in_use, interrupt_keys, list_projects,
-    lookup_project, moved_to_retire, one_line, out_of_time, own_thread, own_worktree, removed,
-    rfc3339, selection_json, slug, snooze_until, stopped_thread, suffix, tools_of, transcript_read,
-    typeable, waited_for_several,
+    lookup_project, moved_to_retire, one_line, out_of_time, own_thread, own_worktree,
+    project_required, removed, rfc3339, selection_json, snooze_until, stopped_thread, suffix,
+    tools_of, transcript_read, typeable, waited_for_several,
 };
 use crate::herdr::compact_screen;
 use crate::transcript::{self, Roots, Unavailable};
@@ -1141,12 +1141,7 @@ fn launch_project<'l>(
     let own_space = own.and_then(|own| listing.space_of(own));
     let query = named
         .or(own_space.map(|space| space.id.as_str()))
-        .ok_or_else(|| {
-            Failure::new(
-                "project_required",
-                "pass `project`: herdr_projects lists the open ones",
-            )
-        })?;
+        .ok_or_else(project_required)?;
     let project = find_project(listing, query, true)?;
     let far = project.members.iter().find_map(|(space, _)| {
         let machine = space.machine.as_deref()?;
@@ -1178,31 +1173,16 @@ fn launch_project<'l>(
 fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done {
     call.deadline = Some(Instant::now() + budget);
     let call = &*call;
-    let message = args
-        .message
-        .as_deref()
-        .filter(|text| !text.trim().is_empty());
+    let message = args.message();
     let listing = call.listing()?;
     let found = launch_project(call, &listing, args.project.as_deref());
     // Git cut off at the deadline looks like a folder that is no repository.
     call.left(GIT_PATIENCE)?;
     let (project, checkout) = found?;
     let config = call.config;
-    let selection = config.select(
-        &project.names(),
-        args.harness.as_deref(),
-        args.model.as_deref(),
-        args.effort.as_deref(),
-    );
+    let (selection, flags, unsuffixed, name) = args.plan(config, &project.names())?;
     let mut command = vec![selection.harness.clone()];
-    command.extend(
-        selection
-            .argv()
-            .map_err(|error| Failure::new("invalid_arguments", error))?,
-    );
-    let unsuffixed = format!("{}{}", config.worktree.branch_prefix, slug(&args.title, 40));
-    let named = args.label.as_deref().or(args.branch.as_deref());
-    let name = one_line(named.unwrap_or(&unsuffixed));
+    command.extend(flags);
     let branch = match &args.branch {
         Some(branch) => branch.clone(),
         None => format!("{unsuffixed}-{}", suffix()?),
