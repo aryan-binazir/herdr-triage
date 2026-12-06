@@ -453,8 +453,6 @@ pub fn tools() -> Vec<Tool> {
     })
 }
 
-/// What sets the TUI's tools apart from the desktop app's: the handler each runs, the words
-/// that name its backend, and a `herdr_retire` of its own. The rest of the listing is shared.
 pub(super) struct Backend {
     pub thread: &'static str,
     pub projects: (&'static str, Run),
