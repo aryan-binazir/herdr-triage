@@ -2336,7 +2336,10 @@ fn on_worktree(
 
 /// The checkout as Git has it now, refused once it is no longer the one the removal began with,
 /// and the reasons an unforced removal leaves it alone.
-fn checked_now(began_with: &Linked, by: Instant) -> Result<(Linked, Vec<Failure>), Failure> {
+pub(super) fn checked_now(
+    began_with: &Linked,
+    by: Instant,
+) -> Result<(Linked, Vec<Failure>), Failure> {
     let now = Linked::until(&began_with.path, Some(by))?;
     if !began_with.is(&now) {
         return Err(Failure::new(
@@ -2351,7 +2354,7 @@ fn checked_now(began_with: &Linked, by: Instant) -> Result<(Linked, Vec<Failure>
     Ok((now, at_risk))
 }
 
-fn in_use(what: &str) -> Failure {
+pub(super) fn in_use(what: &str) -> Failure {
     Failure::new(
         "worktree_in_use",
         format!(

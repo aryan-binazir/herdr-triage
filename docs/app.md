@@ -96,6 +96,17 @@ the app:
   `ksh`, `fish`) that is running no command. With any other shell, or when core names no
   foreground program, the launch fails only when the agent has not come up in 40 seconds
   (`launch_failed`). Both carry what the terminal shows.
+- **Removing a worktree over MCP** without `force` closes its spaces terminal by terminal:
+  before each one, the server looks at the app, core and Git again, then core ends that
+  terminal and the app drops its pane, tab and space after it. A terminal that came in
+  meanwhile is left running and the worktree kept (`worktree_in_use`); a busy agent, new
+  files, a pane the app is parking, and a program an ended terminal started that is still
+  running stop it there too, and a pane from another machine stops it before it ends any. What remains: an agent prompted in the instant before it is ended
+  is ended mid-turn, programs it started that core ends with it go too, one that moves onto
+  the folder after the last look is left there, a terminal that opens in the folder
+  after the server's last look and before Git deletes it is left on a folder that is gone,
+  and a space with only a mod's pane keeps its worktree. [docs/mcp.md](mcp.md#herdr-app---app)
+  has the detail.
 - **The list keeps it true.** Waking a snooze on time, putting a finished snoozed agent away
   again and reading an unread you came back to are the mod's doing,
   every five seconds while a layout with the list is open. Whenever the MCP server lists

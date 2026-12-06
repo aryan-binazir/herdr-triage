@@ -1337,6 +1337,15 @@ fn the_app_threads_feed_fails_loudly_with_nothing_on_stdout_when_it_cannot_answe
         "a typo leaves the user's settings alone"
     );
 
+    let listed = std::fs::read_to_string(app.path().join("ls.json")).unwrap();
+    std::fs::write(app.path().join("ls.json"), r#"{"recent": []}"#).unwrap();
+    let said = failed(&["--json", "--app"]);
+    assert!(
+        said.contains("herdr_unavailable: `herdr-app ls` answered something else"),
+        "a list with no spaces is not an empty one: {said}"
+    );
+    std::fs::write(app.path().join("ls.json"), listed).unwrap();
+
     std::fs::write(app.path().join("down"), "").unwrap();
     let said = failed(&["--json", "--app"]);
     assert!(
@@ -1977,7 +1986,7 @@ fn the_app_server_places_terminals_for_a_removal_without_telling_core_who_asks()
     ]);
     let says = |asked: &str, reply: Value| std::fs::write(at.join(asked), reply.to_string());
     let terminals = json!([{"terminal": "t1", "status": "idle", "sub_agents": []},
-                           {"terminal": "t2", "sub_agents": []}]);
+                           {"terminal": "t2", "status": null, "sub_agents": []}]);
     let tabs = json!([{"id": "tb1", "terminals": terminals}]);
     let spaces = json!([{"id": "sp1", "folder": repo, "machine": null, "tabs": tabs}]);
     says("herdr-app.ls", json!({"spaces": spaces})).unwrap();
@@ -2021,13 +2030,14 @@ fn the_app_server_places_terminals_for_a_removal_without_telling_core_who_asks()
         .lines()
         .filter(|ran| ran.starts_with("hc get "))
         .collect();
+    let each_terminal_then_the_caller = [
+        "hc get t1 --json from nobody",
+        "hc get t2 --json from nobody",
+        "hc get t1 --json from nobody",
+    ];
     assert_eq!(
         placing,
-        [
-            "hc get t1 --json from nobody",
-            "hc get t2 --json from nobody",
-            "hc get t1 --json from nobody",
-        ],
+        [each_terminal_then_the_caller, each_terminal_then_the_caller].concat(),
         "a terminal's news counts as seen once the terminal that started it looks at it"
     );
 }

@@ -633,8 +633,12 @@ and a client outside the app's terminals owns its threads across restarts only w
   when the app then refuses, the labels that still hold what the settle wrote are written back
   and the error says so; one changed since is left as it is and named. If writing them back
   fails, the server reads the thread again and the error names each label that stands as the
-  settle wrote it. Every label not as it was is listed under `not_restored`; when the thread
-  cannot be read either, the error says the labels may stand as written.
+  settle wrote it. Every label not as it was is listed under `not_restored`. When the thread
+  cannot be read back after the refusal, nothing is written back, since `hc label` would
+  overwrite whatever another writer has set since: `not_restored` then names every label the
+  settle changed, which may stand as it wrote them or as changed since. A restore that can be
+  read back still has a moment between that read and its write in which another writer's
+  change is overwritten.
 - A settle or snooze that would put a tab away first asks core, in one listing of its terminals
   (`hc --json`), whether another terminal in that tab is at a dialog, whatever the app's list
   shows. Without that listing, or without a state core has for an agent in the tab, a tab with
@@ -648,13 +652,26 @@ and a client outside the app's terminals owns its threads across restarts only w
   which the app shows as blocked, refuses a send, settle or mark-unread and holds a
   neighbour's tab out of a settle, as blocked does.
 - A reply from `hc` or `herdr-app` that is not what was asked for is an error, never an answer:
-  output that is not JSON, a `hc get` that is not the terminal asked about, a `hc read` with no
-  text or no word on whether it is complete, a `hc wait` that gives no reason core's wait gives, an app
+  output that is not JSON, a `herdr-app ls` without its `spaces`, each with its `folder`,
+  `machine` and `tabs` and each of those with its `terminals`, each with its `status` (null
+  or not), or with a terminal core could not have named, or one space id twice, a `hc get`
+  that is not the terminal asked about or has no labels, or, for an interrupt or before a
+  terminal is ended, no state or one core does not give, a `hc read` with no text or no word on
+  whether it is complete, a `hc wait` that does not name the terminal, gives no reason core's
+  wait gives or does not say whether it ended (only a timeout or a message has not), a
+  `hc interrupt` that does not say what came of the key or names a key other than Escape
+  (the error says it may have been pressed),
+  a `hc kill` that does not show the terminal ended, an app
   command that makes nothing and does not answer `{"ok": true}`, one that makes something and
-  answers with nothing or an empty object
-  (`herdr_unavailable`), or a refusal the app prints while exiting 0 (`app_refused`). When core
-  types a message and its answer cannot be read, the error is `agent_prompt_stalled`: read the
-  thread before sending again.
+  answers with nothing or an empty object, or a `space.new` that does not name a space, tab
+  and terminal (here) the app did not list before, with its shell started in the folder
+  asked for (`herdr_unavailable`), or a refusal the app prints while exiting
+  0 (`app_refused`). A launch's new terminal is marked as the caller's only once core shows it
+  labelled with that space and tab. When core types a message and its answer cannot be read
+  or lacks the turn it went in on, its status or whether it started, the error is
+  `agent_prompt_stalled`: read the thread before
+  sending again. `hc label` is judged by its exit and the error core prints, as its output is
+  not read.
 - `herdr_wait` answers by its own timeout and at most two seconds past it: core's wait is cut
   off when the time is up, and the app then has what is left of those two seconds to say what
   state the thread is in. Past that the wait fails with
@@ -683,9 +700,36 @@ and a client outside the app's terminals owns its threads across restarts only w
   and an agent on another machine are `transcript_unavailable`; a thread whose pane the list
   closed is not listed here at all.
 - `herdr_remove_worktree` removes the worktree itself, with `git worktree remove`, since the app
-  has no call for it, then closes every space open on that folder or one inside it. So a
+  has no call for it, and closes every space open on that folder or one inside it. So a
   worktree no space shows is removed too, such as one a launch left when its space would not
-  open. A space whose folder is elsewhere counts as on it while one of its terminals is in
+  open. Without `force`, it closes those spaces by their terminals: the app has no close that
+  spares what it was not shown, and closes a space along with its last terminal. It works one
+  terminal at a time, each after a fresh look at the app and core, then Git: a terminal that
+  look shows on the worktree and the first did not (new, or moved there) keeps the worktree
+  (`worktree_in_use`); an agent working or blocked there, a child of one included, files
+  modified or untracked, commits no other branch holds, or a checkout Git now says is another
+  stop the removal as they would have at the start. Otherwise the next terminal in a pane of
+  a space it closes is asked about once more (`hc get`, which must give core's state and the
+  space and tab the app put it in: the app clears those while it parks a terminal out of its
+  pane, and without them the worktree is kept) and ended (`hc kill`), and the
+  app drops its pane, and the tab and space that leaves empty. Nothing is ended unless every
+  pane in those spaces is on this machine (`herdr_unavailable`). A terminal one it ended had
+  started (core's `parent`, through those seen under it before it was ended, as core leaves
+  an ended terminal out) that is still running on the worktree once the app has had its
+  time, or at any later look, keeps the worktree (`worktree_in_use`).
+  Once a look finds nothing left to end, one more look must find nothing new before Git
+  deletes the folder. A space on the worktree with no terminal the app lists (a mod's pane
+  alone) is never closed this way, so its worktree is kept: close it, or pass `force`. A
+  removal stopped after it ended a terminal names those in `ended_terminals`, and says
+  whether the folder is still there; one core may or may not have ended is
+  `end_unconfirmed`; one still going after a minute, checked before each look, just before
+  each end and before Git's delete, is `removal_timeout`. What it cannot rule
+  out: an agent at rest when last asked that is prompted in the instant before it is ended is
+  ended mid-turn; terminals one it ends had started end with it unless started to outlive
+  it (one still running on the worktree keeps it), even one started after the look; and a terminal that comes into the folder
+  between the last look and Git's delete is left running on a folder that is gone. `force`
+  closes each space whole with `space.close`, as before, once the
+  folder is gone. A space whose folder is elsewhere counts as on it while one of its terminals is in
   that folder: its agents and a caller in it are guarded the same, and it is left open and
   named in `left_open`. An agent is working or blocked when core or any place the app shows
   it says so. Where a terminal is is core's word on each terminal here that the app shows, those they started (`sub_agents`, and
