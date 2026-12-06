@@ -4,7 +4,6 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,11 +16,11 @@ use crate::store::fnv1a;
 const KEPT_SECS: i64 = 24 * 60 * 60;
 const POLL: Duration = Duration::from_millis(100);
 const FORGOTTEN: &str = "request_ids_forgotten";
+const SET_ASIDE: &str = "launches.unparsed-";
 
 pub struct Ledger {
     dir: PathBuf,
     now: Box<dyn Fn() -> i64 + Send + Sync>,
-    set_aside: Mutex<Option<PathBuf>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,15 +70,15 @@ fn unkept(dir: &Path, error: &io::Error) -> Failure {
         format!(
             "can't keep track of launches: {error}. Nothing was launched. The user this server \
              runs as has to be able to read and write {} and the files in it: fix their \
-             permissions, or move the file named here out of the way. Until then a launch \
-             without `request_id` still goes through, and a retry of it launches again.",
+             permissions. When it is `launches.json` that can't be read, moving it away works \
+             too, and forgets the `request_id`s in it. Until then a launch without `request_id` \
+             still goes through, and a retry of it launches again.",
             dir.display()
         ),
     )
 }
 
-/// The error with what was being done to which file: `error` alone names neither.
-fn at(doing: &str, path: &Path) -> impl FnOnce(io::Error) -> io::Error {
+fn naming(doing: &str, path: &Path) -> impl FnOnce(io::Error) -> io::Error {
     let told = format!("can't {doing} {}", path.display());
     move |error| io::Error::new(error.kind(), format!("{told}: {error}"))
 }
@@ -89,28 +88,32 @@ impl Ledger {
         Self {
             dir,
             now: Box::new(now),
-            set_aside: Mutex::default(),
         }
     }
 
-    /// Says so in `answer` when the record of launches was set aside since this was last asked:
-    /// the caller's earlier `request_id`s no longer stop a second launch.
-    pub fn telling_what_was_forgotten(
-        &self,
-        answer: Result<Value, Failure>,
-    ) -> Result<Value, Failure> {
-        let set_aside = self
-            .set_aside
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        let Some(set_aside) = set_aside else {
+    /// A `request_id` lasts a day, so for a day after the record was set aside a launch that
+    /// looks like the first under its `request_id` may be the retry of one that was forgotten.
+    fn telling_what_was_forgotten(&self, answer: Result<Value, Failure>) -> Result<Value, Failure> {
+        let now = (self.now)();
+        let set_aside_at = |path: &PathBuf| {
+            let name = path.file_name()?.to_str()?;
+            let (at, _) = name.strip_prefix(SET_ASIDE)?.split_once('-')?;
+            at.parse().ok().filter(|at: &i64| now - at <= KEPT_SECS)
+        };
+        let latest = fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter_map(|path| Some((set_aside_at(&path)?, path)))
+            .max();
+        let Some((_, set_aside)) = latest else {
             return answer;
         };
         let told = format!(
-            "the record of earlier launches could not be read as one and was set aside as {}. \
-             Every `request_id` used before now is forgotten: a retry of an earlier launch \
-             launches again, so look for it with herdr_threads first.",
+            "the record of earlier launches could not be read as one and was set aside as {} \
+             less than a day ago. A `request_id` used before that may be forgotten: if this is \
+             the retry of an earlier launch, that launch may be there as well, so look for it \
+             with herdr_threads.",
             set_aside.display()
         );
         match answer {
@@ -204,10 +207,10 @@ impl Ledger {
     }
 
     fn change<T>(&self, change: impl FnOnce(&mut Entries) -> T) -> io::Result<T> {
-        fs::create_dir_all(&self.dir).map_err(at("make", &self.dir))?;
+        fs::create_dir_all(&self.dir).map_err(naming("make", &self.dir))?;
         let lock = Held(self.open("launches.lock")?);
         let locked = lock.0.lock();
-        locked.map_err(at("lock", &self.dir.join("launches.lock")))?;
+        locked.map_err(naming("lock", &self.dir.join("launches.lock")))?;
         let kept = self.dir.join("launches.json");
         let mut entries = match fs::read(&kept) {
             Ok(read) => {
@@ -219,7 +222,7 @@ impl Ledger {
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Entries::new(),
-            Err(error) => return Err(at("read", &kept)(error)),
+            Err(error) => return Err(naming("read", &kept)(error)),
         };
         let before = serde_json::to_vec(&entries)?;
         let changed = change(&mut entries);
@@ -227,31 +230,23 @@ impl Ledger {
         if after != before {
             let new = self.dir.join("launches.json.new");
             let written = self.open("launches.json.new")?.write_all(&after);
-            written.map_err(at("write", &new))?;
-            fs::rename(&new, &kept).map_err(at("replace", &kept))?;
+            written.map_err(naming("write", &new))?;
+            fs::rename(&new, &kept).map_err(naming("replace", &kept))?;
         }
         Ok(changed)
     }
 
-    /// One bad write must not refuse every launch from then on, so what does not parse is kept
-    /// under another name, for whoever wants to know what was in it, and the record starts over.
     fn set_aside(&self, kept: &Path) -> io::Result<()> {
         let now = (self.now)();
         let mut nth = 0;
-        let aside = loop {
-            let aside = self.dir.join(format!("launches.unparsed-{now}-{nth}.json"));
-            if !aside.exists() {
+        let unused = loop {
+            let aside = self.dir.join(format!("{SET_ASIDE}{now}-{nth}.json"));
+            if aside.symlink_metadata().is_err() {
                 break aside;
             }
             nth += 1;
         };
-        fs::rename(kept, &aside).map_err(at("set aside", kept))?;
-        let mut first = self
-            .set_aside
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        first.get_or_insert(aside);
-        Ok(())
+        fs::rename(kept, unused).map_err(naming("set aside", kept))
     }
 
     fn open(&self, name: &str) -> io::Result<File> {
@@ -262,7 +257,7 @@ impl Ledger {
             .write(true)
             .mode(0o600)
             .open(&path)
-            .map_err(at("write", &path))
+            .map_err(naming("write", &path))
     }
 
     fn running(&self, key: &str) -> PathBuf {
@@ -280,8 +275,7 @@ impl Ledger {
 }
 
 impl Launching<'_> {
-    /// The entry is gone when the record was set aside since this launch began.
-    fn entry<'e>(&self, entries: &'e mut Entries) -> &'e mut Entry {
+    fn entry_restored_if_set_aside<'e>(&self, entries: &'e mut Entries) -> &'e mut Entry {
         entries.entry(self.key.clone()).or_insert_with(|| Entry {
             arguments: self.arguments.clone(),
             at: (self.ledger.now)(),
@@ -292,23 +286,27 @@ impl Launching<'_> {
 
     pub fn asking_for_worktree(&self, branch: &str) -> Result<(), Failure> {
         let noted = self.ledger.change(|entries| {
-            self.entry(entries).branch = Some(branch.to_owned());
+            self.entry_restored_if_set_aside(entries).branch = Some(branch.to_owned());
         });
         noted.map_err(|error| unkept(&self.ledger.dir, &error))
     }
 
-    pub fn done(self, result: Option<&Result<Value, Failure>>) {
-        let _ = self.ledger.change(|entries| {
-            match result {
-                Some(result) => {
-                    let entry = self.entry(entries);
-                    entry.at = (self.ledger.now)();
-                    entry.result = Some(Kept::of(result));
-                }
-                None => drop(entries.remove(&self.key)),
+    /// The answer to give, which is the one a retry gets when `remembered`.
+    pub fn done(self, result: Result<Value, Failure>, remembered: bool) -> Result<Value, Failure> {
+        let ledger = self.ledger;
+        let told = ledger.change(|entries| {
+            let told = ledger.telling_what_was_forgotten(result.clone());
+            if remembered {
+                let entry = self.entry_restored_if_set_aside(entries);
+                entry.at = (ledger.now)();
+                entry.result = Some(Kept::of(&told));
+            } else {
+                entries.remove(&self.key);
             }
-            let _ = fs::remove_file(self.ledger.running(&self.key));
+            let _ = fs::remove_file(ledger.running(&self.key));
+            told
         });
+        told.unwrap_or_else(|_| ledger.telling_what_was_forgotten(result))
     }
 }
 

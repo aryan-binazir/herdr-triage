@@ -1682,21 +1682,28 @@ fn two_server_processes_sending_together_to_one_agent_do_not_both_type() {
     until("the first is asked about the agent", || {
         herdr.holding() == 1
     });
-    other.ask("herdr_send", &message("second"));
-    let listed = |herdr: &FakeHerdr| {
-        let asked = herdr.requests.lock().unwrap();
-        asked
-            .iter()
-            .filter(|r| r["method"] == "agent.view.set")
-            .count()
-    };
-    until("the second has listed the threads", || listed(&herdr) == 2);
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    assert_eq!(
-        herdr.holding(),
-        1,
-        "the second looked before the first typed"
+    let prompts = std::fs::read_dir(herdr.state_dir().join("mcp/typing")).unwrap();
+    let prompt = prompts.map(|lock| lock.unwrap().path()).next().unwrap();
+    let prompt = std::fs::OpenOptions::new()
+        .write(true)
+        .open(prompt)
+        .unwrap();
+    assert!(
+        matches!(prompt.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        "the first asked about the agent without holding its prompt"
     );
+    other.ask("herdr_send", &message("second"));
+    // Time for the second to get as far as the first, without counting on it: the first is
+    // not kept waiting past what it allows Herdr for an answer.
+    let asked = std::time::Instant::now();
+    let listed = || {
+        let seen = herdr.requests.lock().unwrap();
+        seen.iter().any(|r| r["method"] == "agent.view.set")
+    };
+    while !listed() && asked.elapsed() < std::time::Duration::from_secs(2) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
     herdr.release();
 
     let (sent, refused) = (one.hear(), other.hear());
@@ -1707,5 +1714,13 @@ fn two_server_processes_sending_together_to_one_agent_do_not_both_type() {
         "agent_working",
         "{refused}"
     );
-    assert_eq!(herdr.take("agent.prompt").len(), 1);
+    let asked: Vec<String> = (herdr.requests.lock().unwrap().iter())
+        .filter_map(|r| r["method"].as_str().map(str::to_owned))
+        .filter(|method| method == "agent.get" || method == "agent.prompt")
+        .collect();
+    assert_eq!(
+        asked,
+        ["agent.get", "agent.prompt", "agent.get"],
+        "the second looked before the first typed"
+    );
 }

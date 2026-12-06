@@ -287,7 +287,6 @@ impl Server {
         })
     }
 
-    /// A client that gave no name has no name part, which no name it could have given spells.
     fn asker(&self, terminal: Option<&str>, who: &str) -> [String; 2] {
         let name = who.rsplit_once(':').map(|(name, _)| name);
         let asker = match (terminal, self.instance.strip_prefix(GIVEN_ID), name) {
@@ -491,23 +490,22 @@ fn launch_once(
     };
     let [herdr, asker] = asker()?;
     let key = [herdr.as_str(), asker.as_str(), id];
-    let ledger = &launches.ledger;
-    let first = match ledger.claim(key, arguments, ops::LAUNCH_BUDGET, unheard) {
-        Ok(Claim::First(first)) => first,
-        Ok(Claim::Answered(first)) => return ledger.telling_what_was_forgotten(first),
-        Err(unclaimed) => return ledger.telling_what_was_forgotten(Err(unclaimed)),
+    let claimed = launches
+        .ledger
+        .claim(key, arguments, ops::LAUNCH_BUDGET, unheard)?;
+    let first = match claimed {
+        Claim::Answered(first) => return first,
+        Claim::First(first) => first,
     };
     if let Some(cancelled) = unheard_of() {
-        first.done(None);
-        return ledger.telling_what_was_forgotten(Err(cancelled));
+        return first.done(Err(cancelled), false);
     }
     let result = launch(&args, &|branch| first.asking_for_worktree(branch));
     let worktree_asked_for = result
         .as_ref()
         .err()
         .is_none_or(|failure| failure.detail.contains_key("branch"));
-    first.done(worktree_asked_for.then_some(&result));
-    ledger.telling_what_was_forgotten(result)
+    first.done(result, worktree_asked_for)
 }
 
 /// A tool that could not do what was asked still answers, with the reason as its content: the
@@ -2665,7 +2663,7 @@ mod tests {
     }
 
     #[test]
-    fn a_record_of_launches_that_does_not_parse_is_set_aside_and_the_launch_says_so() {
+    fn a_record_of_launches_that_does_not_parse_is_set_aside_and_launches_say_so_for_a_day() {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(AtomicI64::new(NOW));
         let launches = ledger_at(dir.path(), &clock);
@@ -2679,16 +2677,24 @@ mod tests {
         assert_eq!(first["launch"], 1);
         let told = first["request_ids_forgotten"].as_str().unwrap();
         assert!(told.contains(aside[0].to_str().unwrap()), "{told}");
-        assert_eq!(launch_r1(&launches, nth(2)), Ok(json!({"launch": 1})));
+        assert_eq!(
+            launch_r1(&launches, nth(2)),
+            Ok(first),
+            "a client that never heard the first answer is told by its retry"
+        );
 
+        clock.store(NOW + 24 * 60 * 60, Ordering::Relaxed);
         fs::write(dir.path().join("launches.json"), "[]").unwrap();
         let again = launch_r1(&launches, nth(3)).unwrap();
         assert_eq!(again["launch"], 3);
-        assert_eq!(
-            set_aside(dir.path()).len(),
-            2,
-            "the first one set aside is kept"
-        );
+        let aside = set_aside(dir.path());
+        assert_eq!(aside.len(), 2, "the first one set aside is kept");
+        let told = again["request_ids_forgotten"].as_str().unwrap();
+        assert!(told.contains(aside[1].to_str().unwrap()), "{told}");
+
+        clock.store(NOW + 2 * 24 * 60 * 60 + 1, Ordering::Relaxed);
+        let later = launch_r1(&launches, nth(4));
+        assert_eq!(later, Ok(json!({"launch": 4})), "no id from before is left");
     }
 
     #[test]
@@ -2707,19 +2713,16 @@ mod tests {
         assert!(first["request_ids_forgotten"].is_string(), "{first}");
         assert_eq!(set_aside(dir.path()).len(), 2);
         let retried = launch_r1(&launches, |_| Ok(json!({"launch": 2})));
-        assert_eq!(retried, Ok(json!({"launch": 1})));
+        assert_eq!(retried, Ok(first));
     }
 
     #[test]
     fn a_record_of_launches_that_cannot_be_read_refuses_the_launch_naming_the_file() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(AtomicI64::new(NOW));
         let launches = ledger_at(dir.path(), &clock);
         let kept = dir.path().join("launches.json");
-        fs::write(&kept, "{}").unwrap();
-        fs::set_permissions(&kept, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::create_dir(&kept).unwrap();
 
         let refused = launch_r1(&launches, |_| panic!("launched")).unwrap_err();
         assert_eq!(refused.code, "state_unavailable");

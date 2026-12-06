@@ -136,12 +136,13 @@ things carry over from one server process to the next:
 
 The reconnecting server has to be started with the same `HERDR_SOCKET_PATH` and state directory
 as the one before it: the triage database, and with it who launched what, goes by the socket
-path as it is written, and a remembered launch belongs to the Herdr at that socket. A server
-started with `--app` goes by the app instead: its remembered launches belong to the app whose
-settings file it reads (`$HERDR_APP_HOME/settings.json`, or `~/.config/herdr-app/settings.json`),
-so starting it with another `HERDR_APP_HOME` makes a retry a new launch, and `HERDR_SOCKET_PATH`
-changes nothing there. Who launched what is written on the app's own terminals. The id works the
-same in both.
+path as it is written. A remembered launch belongs to the Herdr at that socket, by the
+directory the socket is in once links in its path are followed. A server started with `--app`
+goes by the app instead: its remembered launches belong to the app whose settings file it
+reads (`$HERDR_APP_HOME/settings.json`, or `~/.config/herdr-app/settings.json`), again by the
+directory that file is in, so starting it with a `HERDR_APP_HOME` that is another directory
+makes a retry a new launch, and `HERDR_SOCKET_PATH` changes nothing there. Who launched what
+is written on the app's own terminals. The id works the same in both.
 
 The remembered launches are one file, `mcp/launches/launches.json` in the plugin's state
 directory. When it cannot be used, a launch without a `request_id` is not affected, and one
@@ -149,14 +150,18 @@ with a `request_id` goes one of two ways:
 
 - **The file does not parse** (a write cut short, say). It is set aside beside itself as
   `launches.unparsed-<time>-<n>.json`, nothing is deleted, and remembering starts over. The
-  launch goes ahead, and its answer carries `request_ids_forgotten`, naming the file set aside:
-  every `request_id` used before then is forgotten, so a retry of an earlier launch would
-  launch again. Look for that launch with `herdr_threads` before retrying it.
+  launch goes ahead. For a day from then, as long as a `request_id` would have lasted, the
+  answer to each launch that is the first under its `request_id` carries
+  `request_ids_forgotten`, naming the file set aside, and so does the answer its retry gets: a
+  `request_id` used before then may be forgotten, so what looks like a first launch may be the
+  retry of one that is already there. Look for it with `herdr_threads`.
 - **The file or its directory cannot be read or written** (its permissions, a full disk). The
   launch is refused with `state_unavailable` and nothing is launched; the message names the
   file and what was being done to it. Make the directory and its files readable and writable by
-  the user the server runs as, or move the named file out of the way. A client with no way to
-  do that can still launch without a `request_id`, at the cost that a retry launches again.
+  the user the server runs as. When it is `launches.json` itself that cannot be read, moving it
+  away works too, and forgets the `request_id`s in it; leave the `.lock` files where they are.
+  A client with no way to do either can still launch without a `request_id`, at the cost that
+  a retry launches again.
 
 If the state directory cannot be written when a launch ends, the launch is still answered, and
 its retry is told `launch_interrupted`.
