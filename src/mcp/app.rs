@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::Env;
-use super::checkout::{self, Linked};
+use super::checkout::{self, Linked, Removal};
 use super::config::{Config, HARNESSES};
 use super::ops::{
     Awaited, Done, Failure, GONE, KEY_GAP, LIST_DEFAULT, LaunchArgs, NEVER_STOPPED, NOT_MID_TURN,
@@ -52,6 +52,8 @@ pub struct Desktop {
     pub send: Duration,
     /// How long an interrupted agent gets to stop.
     pub interrupt: Duration,
+    /// How long a worktree removal without `force` gets, Git's delete included.
+    pub removal: Duration,
     pub wait_grace: Duration,
     pub still_screen_before_send: Duration,
     pub at_rest_before_unsure: Duration,
@@ -77,6 +79,7 @@ impl Desktop {
             // for the turn to start.
             send: Duration::from_secs(70),
             interrupt: Duration::from_secs(10),
+            removal: Duration::from_mins(1),
             wait_grace: Duration::from_secs(2),
             still_screen_before_send: Duration::from_secs(2),
             at_rest_before_unsure: Duration::from_secs(10),
@@ -120,6 +123,16 @@ impl<'a> Call<'a> {
             stop: &NEVER_STOPPED,
             before_worktree: None,
         })
+    }
+
+    /// This call, with each step it takes from here ending by `by`.
+    fn until(&self, by: Instant) -> Self {
+        Self {
+            caller: self.caller.clone(),
+            deadline: Some(by),
+            deadline_is_a_wait: false,
+            ..*self
+        }
     }
 
     /// For a call that changes nothing: it ends, with `cancelled`, once `stop` is set.
@@ -311,8 +324,20 @@ impl Call<'_> {
     }
 
     fn run(&self, program: &Path, args: &[&str], patience: Duration) -> Result<Output, Failure> {
+        let mut command = Command::new(program);
+        command.args(args);
+        self.run_command(command, program, args, patience)
+    }
+
+    fn run_command(
+        &self,
+        command: Command,
+        program: &Path,
+        args: &[&str],
+        patience: Duration,
+    ) -> Result<Output, Failure> {
         let within = self.left(patience)?;
-        run(program, args, within, self.stop).map_err(|error| {
+        output_unless(command, within, self.stop).map_err(|error| {
             let failure = not_run(program, args, within, &error);
             if self.deadline_is_a_wait || within == patience || self.left(patience).is_ok() {
                 return failure;
@@ -340,11 +365,9 @@ impl Call<'_> {
 
     /// Asked as nobody: core counts what it says, and an end it caused, as seen by the caller.
     fn hc_as_nobody(&self, args: &[&str]) -> Done {
-        let within = self.left(self.app.patience)?;
         let mut command = Command::new(&self.app.hc);
         command.args(args).env_remove("HC_TERMINAL_ID");
-        let output = output_unless(command, within, self.stop)
-            .map_err(|error| not_run(&self.app.hc, args, within, &error))?;
+        let output = self.run_command(command, &self.app.hc, args, self.app.patience)?;
         hc_ended_well(args, &output)?;
         hc_answer(args, &output)
     }
@@ -1236,7 +1259,7 @@ fn triage_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_remove_worktree",
             title: "Remove a worktree",
-            description: "Delete a linked Git worktree's folder and close every space open on it: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. A space elsewhere with a terminal in that folder is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a terminal of your space is in (`own_workspace`), and never while the app or core does not say where every terminal the app shows is (`herdr_unavailable`): `force` overrides neither. Refused, with nothing removed, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any space with a terminal in that folder, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. `force` removes it anyway: it ends every agent in the space it closes, leaves those of a space it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`). Without `force`, the terminals in the spaces it closes are ended one at a time, each after a fresh look at the app, core and Git finds nothing new and nothing busy there and core says again that it is at rest, and the folder is deleted only once two looks in a row find nothing left: a terminal that came in meanwhile is left running and the worktree kept (`worktree_in_use`), as it is for a terminal the app is parking, one a terminal it ended had started that is still running, and a space it cannot close (a mod's pane alone: close it, or pass `force`). A removal stopped partway names the terminals it had already ended in `ended_terminals`.",
+            description: "Delete a linked Git worktree's folder and close every space open on it: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. A space elsewhere with a terminal in that folder is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a terminal of your space is in (`own_workspace`), and never while the app or core does not say where every terminal the app shows is (`herdr_unavailable`): `force` overrides neither. Refused, with nothing removed, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any space with a terminal in that folder, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. `force` removes it anyway: it ends every agent in the space it closes, leaves those of a space it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`). Without `force`, the terminals in the spaces it closes are ended one at a time, each after a fresh look at the app, core and Git finds nothing new and nothing busy there and core says again that it is at rest, and the folder is deleted only once two looks in a row find nothing left: a terminal that came in meanwhile is left running and the worktree kept (`worktree_in_use`), as it is for a terminal the app is parking, one core no longer puts in its space with its shell or its program in the worktree, one a terminal it ended had started that is still running, and a space it cannot close (a mod's pane alone: close it, or pass `force`). A removal stopped partway names the terminals it had already ended in `ended_terminals`. One whose Git delete is still running when its minute is up answers `removal_unfinished`: Git was left to finish, so look at the folder before acting on it.",
             properties: remove_worktree_properties(),
             required: &["path"],
             read_only: false,
@@ -2810,7 +2833,9 @@ fn shown_terminals<'l>(
         let asked;
         if runs_in(worktree, address, &replies).is_none() {
             let alone = call.hc_get_as_nobody(address);
-            asked = alone.map_err(|failure| unplaced(address, &failure.message))?;
+            asked = alone.map_err(|failure| {
+                unless_late(failure, |failure| unplaced(address, &failure.message))
+            })?;
             replies.push(&asked);
         }
         let Some(runs_there) = runs_in(worktree, address, &replies) else {
@@ -2892,7 +2917,15 @@ struct OnWorktree {
     left_open: Vec<String>,
     shown: Vec<ShownTerminal>,
     /// The terminals in the panes of the spaces it closes.
-    panes: Vec<String>,
+    panes: Vec<Pane>,
+}
+
+#[derive(Clone)]
+struct Pane {
+    space: String,
+    address: String,
+    /// Whether core puts its shell or its program in the worktree.
+    runs_there: bool,
 }
 
 #[derive(Clone)]
@@ -2922,7 +2955,11 @@ impl OnWorktree {
 }
 
 fn on_worktree(call: &Call, worktree: &Linked) -> Result<OnWorktree, Failure> {
-    let unknown = |failure: Failure| Failure::new("herdr_unavailable", failure.message);
+    let unknown = |failure: Failure| {
+        unless_late(failure, |failure| {
+            Failure::new("herdr_unavailable", failure.message)
+        })
+    };
     let listing = call.whole_listing().map_err(unknown)?;
     let on_it = |space: &Space| {
         let here = space.folder.as_deref().filter(|_| space.machine.is_none());
@@ -2951,7 +2988,8 @@ fn on_worktree(call: &Call, worktree: &Linked) -> Result<OnWorktree, Failure> {
                  could have been your own.",
             )
         };
-        let asked = call.hc_get_as_nobody(own).map_err(|_| nowhere())?;
+        let asked = call.hc_get_as_nobody(own);
+        let asked = asked.map_err(|failure| unless_late(failure, |_| nowhere()))?;
         runs_in(worktree, own, &[&asked]).ok_or_else(nowhere)?;
         let mut replies: Vec<&Value> = core.iter().filter(|got| got["address"] == own).collect();
         replies.push(&asked);
@@ -2973,7 +3011,17 @@ fn on_worktree(call: &Call, worktree: &Linked) -> Result<OnWorktree, Failure> {
         .spaces
         .iter()
         .filter(|space| spaces.contains(&space.id.as_str()));
-    let panes = closing.flat_map(|space| space.tabs.iter().flat_map(|tab| &tab.terminals));
+    let panes = closing.flat_map(|space| {
+        let terminals = space.tabs.iter().flat_map(|tab| &tab.terminals);
+        terminals.map(move |terminal| (space, terminal.address.as_str()))
+    });
+    let panes = panes.map(|(space, address)| Pane {
+        space: space.id.clone(),
+        address: address.to_owned(),
+        runs_there: (terminals.iter()).any(|shown| {
+            shown.space.id == space.id && shown.address == address && shown.runs_there
+        }),
+    });
     Ok(OnWorktree {
         closes: spaces.iter().map(|&id| id.to_owned()).collect(),
         left_open: with_a_terminal_there
@@ -2981,17 +3029,42 @@ fn on_worktree(call: &Call, worktree: &Linked) -> Result<OnWorktree, Failure> {
             .map(|&id| id.to_owned())
             .collect(),
         shown: shown.collect(),
-        panes: panes.map(|terminal| terminal.address.clone()).collect(),
+        panes: panes.collect(),
     })
 }
 
+/// A step cut off by the call's deadline says so, whatever else its failure would be taken for.
+fn unless_late(failure: Failure, taken_for: impl FnOnce(Failure) -> Failure) -> Failure {
+    if failure.code == out_of_time().code {
+        failure
+    } else {
+        taken_for(failure)
+    }
+}
+
+fn outside(pane: &Pane, now: &str) -> Failure {
+    Failure::new(
+        "worktree_in_use",
+        format!(
+            "Core does not put `{}`, a terminal of the space `{}` on the worktree, in that space \
+             with its shell or its program inside the worktree ({now}), so it was not ended and \
+             the worktree was kept: call again to take that into account, or close it or pass \
+             `force`.",
+            pane.address, pane.space
+        ),
+    )
+}
+
 /// Ends one terminal a removal checked, once core says again, as near to ending it as a caller
-/// can ask, that it is at rest; `false` if it had already gone.
+/// can ask, that it is at rest, still in its space and in the worktree; `false` if it had
+/// already gone.
 fn end_checked(
     call: &Call,
-    terminal: &str,
+    worktree: &Linked,
+    pane: &Pane,
     in_time: &dyn Fn() -> Result<(), Failure>,
 ) -> Result<bool, Failure> {
+    let terminal = pane.address.as_str();
     let got = match call.hc_get_as_nobody(terminal) {
         Ok(got) => got,
         Err(gone) if gone.code == "not_found" => return Ok(false),
@@ -3003,6 +3076,7 @@ fn end_checked(
             format!("`hc get {terminal}` answered something else than that terminal"),
         ));
     }
+    let got = got_as(terminal, got)?;
     // The app clears where a terminal is before it parks it, and core drops a cleared label.
     let place = |label: &str| got["labels"].get(label).and_then(Value::as_str);
     let placed = |label: &str| place(label).is_some_and(|at| !at.is_empty());
@@ -3031,6 +3105,18 @@ fn end_checked(
             ));
         }
     };
+    if let Some(now) = place("herdr.space").filter(|now| *now != pane.space) {
+        return Err(outside(pane, &format!("it is in the space `{now}` now")));
+    }
+    match runs_in(worktree, terminal, &[&got]) {
+        Some(true) => {}
+        Some(false) => return Err(outside(pane, "both are elsewhere now")),
+        None => {
+            let why = "its last `hc get` names no folder that is there for both its shell and \
+                       its program";
+            return Err(unplaced(terminal, why));
+        }
+    }
     let busy = busy_agent(terminal, state, true).into_iter().collect();
     if let Some(refusal) = checkout::refusal(busy) {
         return Err(refusal);
@@ -3074,11 +3160,9 @@ fn until_dropped(call: &Call, ended: &[String]) -> Result<(), Failure> {
                 ),
             ));
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(call.left(Duration::from_millis(100))?);
     }
 }
-
-const REMOVAL_TIME: Duration = Duration::from_mins(1);
 
 fn descendants(core: &[Value], roots: &[String]) -> Vec<String> {
     let mut found: Vec<String> = roots.to_vec();
@@ -3141,20 +3225,37 @@ fn until_ended_with(
                 ),
             ));
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(call.left(Duration::from_millis(100))?);
     }
 }
 
 fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
     let args: RemoveArgs = decode(arguments)?;
-    let worktree = Linked::at(Path::new(&args.path))?;
     if args.force {
+        let worktree = Linked::at(Path::new(&args.path))?;
         let on = on_worktree(call, &worktree)?;
         worktree.remove(true)?;
         return close_spaces(call, &worktree, &on);
     }
+    let by = Instant::now() + call.app.removal;
+    let late = |failure: Failure| {
+        if failure.code != out_of_time().code && failure.code != "removal_timeout" {
+            return failure;
+        }
+        let mut late = Failure::new(
+            "removal_timeout",
+            "the removal ran past a minute, with terminals still coming and going on the \
+             worktree or the app or Git slow to answer, so it stopped before Git deleted \
+             anything: call again once that has settled.",
+        );
+        late.detail = failure.detail;
+        late
+    };
+    let worktree = Linked::until(Path::new(&args.path), Some(by)).map_err(late)?;
     let mut ended: Vec<String> = Vec::new();
-    end_what_was_checked(call, &worktree, &mut ended).map_err(|mut failure| {
+    let removing = end_what_was_checked(&call.until(by), &worktree, by, &mut ended);
+    removing.map_err(|failure| {
+        let mut failure = late(failure);
         let kept = [
             "worktree_in_use",
             "agent_working",
@@ -3184,36 +3285,21 @@ fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
 /// The app has no close that spares what it was not shown, and closes a space along with its
 /// last terminal, so an unforced removal has core end the terminals of the spaces it closes,
 /// one at a time, each after a fresh look, and has Git delete the folder only after two looks
-/// in a row find nothing left to end and nothing new.
-fn end_what_was_checked(call: &Call, worktree: &Linked, ended: &mut Vec<String>) -> Done {
-    let by = Instant::now() + REMOVAL_TIME;
-    let late = || {
-        Failure::new(
-            "removal_timeout",
-            "the removal ran past a minute, with terminals still coming and going on the \
-             worktree or the app or Git slow to answer, so it stopped: call again once that has \
-             settled.",
-        )
-    };
-    let in_time = || {
-        if Instant::now() < by {
-            Ok(())
-        } else {
-            Err(late())
-        }
-    };
+/// in a row find nothing left to end and nothing new. `call` ends each step by `by`.
+fn end_what_was_checked(
+    call: &Call,
+    worktree: &Linked,
+    by: Instant,
+    ended: &mut Vec<String>,
+) -> Done {
+    let in_time = || call.left(Duration::MAX).map(drop);
     let mut first: Option<OnWorktree> = None;
     let mut clear_before = false;
     let mut descendants_of_ended: Vec<String> = Vec::new();
     loop {
         in_time()?;
         let seen = on_worktree(call, worktree)?;
-        let (now, at_risk) = checked_now(worktree, by).map_err(|failure| {
-            if failure.code == "removal_timeout" {
-                return late();
-            }
-            failure
-        })?;
+        let (now, at_risk) = checked_now(worktree, by)?;
         let first = first.get_or_insert_with(|| seen.clone());
         let mut came = seen.shown.iter();
         if let Some(ShownTerminal { space, address, .. }) =
@@ -3229,31 +3315,39 @@ fn end_what_was_checked(call: &Call, worktree: &Linked, ended: &mut Vec<String>)
         if let Some(unremovable) = now.unremovable() {
             return Err(unremovable);
         }
-        if let Some(far) = seen.panes.iter().find(|pane| terminal_id(pane).is_none()) {
+        let far = seen
+            .panes
+            .iter()
+            .find(|pane| terminal_id(&pane.address).is_none());
+        if let Some(far) = far {
             return Err(Failure::new(
                 "herdr_unavailable",
                 format!(
-                    "the app shows `{far}`, a terminal on another machine, in a space here on the \
-                     worktree, so nothing more was ended"
+                    "the app shows `{}`, a terminal on another machine, in a space here on the \
+                     worktree, so nothing more was ended",
+                    far.address
                 ),
             ));
+        }
+        if let Some(out) = seen.panes.iter().find(|pane| !pane.runs_there) {
+            return Err(outside(out, "both are elsewhere"));
         }
         if !ended.is_empty() {
             until_ended_with(call, &now, (ended, &descendants_of_ended), Duration::ZERO)?;
         }
         if let Some(next) = seen.panes.first() {
             clear_before = false;
-            let next = std::slice::from_ref(next);
+            let next_one = std::slice::from_ref(&next.address);
             // Core leaves out an ended terminal, so what it had started is known from before.
-            for under in descendants(&call.core_terminals()?, next) {
+            for under in descendants(&call.core_terminals()?, next_one) {
                 if !descendants_of_ended.contains(&under) {
                     descendants_of_ended.push(under);
                 }
             }
-            if end_checked(call, &next[0], &in_time)? {
-                ended.push(next[0].clone());
+            if end_checked(call, &now, next, &in_time)? {
+                ended.push(next.address.clone());
             }
-            until_dropped(call, next)?;
+            until_dropped(call, next_one)?;
             until_ended_with(
                 call,
                 &now,
@@ -3277,9 +3371,26 @@ fn end_what_was_checked(call: &Call, worktree: &Linked, ended: &mut Vec<String>)
             continue;
         }
         in_time()?;
-        now.remove(false)?;
-        return Ok(removed(&now, &strs(&first.closes), &strs(&seen.left_open)));
+        let left_open = strs(&seen.left_open);
+        if let Removal::LeftRunning(mut git) = now.remove_until(by)? {
+            thread::spawn(move || git.wait());
+            return Err(unfinished(&now).with("left_open", json!(left_open)));
+        }
+        return Ok(removed(&now, &strs(&first.closes), &left_open));
     }
+}
+
+fn unfinished(worktree: &Linked) -> Failure {
+    Failure::new(
+        "removal_unfinished",
+        format!(
+            "Git was still removing {} when the minute ran out, and was left to finish rather \
+             than stopped: it may already have deleted files there, and whether it removes the \
+             worktree is not known. {} Look at the folder before calling again.",
+            worktree.path.display(),
+            worktree.kept()
+        ),
+    )
 }
 
 fn strs(ids: &[String]) -> Vec<&str> {
@@ -3413,6 +3524,7 @@ exit 0
         startup: Duration,
         send: Duration,
         interrupt: Duration,
+        removal: Duration,
         wait_grace: Duration,
         still_screen_before_send: Duration,
         at_rest_before_unsure: Duration,
@@ -3439,6 +3551,7 @@ exit 0
             startup: Duration::from_secs(5),
             send: Duration::from_secs(30),
             interrupt: Duration::from_secs(5),
+            removal: Duration::from_mins(1),
             wait_grace: Duration::from_secs(30),
             still_screen_before_send: Duration::ZERO,
             at_rest_before_unsure: Duration::from_secs(30),
@@ -3482,6 +3595,7 @@ exit 0
                     startup: self.startup,
                     send: self.send,
                     interrupt: self.interrupt,
+                    removal: self.removal,
                     wait_grace: self.wait_grace,
                     still_screen_before_send: self.still_screen_before_send,
                     at_rest_before_unsure: self.at_rest_before_unsure,
@@ -7967,9 +8081,14 @@ done
         let (_, fix) = two_spaces_on_a_worktree(&unsaid);
         unsaid.ends(&["t2", "t4"]);
         let placed = unsaid.started_where("t4", &json!({}));
-        unsaid.says("hc get t4", &json!({"address": "t4", "labels": placed}));
+        let inside = fix.join("src");
+        let stateless = json!({"address": "t4", "cwd": inside, "foreground": {"cwd": inside},
+            "labels": placed});
+        unsaid.says("hc get t4", &stateless);
         let kept = unsaid.failure("herdr_remove_worktree", json!({"path": fix}));
         assert_eq!(kept["code"], "herdr_unavailable", "no state: {kept}");
+        let said = kept["message"].as_str().unwrap();
+        assert!(said.contains("without a state core gives"), "{said}");
         assert_eq!(kept["ended_terminals"], json!(["t2"]));
         assert_eq!(ended(&unsaid), ["hc kill t2 --json"]);
         assert!(fix.is_dir());
@@ -8019,6 +8138,156 @@ done
             "nothing is ended before every pane is known"
         );
         assert!(fix.is_dir());
+    }
+
+    #[test]
+    fn a_removal_ends_only_a_terminal_its_last_look_still_places_in_the_worktree() {
+        let elsewhere = json!({"herdr.space": "sp1", "herdr.tab": "tb1"});
+        let cases: [(&str, Value, bool); 3] = [
+            (
+                "moved to a space and folder elsewhere",
+                elsewhere.clone(),
+                false,
+            ),
+            ("still in its space, out of the folder", json!({}), false),
+            ("moved to a space elsewhere in the folder", elsewhere, true),
+        ];
+        for (why, labels, in_the_folder) in cases {
+            let rig = rig();
+            let (acme, fix) = two_spaces_on_a_worktree(&rig);
+            rig.ends(&["t2", "t4"]);
+            let labels = rig.started_where("t2", &labels);
+            let folder = if in_the_folder { &fix } else { &acme };
+            let moved = json!({"address": "t2", "cwd": folder, "foreground": {"cwd": folder},
+                "labels": labels, "state": "live",
+                "status": {"app": "pi", "state": "idle"}, "turn": 2});
+            rig.says("hc get t2", &moved);
+            let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+            assert_eq!(kept["code"], "worktree_in_use", "{why}: {kept}");
+            assert_eq!(kept["ended_terminals"], Value::Null, "{why}");
+            assert!(ended(&rig).is_empty(), "{why}");
+            assert!(fix.is_dir(), "{why}");
+            let said = kept["message"].as_str().unwrap();
+            assert!(said.contains("`t2`"), "{why}: {said}");
+        }
+
+        let rig = rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        rig.ends(&["t2", "t4"]);
+        let labels = json!({"herdr.space": "sp1", "herdr.tab": "tb1"});
+        let moved = json!({"address": "t4", "cwd": acme, "foreground": {"cwd": acme},
+            "labels": labels, "state": "live",
+            "status": {"app": "pi", "state": "idle"}, "turn": 2});
+        rig.says("hc get t4", &moved);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(kept["code"], "worktree_in_use", "t4 moved: {kept}");
+        assert_eq!(kept["ended_terminals"], json!(["t2"]));
+        assert_eq!(ended(&rig), ["hc kill t2 --json"]);
+        assert!(fix.is_dir());
+        let said = kept["message"].as_str().unwrap();
+        assert!(said.contains("`t4`"), "{said}");
+        assert!(said.contains("The worktree is still there."), "{said}");
+
+        let rig = self::rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        rig.ends(&["t2", "t4"]);
+        rig.core_has_at("t2", "idle", &acme);
+        rig.core_lists();
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(kept["code"], "worktree_in_use", "never in it: {kept}");
+        assert!(ended(&rig).is_empty(), "nothing is ended beside it");
+        assert!(fix.is_dir());
+
+        let rig = self::rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        rig.ends(&["t2", "t4"]);
+        let labels = rig.started_where("t2", &json!({}));
+        let one_inside = json!({"address": "t2", "cwd": fix, "foreground": {"cwd": acme},
+            "labels": labels, "state": "live",
+            "status": {"app": "pi", "state": "idle"}, "turn": 2});
+        rig.says("hc get t2", &one_inside);
+        let removed = rig.ok("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(removed["removed"], true, "its shell is in it");
+        assert_eq!(ended(&rig), ["hc kill t2 --json", "hc kill t4 --json"]);
+    }
+
+    #[test]
+    fn a_removal_answers_by_its_deadline_whichever_step_is_slow() {
+        let mut rig = rig();
+        rig.removal = Duration::from_secs(2);
+        let (_, fix) = two_spaces_on_a_worktree(&rig);
+        let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let mut nothing_on_it: Value = serde_json::from_str(&listed).unwrap();
+        let on_it = |space: &Value| space["id"] == "sp2" || space["id"] == "sp4";
+        let spaces = nothing_on_it["spaces"].as_array_mut().unwrap();
+        spaces.retain(|space| !on_it(space));
+        rig.shows(&nothing_on_it["spaces"]);
+        fs::write(rig.at("herdr-app.ls.sleep"), "0.1").unwrap();
+        fs::write(rig.at("hc.--json.sleep"), "1.2").unwrap();
+        rig.ran();
+        let asked = Instant::now();
+        let late = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        let took = asked.elapsed();
+        assert_eq!(late["code"], "removal_timeout", "slow looks: {late}");
+        assert!(
+            took < Duration::from_millis(2500),
+            "answered after {took:?}"
+        );
+        assert_eq!(rig.ran().last().unwrap(), "hc --json", "cut off mid-look");
+        assert!(fix.is_dir());
+
+        let mut rig = self::rig();
+        rig.removal = Duration::from_secs(2);
+        let (_, fix) = two_spaces_on_a_worktree(&rig);
+        rig.ends(&["t2", "t4"]);
+        fs::write(rig.at("hc.kill.t2.sleep"), "5").unwrap();
+        let asked = Instant::now();
+        let late = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        let took = asked.elapsed();
+        assert_eq!(late["code"], "removal_timeout", "slow end: {late}");
+        assert_eq!(late["end_unconfirmed"], "t2", "it was asked to end");
+        assert!(
+            took < Duration::from_millis(2500),
+            "answered after {took:?}"
+        );
+        assert!(fix.is_dir());
+    }
+
+    #[test]
+    fn a_git_still_deleting_when_the_removal_runs_out_of_time_is_left_to_finish() {
+        let mut rig = rig();
+        rig.removal = Duration::from_secs(2);
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        rig.ends(&["t2", "t4"]);
+        // Git asks this hook about the checkout only as it removes it, with GIT_WORK_TREE set.
+        let hook = rig.at("slow-to-remove.sh");
+        let slow = "#!/bin/sh\n[ -n \"$GIT_WORK_TREE\" ] && sleep 3\nexit 1\n";
+        fs::write(&hook, slow).unwrap();
+        let made = Command::new("chmod").arg("755").arg(&hook).status();
+        assert!(made.unwrap().success());
+        git(&acme, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+        let asked = Instant::now();
+        let late = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        let took = asked.elapsed();
+        assert_eq!(late["code"], "removal_unfinished", "{late}");
+        assert_eq!(late["ended_terminals"], json!(["t2", "t4"]));
+        assert!(
+            took < Duration::from_millis(2500),
+            "answered after {took:?}"
+        );
+        let said = late["message"].as_str().unwrap();
+        assert!(
+            said.contains("left to finish rather than stopped"),
+            "{said}"
+        );
+        let gone = Instant::now();
+        while fix.exists() {
+            assert!(
+                gone.elapsed() < Duration::from_secs(20),
+                "Git never finished"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]

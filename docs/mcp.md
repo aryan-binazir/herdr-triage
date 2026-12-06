@@ -708,11 +708,16 @@ and a client outside the app's terminals owns its threads across restarts only w
   look shows on the worktree and the first did not (new, or moved there) keeps the worktree
   (`worktree_in_use`); an agent working or blocked there, a child of one included, files
   modified or untracked, commits no other branch holds, or a checkout Git now says is another
-  stop the removal as they would have at the start. Otherwise the next terminal in a pane of
+  stop the removal as they would have at the start, as does a terminal in a pane of a space it
+  closes that core does not place in the worktree (its shell and its program both elsewhere:
+  `worktree_in_use`). Otherwise the next terminal in a pane of
   a space it closes is asked about once more (`hc get`, which must give core's state and the
-  space and tab the app put it in: the app clears those while it parks a terminal out of its
-  pane, and without them the worktree is kept) and ended (`hc kill`), and the
-  app drops its pane, and the tab and space that leaves empty. Nothing is ended unless every
+  space and tab the app put it in). Only an answer that still puts it in that same space,
+  with its shell or its program in the worktree, lets core end it (`hc kill`); the app then
+  drops its pane, and the tab and space that leaves empty. An answer with no space or tab
+  (the app clears them while it parks a terminal out of its pane, and core drops a cleared
+  label), another space, or both folders elsewhere ends nothing more and keeps the worktree
+  (`worktree_in_use`); one naming no folder that is there for both is `herdr_unavailable`. Nothing is ended unless every
   pane in those spaces is on this machine (`herdr_unavailable`). A terminal one it ended had
   started (core's `parent`, through those seen under it before it was ended, as core leaves
   an ended terminal out) that is still running on the worktree once the app has had its
@@ -722,10 +727,15 @@ and a client outside the app's terminals owns its threads across restarts only w
   alone) is never closed this way, so its worktree is kept: close it, or pass `force`. A
   removal stopped after it ended a terminal names those in `ended_terminals`, and says
   whether the folder is still there; one core may or may not have ended is
-  `end_unconfirmed`; one still going after a minute, checked before each look, just before
-  each end and before Git's delete, is `removal_timeout`. What it cannot rule
-  out: an agent at rest when last asked that is prompted in the instant before it is ended is
-  ended mid-turn; terminals one it ends had started end with it unless started to outlive
+  `end_unconfirmed`. The minute runs from the call: every request to the app and core and
+  every Git check ends by then, and one still going is `removal_timeout` (with
+  `end_unconfirmed` when that was the end itself), before Git has deleted anything. Git's
+  `git worktree remove`, once started, is not stopped, since stopped partway it would leave
+  part of the folder deleted: still running when the minute is up, the call answers
+  `removal_unfinished`, Git is left to finish, and whether the worktree goes is not known, so
+  look at the folder before acting on it. What it cannot rule
+  out: an agent at rest when last asked that is prompted, or a terminal moved, in the instant
+  before it is ended is ended mid-turn or where it landed; terminals one it ends had started end with it unless started to outlive
   it (one still running on the worktree keeps it), even one started after the look; and a terminal that comes into the folder
   between the last look and Git's delete is left running on a folder that is gone. `force`
   closes each space whole with `space.close`, as before, once the
