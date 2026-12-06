@@ -2019,8 +2019,8 @@ fn unplaced(terminal: &str) -> Failure {
     Failure::new(
         "herdr_unavailable",
         format!(
-            "core's listing leaves out the terminal `{terminal}` the app shows, so nothing was \
-             removed: it could be in that folder. Try again, or once it is closed."
+            "core's listing does not say where the terminal `{terminal}` the app shows is, so \
+             nothing was removed: it could be in that folder. Try again, or once it is closed."
         ),
     )
 }
@@ -2055,7 +2055,9 @@ fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
     {
         let shown = space.tabs.iter().flat_map(|tab| &tab.terminals);
         for terminal in shown {
-            let Some(got) = core.iter().find(|got| got["address"] == *terminal.address) else {
+            let placed =
+                |got: &&Value| got["address"] == *terminal.address && got["cwd"].is_string();
+            let Some(got) = core.iter().find(placed) else {
                 return Err(unplaced(&terminal.address));
             };
             let id = space.id.as_str();
@@ -2419,6 +2421,9 @@ exit 0
                     let mut got: Value = serde_json::from_str(&said.unwrap_or_default())
                         .unwrap_or_else(|_| json!({}));
                     got["address"] = json!(address);
+                    if got["cwd"].is_null() {
+                        got["cwd"] = json!("/src/alpha");
+                    }
                     got
                 })
                 .collect();
@@ -5878,18 +5883,27 @@ exit 0
 
         let listed = fs::read_to_string(rig.at("hc.--json")).unwrap();
         let mut listed: Value = serde_json::from_str(&listed).unwrap();
+        let complete = listed.clone();
         let terminals = listed["terminals"].as_array_mut().unwrap();
         terminals.retain(|terminal| terminal["address"] != "t9");
-        rig.says("hc --json", &listed);
-        for force in [false, true] {
-            let arguments = json!({"path": fix, "force": force});
-            let unplaced = rig.failure("herdr_remove_worktree", arguments);
-            assert_eq!(unplaced["code"], "herdr_unavailable");
-            let said = unplaced["message"].as_str().unwrap();
-            assert!(said.contains("`t9`"), "the terminal core left out: {said}");
-            assert!(fix.is_dir());
+        let mut nowhere = complete.clone();
+        for terminal in nowhere["terminals"].as_array_mut().unwrap() {
+            if terminal["address"] == "t9" {
+                *terminal = json!({"address": "t9"});
+            }
         }
-        rig.core_lists();
+        for (listed, why) in [(listed, "left out"), (nowhere, "listed with no folder")] {
+            rig.says("hc --json", &listed);
+            for force in [false, true] {
+                let arguments = json!({"path": fix, "force": force});
+                let unplaced = rig.failure("herdr_remove_worktree", arguments);
+                assert_eq!(unplaced["code"], "herdr_unavailable", "{why}");
+                let said = unplaced["message"].as_str().unwrap();
+                assert!(said.contains("`t9`"), "{why}: {said}");
+                assert!(fix.is_dir());
+            }
+        }
+        rig.says("hc --json", &complete);
 
         rig.caller_terminal = Some("t1");
         let forced = json!({"path": fix, "force": true});
