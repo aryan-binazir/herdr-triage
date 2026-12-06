@@ -1009,23 +1009,8 @@ fn the_threads_feed_prints_what_herdr_threads_answers_with_a_change_counter_and_
     assert_eq!(keys(&fed), ["threads", "more"]);
     let rows = fed["threads"].as_array().unwrap();
     assert_eq!(
-        keys(&rows[0]),
-        [
-            "thread",
-            "title",
-            "agent",
-            "state",
-            "parked",
-            "snoozed_until",
-            "pinned",
-            "open",
-            "pane_id",
-            "where",
-            "cwd",
-            "mine",
-            "state_change_seq",
-            "changed_at"
-        ]
+        keys(&rows[0]).join(" "),
+        "thread title agent state parked snoozed_until pinned open pane_id where cwd mine state_change_seq changed_at"
     );
     let counters: Vec<(&Value, &Value)> = rows
         .iter()
