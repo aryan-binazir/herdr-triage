@@ -16,10 +16,11 @@ use super::config::{Config, HARNESSES};
 use super::ops::{
     Awaited, Done, Failure, GONE, KEY_GAP, LIST_DEFAULT, LaunchArgs, NEVER_STOPPED, NOT_MID_TURN,
     ReadArgs, RemoveArgs, Run, SENT, Tool, WAIT_DEFAULT_MS, WAIT_MAX_MS, WaitArgs, after_interrupt,
-    after_launch, after_wait, busy_agent, cancelled, capabilities, decode, interrupt_keys,
-    moved_to_retire, one_line, out_of_time, own_thread, own_worktree, read_properties,
-    remove_worktree_properties, removed, rfc3339, selection_json, slug, snooze_until,
-    stopped_thread, suffix, transcript_read, typeable, wait_threads, waited_for_several,
+    after_launch, after_wait, busy_agent, cancelled, capabilities, decode, for_its_action,
+    interrupt_keys, moved_to_retire, one_line, out_of_time, own_thread, own_worktree,
+    read_properties, remove_worktree_properties, removed, rfc3339, selection_json, slug,
+    snooze_until, stopped_thread, suffix, transcript_read, typeable, wait_thread, wait_threads,
+    waited_for_several,
 };
 use crate::herdr::compact_screen;
 use crate::transcript::{self, Roots, Unavailable};
@@ -892,9 +893,9 @@ fn thread_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_wait",
             title: "Wait for an agent",
-            description: "Wait until a thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn. Pass `threads` in place of `thread` to wait on several: it returns when the first stops, with every one at rest by then under `stopped`, each as a wait on it alone answers (one no longer listed says so in its `next`), and the ids still going under `working`.",
+            description: "Wait until a thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn. Takes exactly one of `thread` and `threads`. Pass `threads` to wait on several: it returns when the first stops, with every one at rest by then under `stopped`, each as a wait on it alone answers (one no longer listed says so in its `next`), and the ids still going under `working`.",
             properties: json!({
-                "thread": thread,
+                "thread": wait_thread(&thread),
                 "threads": wait_threads(),
                 "timeout_ms": {"type": "integer", "minimum": 0, "description": format!("Default {WAIT_DEFAULT_MS}; kept between 1 and {WAIT_MAX_MS}.")},
             }),
@@ -940,13 +941,13 @@ fn triage_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_organize",
             title: "Triage a thread",
-            description: "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze / wake: hide it until `until` or for `minutes`. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing; a snooze asked for again starts over. Snoozing puts the thread's tab away without closing it: its agent keeps running, and the app brings the tab back when the agent finishes or blocks. Pinning a put-away thread, or marking it unread, brings it back too. Marking a working or blocked agent unread is refused with `agent_working` or `agent_blocked`. Settling is herdr_retire's.",
+            description: "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze: hide it until `until` or for `minutes`, exactly one of the two. wake: end a snooze. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing; a snooze asked for again starts over. Snoozing puts the thread's tab away without closing it: its agent keeps running, and the app brings the tab back when the agent finishes or blocks. Pinning a put-away thread, or marking it unread, brings it back too. Marking a working or blocked agent unread is refused with `agent_working` or `agent_blocked`. Settling is herdr_retire's.",
             properties: json!({
                 "action": {"type": "string", "enum": Verb::LISTED},
                 "thread": thread.clone(),
-                "until": {"type": "string", "description": "For snooze: an RFC 3339 time with its offset."},
-                "minutes": {"type": "integer", "minimum": 1, "description": "For snooze: how long from now."},
-                "title": {"type": "string", "description": "For rename."},
+                "until": {"type": "string", "description": "For snooze only: an RFC 3339 time with its offset. Pass this or `minutes`, not both."},
+                "minutes": {"type": "integer", "minimum": 1, "description": "For snooze only: how long from now. Pass this or `until`, not both."},
+                "title": {"type": "string", "description": "For rename only."},
             }),
             required: &["action", "thread"],
             read_only: false,
@@ -1916,6 +1917,8 @@ fn retire_tool(call: &Call, arguments: Value) -> Done {
 
 fn triage(call: &Call, args: &Organize) -> Done {
     let id = args.thread.as_str();
+    let (until, title) = (args.until.as_deref(), args.title.as_deref());
+    for_its_action(args.action, until, args.minutes, title)?;
     let snooze = args.snooze_labels((call.app.now_ms)())?;
     let listing = call.listing()?;
     let thread = call.find(&listing, id)?;
@@ -4248,6 +4251,25 @@ exit 0
     }
 
     #[test]
+    fn an_argument_meant_for_another_action_is_refused_before_the_app_is_asked() {
+        let rig = rig();
+        triaged(&rig);
+        for (action, with, value, takes) in [
+            ("rename", "minutes", json!(-1), "snooze"),
+            ("pin", "until", json!("2099-01-01T00:00:00Z"), "snooze"),
+            ("pin", "title", json!("pinned"), "rename"),
+        ] {
+            let mut arguments = json!({"action": action, "thread": "t1"});
+            arguments[with] = value;
+            let error = rig.failure("herdr_organize", arguments.clone());
+            assert_eq!(error["code"], "invalid_arguments", "{arguments}");
+            let said = error["message"].as_str().unwrap();
+            assert!(said.contains(&format!("`{with}` is for {takes}")), "{said}");
+        }
+        assert!(rig.ran().is_empty());
+    }
+
+    #[test]
     fn pinning_or_marking_unread_brings_a_put_away_thread_back() {
         let rig = rig();
         triaged(&rig);
@@ -5767,6 +5789,10 @@ exit 0
         let rig = rig();
         let listed = rig.request("tools/list", json!({}));
         crate::mcp::tests::takes_the_arguments_it_lists(
+            &listed["tools"],
+            &mut |name, arguments| rig.tool(name, arguments),
+        );
+        crate::mcp::tests::refuses_what_its_schemas_forbid(
             &listed["tools"],
             &mut |name, arguments| rig.tool(name, arguments),
         );

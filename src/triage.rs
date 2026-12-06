@@ -1333,8 +1333,12 @@ impl State {
         let Some(record) = self.records.get_mut(key) else {
             return;
         };
+        let title = title.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+        if record.title == title {
+            return;
+        }
         let before = Triage::of(record);
-        record.title = title.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+        record.title = title;
         record.touch(now);
         self.remember(key, before);
     }
@@ -1439,9 +1443,6 @@ impl State {
                 }),
             None => self.records.get_mut(key).ok_or_else(gone)?,
         };
-        record.touch(now);
-        let before = Triage::of(record);
-        let seq = live_agent.map_or(record.last_seq, |agent| agent.seq);
         if let Some(refusal) = refused {
             return Err(refusal);
         }
@@ -1450,6 +1451,9 @@ impl State {
         {
             return Err(Refusal("that time has passed".into()));
         }
+        record.touch(now);
+        let before = Triage::of(record);
+        let seq = live_agent.map_or(record.last_seq, |agent| agent.seq);
         let live = live_agent.is_some();
         let unpark = |record: &mut Record| {
             record.park = None;
@@ -1785,6 +1789,34 @@ mod tests {
         assert_eq!(state.records["k"].touched_at, 1_060);
         state.rename("k", Some("title".into()), 1_061);
         assert_eq!(state.records["k"].touched_at, 1_061);
+    }
+
+    #[test]
+    fn renaming_a_thread_to_the_title_it_has_changes_nothing() {
+        let k = resumable("k", Status::Idle, 1);
+        let mut state = State::default();
+        state.reconcile(GEN, std::slice::from_ref(&k), NOW);
+        state.rename("k", Some("title".into()), NOW);
+        state.reconcile(GEN, &[], NOW + 1);
+        state.reconcile(GEN, &[], NOW + 12);
+        assert!(!state.records["k"].live);
+        let before = state.clone();
+        state.rename("k", Some(" title ".into()), NOW + 100);
+        assert_eq!(state, before, "a closed thread is kept no longer for it");
+    }
+
+    #[test]
+    fn a_refused_action_keeps_a_closed_thread_no_longer() {
+        let k = resumable("k", Status::Idle, 1);
+        let mut state = State::default();
+        state.reconcile(GEN, std::slice::from_ref(&k), NOW);
+        state.reconcile(GEN, &[], NOW + 1);
+        state.reconcile(GEN, &[], NOW + 12);
+        assert!(!state.records["k"].live);
+        let before = state.clone();
+        let passed = state.apply("k", None, Action::Snooze(NOW + 50), NOW + 100);
+        assert_eq!(passed, Err(Refusal("that time has passed".into())));
+        assert_eq!(state, before);
     }
 
     #[test]

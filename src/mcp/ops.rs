@@ -462,9 +462,9 @@ fn thread_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_wait",
             title: "Wait for an agent",
-            description: "Wait until an open thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn. Pass `threads` in place of `thread` to wait on several: it returns when the first stops, with every one at rest by then under `stopped`, each as a wait on it alone answers (one closed or no longer listed says so in its `next`), and the ids still going under `working`.",
+            description: "Wait until an open thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn. Takes exactly one of `thread` and `threads`. Pass `threads` to wait on several: it returns when the first stops, with every one at rest by then under `stopped`, each as a wait on it alone answers (one closed or no longer listed says so in its `next`), and the ids still going under `working`.",
             properties: json!({
-                "thread": thread,
+                "thread": wait_thread(&thread),
                 "threads": wait_threads(),
                 "timeout_ms": {"type": "integer", "minimum": 0, "description": format!("Default {WAIT_DEFAULT_MS}; kept between 1 and {WAIT_MAX_MS}.")},
             }),
@@ -510,13 +510,13 @@ fn triage_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_organize",
             title: "Triage a thread",
-            description: "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze / wake: hide it until `until` or for `minutes`. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing; a snooze asked for again starts over. Snoozing closes the agent's pane when the agent can be reopened later and is neither working nor blocked; closing the last pane of a workspace leaves a blank tab there. Settling, forgetting and undo are herdr_retire's.",
+            description: "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze: hide it until `until` or for `minutes`, exactly one of the two. wake: end a snooze. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing; a snooze asked for again starts over. Snoozing closes the agent's pane when the agent can be reopened later and is neither working nor blocked; closing the last pane of a workspace leaves a blank tab there. Settling, forgetting and undo are herdr_retire's.",
             properties: json!({
                 "action": {"type": "string", "enum": Verb::LISTED},
                 "thread": thread,
-                "until": {"type": "string", "description": "For snooze: an RFC 3339 time with its offset."},
-                "minutes": {"type": "integer", "minimum": 1, "description": "For snooze: how long from now."},
-                "title": {"type": "string", "description": "For rename."},
+                "until": {"type": "string", "description": "For snooze only: an RFC 3339 time with its offset. Pass this or `minutes`, not both."},
+                "minutes": {"type": "integer", "minimum": 1, "description": "For snooze only: how long from now. Pass this or `until`, not both."},
+                "title": {"type": "string", "description": "For rename only."},
             }),
             required: &["action", "thread"],
             read_only: false,
@@ -559,10 +559,15 @@ pub(super) fn remove_worktree_properties() -> Value {
     })
 }
 
+pub(super) fn wait_thread(thread: &Value) -> Value {
+    let one = thread["description"].as_str().unwrap_or_default();
+    json!({"type": "string", "description": format!("{one} Pass this or `threads`, not both.")})
+}
+
 pub(super) fn wait_threads() -> Value {
     json!({
         "type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": WAIT_MAX_THREADS,
-        "description": "Thread ids to wait on together, in place of `thread`: pass one or the other.",
+        "description": "Thread ids to wait on together, in place of `thread`: pass exactly one of the two.",
     })
 }
 
@@ -598,6 +603,24 @@ pub(super) fn decode<T: for<'de> Deserialize<'de>>(arguments: Value) -> Result<T
     } else {
         arguments
     };
+    let invalid = |(name, given): (&String, &Value)| {
+        let found = if given.is_null() {
+            "null (leave it out instead)"
+        } else {
+            "an object"
+        };
+        Failure::new(
+            "invalid_arguments",
+            format!("`{name}`: invalid type: {found}"),
+        )
+    };
+    let given = arguments.as_object().into_iter().flatten();
+    if let Some(mistyped) = given
+        .clone()
+        .find(|(_, given)| given.is_null() || given.is_object())
+    {
+        return Err(invalid(mistyped));
+    }
     serde_json::from_value(arguments)
         .map_err(|error| Failure::new("invalid_arguments", error.to_string()))
 }
@@ -1244,7 +1267,7 @@ pub(super) fn read_properties(thread: &Value) -> Value {
     json!({
         "thread": thread,
         "source": {"type": "string", "enum": ["screen", "transcript"], "description": "`screen` (the default): the terminal's rows as `text`. `transcript`: what the user and the agent last said as `messages`, read from the agent's own session file."},
-        "lines": {"type": "integer", "minimum": 0, "description": format!("Rows of the screen to read. Default {READ_DEFAULT_LINES}; kept between 1 and {READ_MAX_LINES}.")},
+        "lines": {"type": "integer", "minimum": 0, "description": format!("Rows of the screen to read; not used for a transcript. Default {READ_DEFAULT_LINES}; kept between 1 and {READ_MAX_LINES}.")},
         "max_chars": {"type": "integer", "minimum": 0, "description": format!("Keep this much of the end. Default {READ_DEFAULT_CHARS}; kept between 1 and {READ_MAX_CHARS}.")},
     })
 }
@@ -1332,11 +1355,6 @@ impl WaitArgs {
             timeout_ms: Option<u64>,
         }
         let refused = |why: &str| Err(Failure::new("invalid_arguments", why));
-        if arguments["thread"].is_null() && arguments.get("thread").is_some()
-            || arguments["threads"].is_null() && arguments.get("threads").is_some()
-        {
-            return refused("`thread` and `threads` take an id and a list of ids, not null");
-        }
         let args: Args = decode(arguments)?;
         let awaited = match (args.thread, args.threads) {
             (Some(thread), None) => Awaited::One(thread),
@@ -1731,6 +1749,33 @@ struct OrganizeArgs {
     title: Option<String>,
 }
 
+/// `until` and `minutes` are snooze's and `title` is rename's: on another action they would be
+/// dropped unsaid.
+pub(super) fn for_its_action(
+    action: impl Serialize,
+    until: Option<&str>,
+    minutes: Option<i64>,
+    title: Option<&str>,
+) -> Result<(), Failure> {
+    let action = serde_json::to_value(action).unwrap_or_default();
+    let action = action.as_str().unwrap_or_default();
+    let given = [
+        ("until", "snooze", until.is_some()),
+        ("minutes", "snooze", minutes.is_some()),
+        ("title", "rename", title.is_some()),
+    ];
+    match given
+        .iter()
+        .find(|(_, takes, given)| *given && *takes != action)
+    {
+        Some((name, takes, _)) => Err(Failure::new(
+            "invalid_arguments",
+            format!("`{name}` is for {takes}, not {action}: leave it out"),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// The unix time a snooze asked for with `until` or `minutes` ends.
 pub(super) fn snooze_until(
     until: Option<&str>,
@@ -1738,6 +1783,9 @@ pub(super) fn snooze_until(
     now: i64,
 ) -> Result<i64, Failure> {
     let invalid = |message: &str| Failure::new("invalid_arguments", message);
+    if minutes.is_some_and(|minutes| minutes < 1) {
+        return Err(invalid("`minutes` must be at least 1"));
+    }
     let until = match (until, minutes) {
         (Some(at), None) => DateTime::parse_from_rfc3339(at)
             .map_err(|_| {
@@ -1756,6 +1804,8 @@ pub(super) fn snooze_until(
 fn organize_tool(call: &mut Call, arguments: Value) -> Done {
     moved_to_retire(&arguments, &["settle", "forget", "undo"])?;
     let args: OrganizeArgs = decode(arguments)?;
+    let (until, title) = (args.until.as_deref(), args.title.as_deref());
+    for_its_action(args.action, until, args.minutes, title)?;
     let action = match args.action {
         Verb::Rename => None,
         Verb::Unsettle => Some(Action::Ensure(Want::Unsettled)),

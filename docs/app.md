@@ -71,8 +71,8 @@ the app:
   Codex with its app-server) asks first: `y` closes it for good, `n` settles it and keeps it
   running with its tab put away (`tab.settle`). A reopened thread is a new agent, so it does
   not keep its pin, and the reopen can't be undone. Closed threads are forgotten after 30 days
-  untouched unless pinned. The MCP server sees only open threads, and its `settle` puts the tab
-  away without closing it.
+  untouched unless pinned. The MCP server sees only open threads, and its `herdr_retire` tool's
+  `settle` puts the tab away without closing it.
 - **Snooze puts the thread's tab away** with the app's own `tab.settle`; the agent keeps
   running. The shipped tab bar still lists a put-away tab; `tab.next` and `tab.prev` skip it.
 - **The app brings a put-away tab back** by itself when its agent finishes or blocks. For a
@@ -85,8 +85,9 @@ the app:
   resumed closes its own pane and leaves the tab), and a snooze waits for it. An undo then
   puts back the rest and leaves the tab out.
 - **A blocked agent is not left put away**, in whatever way its tab got there, unless you
-  snoozed it as it stood; that one comes back when it asks again. Over MCP, `settle` is
-  refused and `snooze` leaves the tab out in the same way.
+  snoozed it as it stood; that one comes back when it asks again. Over MCP, `herdr_retire`'s
+  `settle` is refused in the same way, and `herdr_organize`'s `snooze` of an agent beside a
+  blocked one is written but leaves the tab out until nothing holds it there.
 - **The list keeps it true.** Waking a snooze on time, putting a finished snoozed agent away
   again and reading an unread you came back to are the mod's doing,
   every five seconds while a layout with the list is open. Whenever the MCP server lists

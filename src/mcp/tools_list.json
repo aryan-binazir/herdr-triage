@@ -149,7 +149,7 @@
           "lines": {
             "type": "integer",
             "minimum": 0,
-            "description": "Rows of the screen to read. Default 100; kept between 1 and 2000."
+            "description": "Rows of the screen to read; not used for a transcript. Default 100; kept between 1 and 2000."
           },
           "max_chars": {
             "type": "integer",
@@ -172,13 +172,13 @@
     {
       "name": "herdr_wait",
       "title": "Wait for an agent",
-      "description": "Wait until an open thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn. Pass `threads` in place of `thread` to wait on several: it returns when the first stops, with every one at rest by then under `stopped`, each as a wait on it alone answers (one closed or no longer listed says so in its `next`), and the ids still going under `working`.",
+      "description": "Wait until an open thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn. Takes exactly one of `thread` and `threads`. Pass `threads` to wait on several: it returns when the first stops, with every one at rest by then under `stopped`, each as a wait on it alone answers (one closed or no longer listed says so in its `next`), and the ids still going under `working`.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "thread": {
             "type": "string",
-            "description": "A thread id from herdr_threads or herdr_launch, or its pane id."
+            "description": "A thread id from herdr_threads or herdr_launch, or its pane id. Pass this or `threads`, not both."
           },
           "threads": {
             "type": "array",
@@ -187,7 +187,7 @@
             },
             "minItems": 1,
             "maxItems": 20,
-            "description": "Thread ids to wait on together, in place of `thread`: pass one or the other."
+            "description": "Thread ids to wait on together, in place of `thread`: pass exactly one of the two."
           },
           "timeout_ms": {
             "type": "integer",
@@ -266,7 +266,7 @@
     {
       "name": "herdr_organize",
       "title": "Triage a thread",
-      "description": "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze / wake: hide it until `until` or for `minutes`. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing; a snooze asked for again starts over. Snoozing closes the agent's pane when the agent can be reopened later and is neither working nor blocked; closing the last pane of a workspace leaves a blank tab there. Settling, forgetting and undo are herdr_retire's.",
+      "description": "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze: hide it until `until` or for `minutes`, exactly one of the two. wake: end a snooze. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing; a snooze asked for again starts over. Snoozing closes the agent's pane when the agent can be reopened later and is neither working nor blocked; closing the last pane of a workspace leaves a blank tab there. Settling, forgetting and undo are herdr_retire's.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -290,16 +290,16 @@
           },
           "until": {
             "type": "string",
-            "description": "For snooze: an RFC 3339 time with its offset."
+            "description": "For snooze only: an RFC 3339 time with its offset. Pass this or `minutes`, not both."
           },
           "minutes": {
             "type": "integer",
             "minimum": 1,
-            "description": "For snooze: how long from now."
+            "description": "For snooze only: how long from now. Pass this or `until`, not both."
           },
           "title": {
             "type": "string",
-            "description": "For rename."
+            "description": "For rename only."
           }
         },
         "required": [
