@@ -1997,18 +1997,27 @@ fn interrupt_tool(call: &mut Call, arguments: Value) -> Done {
     Ok(result)
 }
 
-pub fn threads_tool(call: &mut Call, arguments: Value) -> Done {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Args {
-        project: Option<String>,
-        #[serde(default)]
-        mine: bool,
-        #[serde(default)]
-        include_settled: bool,
-        limit: Option<usize>,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ThreadsArgs {
+    pub(super) project: Option<String>,
+    #[serde(default)]
+    pub(super) mine: bool,
+    #[serde(default)]
+    pub(super) include_settled: bool,
+    limit: Option<usize>,
+}
+
+impl ThreadsArgs {
+    pub(super) fn page(&self, rows: impl ExactSizeIterator<Item = Value>) -> Value {
+        let limit = self.limit.unwrap_or(LIST_DEFAULT).max(1);
+        let more = rows.len().saturating_sub(limit);
+        json!({"threads": rows.take(limit).collect::<Vec<_>>(), "more": more})
     }
-    let args: Args = decode(arguments)?;
+}
+
+pub fn threads_tool(call: &mut Call, arguments: Value) -> Done {
+    let args: ThreadsArgs = decode(arguments)?;
     let threads = call.threads()?;
     let workspaces = match args.project {
         Some(_) => call.workspaces()?,
@@ -2027,11 +2036,7 @@ pub fn threads_tool(call: &mut Call, arguments: Value) -> Done {
     };
     let mut listed: Vec<&Item> = threads.items.iter().filter(wanted).collect();
     listed.sort_by_key(|item| !threads.mine(item));
-    let limit = args.limit.unwrap_or(LIST_DEFAULT).max(1);
-    Ok(json!({
-        "threads": listed.iter().take(limit).map(|item| threads.describe(item)).collect::<Vec<_>>(),
-        "more": listed.len().saturating_sub(limit),
-    }))
+    Ok(args.page(listed.iter().map(|item| threads.describe(item))))
 }
 
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]

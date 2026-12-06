@@ -1003,9 +1003,20 @@ fn the_threads_feed_prints_what_herdr_threads_answers_with_a_change_counter_and_
     ]);
     let printed = herdr.run(&["threads", "--json"]);
     let fed: Value = serde_json::from_slice(&printed.stdout).unwrap();
-    assert_eq!(fed, herdr.mcp_tool("herdr_threads", &json!({})));
+    let answered = herdr.mcp_tool("herdr_threads", &json!({}));
+    assert_eq!(
+        fed.to_string(),
+        answered.to_string(),
+        "in the same key order"
+    );
 
+    let keys = |row: &Value| row.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&fed), ["threads", "more"]);
     let rows = fed["threads"].as_array().unwrap();
+    assert_eq!(
+        keys(&rows[0]).join(" "),
+        "thread title agent state parked snoozed_until pinned open pane_id where cwd mine state_change_seq changed_at"
+    );
     let counters: Vec<(&Value, &Value)> = rows
         .iter()
         .map(|row| (&row["pane_id"], &row["state_change_seq"]))

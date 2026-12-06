@@ -14,13 +14,13 @@ use super::Env;
 use super::checkout::{self, Linked, Removal};
 use super::config::Config;
 use super::ops::{
-    Awaited, Backend, Done, Failure, GONE, KEY_GAP, LIST_DEFAULT, LaunchArgs, Member,
-    NEVER_STOPPED, NOT_MID_TURN, NoArgs, Project, ReadArgs, RemoveArgs, Run, SENT, Tool,
-    UNSURE_NEXT, WaitArgs, after_interrupt, after_launch, after_wait, busy_agent, cancelled,
-    capabilities, checked_now, decode, for_its_action, grouped, in_use, interrupt_keys,
-    list_projects, lookup_project, moved_to_retire, one_line, out_of_time, own_thread,
-    own_worktree, removed, rfc3339, selection_json, slug, snooze_until, stopped_thread, suffix,
-    tools_of, transcript_read, typeable, waited_for_several,
+    Awaited, Backend, Done, Failure, GONE, KEY_GAP, LaunchArgs, Member, NEVER_STOPPED,
+    NOT_MID_TURN, NoArgs, Project, ReadArgs, RemoveArgs, Run, SENT, ThreadsArgs, Tool, UNSURE_NEXT,
+    WaitArgs, after_interrupt, after_launch, after_wait, busy_agent, cancelled, capabilities,
+    checked_now, decode, for_its_action, grouped, in_use, interrupt_keys, list_projects,
+    lookup_project, moved_to_retire, one_line, out_of_time, own_thread, own_worktree, removed,
+    rfc3339, selection_json, slug, snooze_until, stopped_thread, suffix, tools_of, transcript_read,
+    typeable, waited_for_several,
 };
 use crate::herdr::compact_screen;
 use crate::transcript::{self, Roots, Unavailable};
@@ -2172,17 +2172,7 @@ fn interrupt_tool(call: &Call, arguments: Value) -> Done {
 }
 
 pub(super) fn threads_tool(call: &Call, arguments: Value) -> Done {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Args {
-        project: Option<String>,
-        #[serde(default)]
-        mine: bool,
-        #[serde(default)]
-        include_settled: bool,
-        limit: Option<usize>,
-    }
-    let args: Args = decode(arguments)?;
+    let args: ThreadsArgs = decode(arguments)?;
     let listing = call.listing()?;
     let project = match args.project.as_deref() {
         Some(query) => Some(find_project(&listing, query, false)?),
@@ -2206,11 +2196,7 @@ pub(super) fn threads_tool(call: &Call, arguments: Value) -> Done {
     let wanted = |t: &Thread| (!args.mine || t.mine) && (args.include_settled || !t.settled());
     let mut listed: Vec<Thread> = read.into_iter().filter(wanted).collect();
     listed.sort_by_key(|thread| (!thread.mine, thread.order()));
-    let limit = args.limit.unwrap_or(LIST_DEFAULT).max(1);
-    Ok(json!({
-        "threads": listed.iter().take(limit).map(Thread::describe).collect::<Vec<_>>(),
-        "more": listed.len().saturating_sub(limit),
-    }))
+    Ok(args.page(listed.iter().map(Thread::describe)))
 }
 
 fn keep_up(call: &Call, threads: &mut [Thread]) {
@@ -3895,9 +3881,21 @@ done
         );
         let only_mine = rig.ok("herdr_threads", json!({"mine": true}));
         assert_eq!(only_mine["threads"].as_array().unwrap().len(), 1);
+        let keys: Vec<&str> = only_mine["threads"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys.join(" "),
+            "thread title agent state parked snoozed_until woke pinned open pane_id where cwd mine changed_at turn"
+        );
         let first = rig.ok("herdr_threads", json!({"limit": 1}));
         assert_eq!(first["threads"][0]["thread"], "t2");
         assert_eq!(first["more"], 2);
+        let none = rig.ok("herdr_threads", json!({"limit": 0}));
+        assert_eq!(none, first, "0 counts as 1");
     }
 
     #[test]
@@ -3978,6 +3976,28 @@ done
         rig.fails("hc get t2", 4, &down.to_string());
         let error = rig.failure("herdr_threads", json!({}));
         assert_eq!(error["code"], "unreachable", "any other failure is one");
+    }
+
+    #[test]
+    fn the_thread_list_refuses_arguments_it_does_not_take_before_the_app_is_asked() {
+        let rig = rig();
+        for (arguments, refused) in [
+            (
+                json!({"limit": -1}),
+                "invalid value: integer `-1`, expected usize",
+            ),
+            (
+                json!({"open": true}),
+                "unknown field `open`, expected one of `project`, `mine`, `include_settled`, `limit`",
+            ),
+        ] {
+            let error = rig.failure("herdr_threads", arguments);
+            assert_eq!(
+                (&error["code"], &error["message"]),
+                (&json!("invalid_arguments"), &json!(refused))
+            );
+        }
+        assert!(rig.ran().is_empty());
     }
 
     fn kept_up(rig: &Rig) -> (Vec<Value>, Vec<String>) {
