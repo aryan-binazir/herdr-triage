@@ -1725,110 +1725,156 @@ fn two_server_processes_sending_together_to_one_agent_do_not_both_type() {
     );
 }
 
-/// A picker running on a terminal of its own, which is not its controlling terminal: closing it
-/// sends the picker no signal.
-struct OnATerminal {
-    picker: std::process::Child,
-    terminal: std::fs::File,
-}
+/// The picker on a terminal of its own. Linux only: the terminal has to be opened so that no
+/// process another test starts inherits it, which only Linux offers in one step.
+#[cfg(target_os = "linux")]
+mod on_a_terminal {
+    use super::*;
 
-impl OnATerminal {
-    fn open(herdr: &FakeHerdr) -> Self {
-        use nix::fcntl::OFlag;
-        use std::io::Read;
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::process::Stdio;
+    /// A picker running on a terminal of its own, which is not its controlling terminal: closing it
+    /// sends the picker no signal.
+    struct OnATerminal {
+        picker: std::process::Child,
+        terminal: std::fs::File,
+    }
 
-        // Neither end may be inherited by a process another test starts, which would keep the
-        // terminal open after this test closes it.
-        let flags = OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC;
-        let terminal = nix::pty::posix_openpt(flags).unwrap();
-        nix::pty::grantpt(&terminal).unwrap();
-        nix::pty::unlockpt(&terminal).unwrap();
-        let name = nix::pty::ptsname_r(&terminal).unwrap();
-        let pane = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .custom_flags(OFlag::O_NOCTTY.bits())
-            .open(name)
-            .unwrap();
-        let size = rustix::termios::Winsize {
-            ws_row: 40,
-            ws_col: 120,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        rustix::termios::tcsetwinsize(&pane, size).unwrap();
-        let picker = herdr
-            .command(&["picker"])
-            .stdin(Stdio::from(pane.try_clone().unwrap()))
-            .stdout(Stdio::from(pane.try_clone().unwrap()))
-            .stderr(Stdio::from(pane))
-            .spawn()
-            .unwrap();
-        let mut terminal = std::fs::File::from(std::os::fd::OwnedFd::from(terminal));
-        let mut drawn = Vec::new();
-        while !String::from_utf8_lossy(&drawn).contains("to search") {
-            let mut bytes = [0; 4096];
-            let read = terminal.read(&mut bytes).unwrap();
-            assert_ne!(read, 0, "the picker left before drawing");
-            drawn.extend_from_slice(&bytes[..read]);
+    impl OnATerminal {
+        fn open(herdr: &FakeHerdr) -> Self {
+            use nix::fcntl::OFlag;
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::process::Stdio;
+
+            // Neither end may be inherited by a process another test starts, which would keep the
+            // terminal open after this test closes it.
+            let flags = OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC;
+            let terminal = nix::pty::posix_openpt(flags).unwrap();
+            nix::pty::grantpt(&terminal).unwrap();
+            nix::pty::unlockpt(&terminal).unwrap();
+            let name = nix::pty::ptsname_r(&terminal).unwrap();
+            let pane = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .custom_flags(OFlag::O_NOCTTY.bits())
+                .open(name)
+                .unwrap();
+            let size = rustix::termios::Winsize {
+                ws_row: 40,
+                ws_col: 120,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            rustix::termios::tcsetwinsize(&pane, size).unwrap();
+            let picker = herdr
+                .command(&["picker"])
+                .stdin(Stdio::from(pane.try_clone().unwrap()))
+                .stdout(Stdio::from(pane.try_clone().unwrap()))
+                .stderr(Stdio::from(pane))
+                .spawn()
+                .unwrap();
+            let terminal = std::fs::File::from(std::os::fd::OwnedFd::from(terminal));
+            let mut on_a_terminal = Self { picker, terminal };
+            on_a_terminal.shows("to search");
+            on_a_terminal
         }
-        // Having drawn, it waits for a key a tenth of a second at a time: by now it is waiting.
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        Self { picker, terminal }
-    }
 
-    fn signal(&self, signal: nix::sys::signal::Signal) {
-        let picker = nix::unistd::Pid::from_raw(self.picker.id().try_into().unwrap());
-        nix::sys::signal::kill(picker, signal).unwrap();
-    }
+        /// Types `keys` and gives the picker time to take them and go back to waiting for a key.
+        fn typing(&mut self, keys: &[u8]) {
+            use std::io::Write;
 
-    /// The picker's exit status, once it leaves by itself.
-    fn left(mut self, what: &str) -> std::process::ExitStatus {
-        let asked = std::time::Instant::now();
-        loop {
-            if let Some(status) = self.picker.try_wait().unwrap() {
-                return status;
+            self.terminal.write_all(keys).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+
+        fn shows(&mut self, text: &str) {
+            use rustix::event::{PollFd, PollFlags, poll};
+            use std::io::Read;
+
+            let mut drawn = Vec::new();
+            while !String::from_utf8_lossy(&drawn).contains(text) {
+                let mut readable = [PollFd::new(&self.terminal, PollFlags::IN)];
+                assert_ne!(
+                    poll(&mut readable, 10_000).unwrap(),
+                    0,
+                    "the picker drew no {text} in ten seconds"
+                );
+                let mut bytes = [0; 4096];
+                let read = self.terminal.read(&mut bytes).unwrap();
+                drawn.extend_from_slice(&bytes[..read]);
             }
-            if asked.elapsed() >= std::time::Duration::from_secs(2) {
-                self.picker.kill().unwrap();
-                self.picker.wait().unwrap();
-                panic!("the picker was still running two seconds after {what}");
+            // Having drawn, it waits for a key a tenth of a second at a time: by now it is
+            // waiting.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+
+        fn signal(&self, signal: nix::sys::signal::Signal) {
+            let picker = nix::unistd::Pid::from_raw(self.picker.id().try_into().unwrap());
+            nix::sys::signal::kill(picker, signal).unwrap();
+        }
+
+        /// The picker's exit status, once it leaves by itself.
+        fn left(&mut self, what: &str) -> std::process::ExitStatus {
+            let asked = std::time::Instant::now();
+            loop {
+                if let Some(status) = self.picker.try_wait().unwrap() {
+                    return status;
+                }
+                if asked.elapsed() >= std::time::Duration::from_secs(2) {
+                    panic!("the picker was still running two seconds after {what}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
-}
 
-#[test]
-fn the_picker_leaves_when_its_terminal_goes_away() {
-    let herdr = FakeHerdr::start(vec![agent("p1", "idle", 1)]);
-    let mut on_a_terminal = OnATerminal::open(&herdr);
-    on_a_terminal.terminal = std::fs::File::open("/dev/null").unwrap();
-
-    assert!(on_a_terminal.left("its terminal went away").success());
-}
-
-#[test]
-fn the_picker_leaves_when_signalled_to() {
-    use nix::sys::signal::Signal;
-
-    let herdr = FakeHerdr::start(vec![agent("p1", "idle", 1)]);
-    for signal in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
-        let on_a_terminal = OnATerminal::open(&herdr);
-        on_a_terminal.signal(signal);
-        assert!(on_a_terminal.left(signal.as_str()).success(), "{signal}");
+    impl Drop for OnATerminal {
+        fn drop(&mut self) {
+            let _ = self.picker.kill();
+            let _ = self.picker.wait();
+        }
     }
-}
 
-#[test]
-fn the_picker_closes_on_a_key_typed_at_its_terminal() {
-    use std::io::Write;
+    #[test]
+    fn the_picker_leaves_when_its_terminal_goes_away() {
+        let herdr = FakeHerdr::start(vec![agent("p1", "idle", 1)]);
+        let mut on_a_terminal = OnATerminal::open(&herdr);
+        on_a_terminal.terminal = std::fs::File::open("/dev/null").unwrap();
 
-    let herdr = FakeHerdr::start(vec![agent("p1", "idle", 1)]);
-    let mut on_a_terminal = OnATerminal::open(&herdr);
-    on_a_terminal.terminal.write_all(b"\x03").unwrap();
+        assert!(on_a_terminal.left("its terminal went away").success());
+    }
 
-    assert!(on_a_terminal.left("ctrl-c was typed").success());
+    #[test]
+    fn the_picker_leaves_when_signalled_to_whatever_it_is_showing() {
+        use nix::sys::signal::Signal;
+
+        let herdr = FakeHerdr::start(vec![agent("p1", "idle", 1)]);
+        for signal in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
+            let mut on_a_terminal = OnATerminal::open(&herdr);
+            on_a_terminal.signal(signal);
+            assert!(on_a_terminal.left(signal.as_str()).success(), "{signal}");
+
+            let mut searching = OnATerminal::open(&herdr);
+            searching.typing(b"/zq");
+            searching.signal(signal);
+            assert!(searching.left(signal.as_str()).success(), "{signal}");
+        }
+    }
+
+    #[test]
+    fn the_picker_leaves_when_signalled_to_with_half_an_escape_sequence_typed() {
+        let herdr = FakeHerdr::start(vec![agent("p1", "idle", 1)]);
+        let mut on_a_terminal = OnATerminal::open(&herdr);
+        on_a_terminal.typing(b"\x1b[");
+        on_a_terminal.signal(nix::sys::signal::Signal::SIGTERM);
+
+        assert!(on_a_terminal.left("SIGTERM").success());
+    }
+
+    #[test]
+    fn the_picker_closes_on_a_key_typed_at_its_terminal() {
+        let herdr = FakeHerdr::start(vec![agent("p1", "idle", 1)]);
+        let mut on_a_terminal = OnATerminal::open(&herdr);
+        on_a_terminal.typing(b"\x03");
+
+        assert!(on_a_terminal.left("ctrl-c was typed").success());
+    }
 }

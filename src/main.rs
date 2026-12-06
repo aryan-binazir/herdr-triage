@@ -14,7 +14,9 @@ mod wakers;
 #[path = "../tests/support/fake_herdr.rs"]
 mod fake_herdr;
 
+use std::fs::File;
 use std::io::{self, IsTerminal};
+use std::os::fd::AsFd;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use rustix::event::{PollFd, PollFlags};
+use rustix::termios::{self, OptionalActions, SpecialCodeIndex};
 use serde_json::Value;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
@@ -90,21 +93,43 @@ fn run_picker() -> io::Result<()> {
         signal_hook::flag::register(signal, Arc::clone(&hung_up))?;
     }
     // A terminal can go away with no signal sent, and then reads of it end at once for ever.
-    let on_a_terminal = io::stdin().is_terminal();
+    // Keys are read from stdin, or from the controlling terminal when stdin is something else.
     let stdin = io::stdin();
+    let controlling = if stdin.is_terminal() {
+        None
+    } else {
+        File::open("/dev/tty").ok()
+    };
+    let keys = controlling.as_ref().map_or(stdin.as_fd(), AsFd::as_fd);
     let told_to_leave = || {
-        let mut terminal = [PollFd::new(&stdin, PollFlags::empty())];
+        let mut terminal = [PollFd::new(&keys, PollFlags::empty())];
         let gone = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
         hung_up.load(Ordering::Relaxed)
-            || on_a_terminal
-                && matches!(rustix::event::poll(&mut terminal, 0), Ok(1..))
+            || matches!(rustix::event::poll(&mut terminal, 0), Ok(1..))
                 && terminal[0].revents().intersects(gone)
     };
     let session = Session::connect()?;
     let focus = std::env::var(herdr::PICKER_FOCUS).ok();
     let mut screen = Screen::open(session, focus.as_deref())?;
+    if told_to_leave() {
+        return Ok(());
+    }
 
-    let mut terminal = ratatui::try_init()?;
+    let mut terminal = match ratatui::try_init().and_then(|terminal| {
+        // A read with nothing to give returns at once, so half an escape sequence does not hold
+        // the picker in a read until the next key.
+        let mut modes = termios::tcgetattr(keys)?;
+        modes.special_codes[SpecialCodeIndex::VMIN] = 0;
+        modes.special_codes[SpecialCodeIndex::VTIME] = 0;
+        termios::tcsetattr(keys, OptionalActions::Now, &modes)?;
+        Ok(terminal)
+    }) {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            let _ = ratatui::try_restore();
+            return if told_to_leave() { Ok(()) } else { Err(error) };
+        }
+    };
     let started = Instant::now();
     let outcome = loop {
         if told_to_leave() {
@@ -115,7 +140,11 @@ fn run_picker() -> io::Result<()> {
         if let Err(error) = terminal.draw(|frame| screen.draw(frame, tick)) {
             break Err(error);
         }
-        match event::poll(Duration::from_millis(100)) {
+        let key_waiting = event::poll(Duration::from_millis(100));
+        if told_to_leave() {
+            break Ok(Leave::Close);
+        }
+        match key_waiting {
             Ok(true) => {}
             Ok(false) => {
                 screen.reread_herdr_if_stale();
