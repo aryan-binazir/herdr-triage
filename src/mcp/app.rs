@@ -374,16 +374,6 @@ impl Call<'_> {
         Ok(terminals)
     }
 
-    fn listed_or_asked(&self, listed: &[Value], address: &str) -> Done {
-        if let Some(got) = listed.iter().find(|got| got["address"] == address) {
-            return Ok(got.clone());
-        }
-        match self.hc(&["get", address, "--json"]) {
-            Err(gone) if gone.code == "not_found" => Ok(Value::Null),
-            got => got,
-        }
-    }
-
     fn thread<'l>(&self, place: Place<'l>) -> Result<Thread<'l>, Failure> {
         let got = self.hc(&["get", &place.terminal.address, "--json"])?;
         let until = got["labels"]["triage.until"].as_str();
@@ -2025,6 +2015,16 @@ fn triage(call: &Call, args: &Organize) -> Done {
     Ok(json!({"done": true, "thread": thread, "notes": []}))
 }
 
+fn unplaced(terminal: &str) -> Failure {
+    Failure::new(
+        "herdr_unavailable",
+        format!(
+            "core's listing leaves out the terminal `{terminal}` the app shows, so nothing was \
+             removed: it could be in that folder. Try again, or once it is closed."
+        ),
+    )
+}
+
 fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
     let args: RemoveArgs = decode(arguments)?;
     let worktree = Linked::at(Path::new(&args.path))?;
@@ -2055,10 +2055,12 @@ fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
     {
         let shown = space.tabs.iter().flat_map(|tab| &tab.terminals);
         for terminal in shown {
-            let got = call.listed_or_asked(&core, &terminal.address)?;
+            let Some(got) = core.iter().find(|got| got["address"] == *terminal.address) else {
+                return Err(unplaced(&terminal.address));
+            };
             let id = space.id.as_str();
             let folder_is_elsewhere = !spaces.contains(&id);
-            if runs_there(&got) && folder_is_elsewhere && !with_a_terminal_there.contains(&id) {
+            if runs_there(got) && folder_is_elsewhere && !with_a_terminal_there.contains(&id) {
                 with_a_terminal_there.push(id);
             }
             terminals.push((space, terminal, got));
@@ -2403,22 +2405,23 @@ exit 0
             self.core_has(terminal, labels, &state);
         }
 
-        /// Core's whole listing, made of what each `hc get` here says.
+        /// Core lists every terminal the app shows here, each as its `hc get` says.
         fn core_lists(&self) {
-            let mut terminals = Vec::new();
-            for entry in fs::read_dir(self.at("")).unwrap() {
-                let name = entry.unwrap().file_name().into_string().unwrap();
-                let Some(address) = name.strip_prefix("hc.get.") else {
-                    continue;
-                };
-                if address.contains('.') {
-                    continue;
-                }
-                let said = fs::read_to_string(self.at(&name)).unwrap();
-                let mut got: Value = serde_json::from_str(&said).unwrap();
-                got["address"] = json!(address);
-                terminals.push(got);
-            }
+            let shown = fs::read_to_string(self.at("herdr-app.ls")).unwrap();
+            let shown: Value = serde_json::from_str(&shown).unwrap();
+            let spaces = shown["spaces"].as_array().unwrap().iter();
+            let tabs = spaces.flat_map(|space| space["tabs"].as_array().unwrap());
+            let shown = tabs.flat_map(|tab| tab["terminals"].as_array().unwrap());
+            let terminals: Vec<Value> = shown
+                .filter_map(|terminal| terminal["terminal"].as_str())
+                .map(|address| {
+                    let said = fs::read_to_string(self.at(&format!("hc.get.{address}")));
+                    let mut got: Value = serde_json::from_str(&said.unwrap_or_default())
+                        .unwrap_or_else(|_| json!({}));
+                    got["address"] = json!(address);
+                    got
+                })
+                .collect();
             self.says("hc --json", &json!({"terminals": terminals}));
         }
 
@@ -5878,11 +5881,15 @@ exit 0
         let terminals = listed["terminals"].as_array_mut().unwrap();
         terminals.retain(|terminal| terminal["address"] != "t9");
         rig.says("hc --json", &listed);
-        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
-        assert_eq!(
-            kept["code"], "agent_working",
-            "a terminal core's listing left out is asked for by itself"
-        );
+        for force in [false, true] {
+            let arguments = json!({"path": fix, "force": force});
+            let unplaced = rig.failure("herdr_remove_worktree", arguments);
+            assert_eq!(unplaced["code"], "herdr_unavailable");
+            let said = unplaced["message"].as_str().unwrap();
+            assert!(said.contains("`t9`"), "the terminal core left out: {said}");
+            assert!(fix.is_dir());
+        }
+        rig.core_lists();
 
         rig.caller_terminal = Some("t1");
         let forced = json!({"path": fix, "force": true});
