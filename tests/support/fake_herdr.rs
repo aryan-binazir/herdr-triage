@@ -102,9 +102,13 @@ impl FakeHerdr {
                         store_tokens(&mut agents.lock().unwrap(), params);
                         json!({"type": "ok"})
                     }
-                    "pane.close" => close_pane(&mut agents.lock().unwrap(), &workspaces, params),
+                    "pane.close" => close_pane(&agents, &shells, &workspaces, params),
                     "worktree.remove" => remove_worktree(&agents, &workspaces, params),
                     "pane.list" => pane_list(&agents.lock().unwrap(), &shells.lock().unwrap()),
+                    "session.snapshot" => json!({"type": "session_snapshot", "snapshot": {
+                        "workspaces": *workspaces.lock().unwrap(),
+                        "panes": pane_list(&agents.lock().unwrap(), &shells.lock().unwrap())["panes"],
+                    }}),
                     "notification.show" => notification(*shown.lock().unwrap()),
                     "agent.view.set" => json!({"type": "agent_view", "active": true}),
                     method => agent_api(
@@ -123,11 +127,8 @@ impl FakeHerdr {
                     }
                 }
                 requests.lock().unwrap().push(request.clone());
-                let reply = if failing {
-                    json!({"id": request["id"], "error": {"code": *fail_code.lock().unwrap(), "message": "injected"}})
-                } else {
-                    json!({"id": request["id"], "result": result})
-                };
+                let refused = failing.then(|| fail_code.lock().unwrap().clone());
+                let reply = reply(&request["id"], &result, refused);
                 answer(writer, &request["method"], &reply, (&held_method, &held));
             }
         });
@@ -340,6 +341,7 @@ fn agent_api(
             json!({"type": "pane_info", "pane": {
                 "pane_id": pane, "workspace_id": workspace, "terminal_id": terminal,
                 "cwd": found.map(|a| a["cwd"].clone()),
+                "agent_status": found.map(|a| a["agent_status"].clone()),
             }})
         }
         "agent.explain" => {
@@ -465,12 +467,31 @@ fn remove_worktree(
            "forced": params["force"]})
 }
 
-fn close_pane(agents: &mut Vec<Value>, workspaces: &Mutex<Vec<Value>>, params: &Value) -> Value {
-    let closed = agents.iter().find(|a| a["pane_id"] == params["pane_id"]);
-    if let Some(workspace) = closed.map(|a| a["workspace_id"].clone()) {
-        count_panes(workspaces, &workspace, -1);
+fn reply(id: &Value, result: &Value, refused: Option<String>) -> Value {
+    let refused = refused.or_else(|| result.is_null().then(|| "pane_not_found".to_owned()));
+    match refused {
+        Some(code) => json!({"id": id, "error": {"code": code, "message": "injected"}}),
+        None => json!({"id": id, "result": result}),
     }
-    agents.retain(|a| a["pane_id"] != params["pane_id"]);
+}
+
+/// Answers null for a pane that is not open, which goes out as Herdr's `pane_not_found`.
+fn close_pane(
+    agents: &Mutex<Vec<Value>>,
+    shells: &Mutex<Vec<Value>>,
+    workspaces: &Mutex<Vec<Value>>,
+    params: &Value,
+) -> Value {
+    let mut closed = None;
+    for panes in [agents, shells] {
+        let mut panes = panes.lock().unwrap();
+        let at = panes.iter().position(|a| a["pane_id"] == params["pane_id"]);
+        closed = closed.or(at.map(|at| panes.remove(at)));
+    }
+    let Some(closed) = closed else {
+        return Value::Null;
+    };
+    count_panes(workspaces, &closed["workspace_id"], -1);
     json!({"type": "ok"})
 }
 

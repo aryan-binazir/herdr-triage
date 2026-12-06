@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -16,6 +17,10 @@ pub(super) struct Linked {
     pub branch: Option<String>,
     pub head: String,
     repository: PathBuf,
+    /// Where the repository keeps this worktree's own records.
+    own: PathBuf,
+    /// The device and inode of the folder and of `own`: the same paths can be made again.
+    made: [(u64, u64); 2],
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -25,7 +30,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 
 fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let mut git = Command::new("git");
-    git.arg("-C").arg(dir).args(args);
+    // Git's refusals are told apart by their wording.
+    git.arg("-C").arg(dir).args(args).env("LC_ALL", "C");
     let ran = output(git, PATIENCE).map_err(|error| error.to_string())?;
     if ran.status.success() {
         return Ok(ran.stdout);
@@ -111,12 +117,40 @@ impl Linked {
         let branch = git(&top, &["symbolic-ref", "--quiet", "HEAD"]).ok();
         let branch = branch.and_then(|full| Some(full.strip_prefix("refs/heads/")?.to_owned()));
         let head = git(&top, &["rev-parse", "HEAD"]).map_err(unchecked)?;
+        let made = |folder: &Path| {
+            let made = fs::metadata(folder).map_err(|error| unchecked(error.to_string()))?;
+            Ok::<_, Failure>((made.dev(), made.ino()))
+        };
+        let made = [made(&top)?, made(&own)?];
         Ok(Self {
             path: top,
             branch,
             head,
             repository,
+            own,
+            made,
         })
+    }
+
+    /// Whether `later`, read at the same path, is this checkout still and not one put in its
+    /// place.
+    pub fn is(&self, later: &Self) -> bool {
+        let this = (&self.path, &self.repository, &self.own, self.made);
+        this == (&later.path, &later.repository, &later.own, later.made)
+    }
+
+    /// What Git refuses to remove whatever the files there are, found before anything is closed.
+    pub fn unremovable(&self) -> Option<Failure> {
+        let why = if self.own.join("locked").exists() {
+            "it is locked (`git worktree lock`): `git worktree unlock` it first"
+        } else if fs::read_dir(self.own.join("modules")).is_ok_and(|mut held| held.next().is_some())
+        {
+            "it holds submodules, and Git removes no worktree that does"
+        } else {
+            return None;
+        };
+        let said = format!("Git will not remove {}: {why}.", self.path.display());
+        Some(Failure::new("worktree_remove_failed", said))
     }
 
     pub fn holds(&self, folder: &str) -> bool {
