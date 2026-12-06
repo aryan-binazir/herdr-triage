@@ -74,9 +74,30 @@ fn known<T: DeserializeOwned, E: de::Error>(fields: &mut Unknown, name: &str) ->
     read.map_err(|error| E::custom(format!("{name}: {error}")))
 }
 
+struct Fields;
+
+impl<'de> Visitor<'de> for Fields {
+    type Value = Unknown;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("fields, each written once")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Unknown, A::Error> {
+        let mut fields = Unknown::new();
+        while let Some(name) = map.next_key::<String>()? {
+            if fields.contains_key(&name) {
+                return Err(de::Error::custom(format!("{name} is written twice")));
+            }
+            fields.insert(name, map.next_value()?);
+        }
+        Ok(fields)
+    }
+}
+
 impl<'de> Deserialize<'de> for Entry {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut fields = Unknown::deserialize(deserializer)?;
+        let mut fields = deserializer.deserialize_map(Fields)?;
         Ok(Self {
             arguments: known(&mut fields, "arguments")?,
             at: known(&mut fields, "at")?,
@@ -90,7 +111,7 @@ impl<'de> Deserialize<'de> for Entry {
 
 impl<'de> Deserialize<'de> for KeptFailure {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut fields = Unknown::deserialize(deserializer)?;
+        let mut fields = deserializer.deserialize_map(Fields)?;
         Ok(Self {
             code: known(&mut fields, "code")?,
             message: known(&mut fields, "message")?,
@@ -205,15 +226,22 @@ impl Ledger {
     ) -> Result<Claim<'_>, Failure> {
         let mut set_aside = None;
         let claimed = self.claim_noting(key, arguments, within, unheard, &mut set_aside);
-        let forgotten = set_aside.as_deref().map(says_set_aside);
+        let Some(set_aside) = set_aside else {
+            return claimed;
+        };
+        let forgotten = says_set_aside(&set_aside);
         match claimed {
-            Ok(Claim::Answered(answer)) if tells(&answer) => Ok(Claim::Answered(answer)),
-            Ok(Claim::Answered(answer)) => Ok(Claim::Answered(told_of(forgotten, answer))),
+            Ok(Claim::Answered(answer)) => {
+                let named = set_aside.to_string_lossy();
+                let forgotten = match told(&answer) {
+                    Some(told) if told.contains(&*named) => return Ok(Claim::Answered(answer)),
+                    Some(told) => format!("{forgotten} {told}"),
+                    None => forgotten,
+                };
+                Ok(Claim::Answered(told_of(Some(forgotten), answer)))
+            }
             Ok(first) => Ok(first),
-            Err(failure) => Err(match forgotten {
-                Some(forgotten) => failure.with(FORGOTTEN, forgotten),
-                None => failure,
-            }),
+            Err(failure) => Err(failure.with(FORGOTTEN, forgotten)),
         }
     }
 
@@ -443,10 +471,10 @@ impl Launching<'_> {
     }
 }
 
-fn tells(answer: &Result<Value, Failure>) -> bool {
+fn told(answer: &Result<Value, Failure>) -> Option<&str> {
     match answer {
-        Ok(launched) => launched.get(FORGOTTEN).is_some(),
-        Err(failure) => failure.detail.contains_key(FORGOTTEN),
+        Ok(launched) => launched.get(FORGOTTEN)?.as_str(),
+        Err(failure) => failure.detail.get(FORGOTTEN)?.as_str(),
     }
 }
 

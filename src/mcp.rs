@@ -2745,8 +2745,14 @@ mod tests {
         let clock = Arc::new(AtomicI64::new(NOW));
         let launches = ledger_at(dir.path(), &clock);
         fs::write(dir.path().join("launches.json"), "{not json").unwrap();
-        let held = fs::File::create(dir.path().join("launches.lock")).unwrap();
+        let lock = dir.path().join("launches.lock");
+        let held = fs::File::create(&lock).unwrap();
         held.lock().unwrap();
+        let opened = || {
+            let open = fs::read_dir("/proc/self/fd").unwrap();
+            let open = open.filter_map(|open| fs::read_link(open.ok()?.path()).ok());
+            open.filter(|open| *open == lock).count()
+        };
         let (cannot_list, first) = thread::scope(|scope| {
             let waiting = scope.spawn(|| {
                 launch_r1(&launches, |asking| {
@@ -2754,7 +2760,7 @@ mod tests {
                     Ok(json!({"launch": 1}))
                 })
             });
-            thread::sleep(Duration::from_millis(50));
+            until("the launch come to the lock", || opened() == 2);
             let cannot_list = unlistable(dir.path());
             held.unlock().unwrap();
             (cannot_list, waiting.join().unwrap())
@@ -2847,6 +2853,67 @@ mod tests {
         assert_eq!(waited, Ok(first.clone()));
         let later = launch_r1(&launching, |_| panic!("launched again"));
         assert_eq!(later, Ok(first));
+    }
+
+    #[test]
+    fn a_server_waiting_on_a_launch_tells_of_the_record_it_set_aside_whatever_the_answer_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let (launching, waiting) = (ledger_at(dir.path(), &clock), ledger_at(dir.path(), &clock));
+        let kept = dir.path().join("launches.json");
+        fs::write(&kept, "{not json").unwrap();
+        let (first, waited, cannot_list) = thread::scope(|scope| {
+            let mut waiter = None;
+            let mut cannot_list = false;
+            let first = launch_r1(&launching, |asking| {
+                asking("fix-1")?;
+                fs::write(&kept, "{not json").unwrap();
+                waiter = Some(scope.spawn(|| launch_r1(&waiting, |_| panic!("launched twice"))));
+                until("the waiting server set the record aside", || {
+                    set_aside(dir.path()).len() == 2
+                });
+                cannot_list = unlistable(dir.path());
+                Ok(json!({"launch": 1}))
+            });
+            (first, waiter.unwrap().join().unwrap(), cannot_list)
+        });
+        listable(dir.path());
+        if !cannot_list {
+            return;
+        }
+        let aside = set_aside(dir.path());
+        let told = |answer: &Value| answer["request_ids_forgotten"].as_str().unwrap().to_owned();
+        let (first, waited) = (first.unwrap(), waited.unwrap());
+        assert!(told(&first).contains(aside[0].to_str().unwrap()), "{first}");
+        assert!(
+            told(&waited).contains(aside[0].to_str().unwrap()),
+            "{waited}"
+        );
+        assert!(
+            told(&waited).contains(aside[1].to_str().unwrap()),
+            "{waited}"
+        );
+    }
+
+    #[test]
+    fn a_remembered_launch_with_a_field_written_twice_sets_the_record_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let launches = ledger_at(dir.path(), &clock);
+        let kept = dir.path().join("launches.json");
+        launch_r1(&launches, |_| Ok(json!({"launch": 1}))).unwrap();
+        let once = fs::read_to_string(&kept).unwrap();
+        let twice = once.replacen("\"result\":", "\"result\":null,\"result\":", 1);
+        assert_ne!(twice, once);
+        fs::write(&kept, &twice).unwrap();
+
+        let again = launch_r1(&launches, |_| Ok(json!({"launch": 2}))).unwrap();
+        assert_eq!(again["launch"], 2);
+        assert!(again["request_ids_forgotten"].is_string(), "{again}");
+        assert_eq!(
+            fs::read_to_string(&set_aside(dir.path())[0]).unwrap(),
+            twice
+        );
     }
 
     #[test]
