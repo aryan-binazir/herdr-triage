@@ -14,15 +14,20 @@ mod wakers;
 #[path = "../tests/support/fake_herdr.rs"]
 mod fake_herdr;
 
-use std::io;
+use std::fs::File;
+use std::io::{self, IsTerminal, Write};
+use std::os::fd::AsFd;
+use std::os::unix::fs::FileTypeExt;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use rustix::event::{PollFd, PollFlags};
+use rustix::termios::{self, OptionalActions, SpecialCodeIndex};
 use serde_json::Value;
-use signal_hook::consts::{SIGHUP, SIGTERM};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use herdr::Herdr;
 use screen::{Leave, Screen};
@@ -65,7 +70,8 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("herdr-triage: {error}");
+            // Not `eprintln!`, which panics when stderr is a terminal that has gone away.
+            let _ = writeln!(io::stderr(), "herdr-triage: {error}");
             ExitCode::FAILURE
         }
     }
@@ -85,17 +91,62 @@ fn invoked_from(context: &Value) -> Option<&str> {
 fn run_picker() -> io::Result<()> {
     // Herdr hangs up a closing pane before it kills it: finish the action in hand, then leave.
     let hung_up = Arc::new(AtomicBool::new(false));
-    for signal in [SIGHUP, SIGTERM] {
+    for signal in [SIGHUP, SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&hung_up))?;
     }
+    // crossterm reads keys from stdin, or from the controlling terminal when stdin is not one. A
+    // terminal that has hung up is no longer one to `isatty`, but is still a character device.
+    let stdin = io::stdin();
+    let controlling_terminal = if stdin.is_terminal() {
+        None
+    } else {
+        File::open("/dev/tty").ok()
+    };
+    let stdin_is_a_device = stdin
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|stdin| File::from(stdin).metadata())
+        .is_ok_and(|stdin| stdin.file_type().is_char_device());
+    let keys = controlling_terminal
+        .as_ref()
+        .map(AsFd::as_fd)
+        .or(stdin_is_a_device.then(|| stdin.as_fd()));
+    let terminal_gone_unsignalled = || {
+        let gone = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+        keys.is_some_and(|keys| {
+            let mut terminal = [PollFd::new(&keys, PollFlags::empty())];
+            matches!(rustix::event::poll(&mut terminal, 0), Ok(1..))
+                && terminal[0].revents().intersects(gone)
+        })
+    };
+    let told_to_leave = || hung_up.load(Ordering::Relaxed) || terminal_gone_unsignalled();
     let session = Session::connect()?;
     let focus = std::env::var(herdr::PICKER_FOCUS).ok();
     let mut screen = Screen::open(session, focus.as_deref())?;
+    if told_to_leave() {
+        return Ok(());
+    }
 
-    let mut terminal = ratatui::init();
+    let mut terminal = match ratatui::try_init().and_then(|terminal| {
+        // termios: with VMIN and VTIME both 0 a read with nothing to give returns at once, so
+        // crossterm is not held in one by half an escape sequence.
+        if let Some(keys) = keys {
+            let mut modes = termios::tcgetattr(keys)?;
+            modes.special_codes[SpecialCodeIndex::VMIN] = 0;
+            modes.special_codes[SpecialCodeIndex::VTIME] = 0;
+            termios::tcsetattr(keys, OptionalActions::Now, &modes)?;
+        }
+        Ok(terminal)
+    }) {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            let _ = ratatui::try_restore();
+            return if told_to_leave() { Ok(()) } else { Err(error) };
+        }
+    };
     let started = Instant::now();
     let outcome = loop {
-        if hung_up.load(Ordering::Relaxed) {
+        if told_to_leave() {
             break Ok(Leave::Close);
         }
         screen.hear_from_preview();
@@ -103,7 +154,11 @@ fn run_picker() -> io::Result<()> {
         if let Err(error) = terminal.draw(|frame| screen.draw(frame, tick)) {
             break Err(error);
         }
-        match event::poll(Duration::from_millis(100)) {
+        let key_waiting = event::poll(Duration::from_millis(100));
+        if told_to_leave() {
+            break Ok(Leave::Close);
+        }
+        match key_waiting {
             Ok(true) => {}
             Ok(false) => {
                 screen.reread_herdr_if_stale();
@@ -121,6 +176,14 @@ fn run_picker() -> io::Result<()> {
             Err(error) => break Err(error),
         }
     };
-    ratatui::restore();
-    screen.leave(outcome?)
+    let _ = ratatui::try_restore();
+    // ratatui's `Terminal` `eprintln!`s on drop when it cannot show the cursor, which panics.
+    if terminal.show_cursor().is_err() {
+        std::mem::forget(terminal);
+    }
+    let leave = match outcome {
+        Err(_) if told_to_leave() => Leave::Close,
+        outcome => outcome?,
+    };
+    screen.leave(leave)
 }
