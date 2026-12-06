@@ -4216,36 +4216,56 @@ mod tests {
             }
             pane
         };
-        rig.fake.agents.lock().unwrap().extend([
+        rig.fake.shells.lock().unwrap().extend([
             pane("w5", "w5:p1", "unknown", true),
             pane("w6", "w6:p1", "unknown", true),
+        ]);
+        rig.fake.agents.lock().unwrap().extend([
             pane("w6", "w6:p2", "working", false),
             pane("w7", "w7:p1", "idle", true),
+            pane("w8", "w8:p1", "blocked", false),
         ]);
+        let mut bound = rig.fake.workspaces.lock().unwrap();
+        let mut also_on_it = bound.last().unwrap().clone();
+        also_on_it["workspace_id"] = json!("w8");
+        bound.push(also_on_it);
+        drop(bound);
 
         let kept = rig.failure("herdr_remove_worktree", json!({"path": tree}));
-        assert_eq!(kept["code"], "agent_working");
+        assert_eq!(kept["reasons"], json!(["agent_working", "agent_blocked"]));
         let said = kept["message"].as_str().unwrap();
-        assert!(
-            said.contains("The agent `w6:p2` there is working"),
-            "{said}"
-        );
+        for part in [
+            "The agent `w6:p2` there is working",
+            "`force` leaves it running, on a folder that is gone",
+            "The agent `w8:p1` there is blocked",
+            "`force` leaves it waiting, on a folder that is gone",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
 
-        rig.server.env.caller_pane = Some("w6:p2".into());
         let forced = json!({"path": tree, "force": true});
-        let own = rig.failure("herdr_remove_worktree", forced.clone());
-        assert_eq!(
-            own["code"], "own_workspace",
-            "a pane elsewhere, in a second workspace open on the worktree"
-        );
+        for (own, why) in [
+            (
+                "w6:p2",
+                "a pane elsewhere, in a workspace with a pane in the worktree",
+            ),
+            (
+                "w8:p1",
+                "a pane elsewhere, in a second workspace Herdr has on the worktree",
+            ),
+        ] {
+            rig.server.env.caller_pane = Some(own.into());
+            let refused = rig.failure("herdr_remove_worktree", forced.clone());
+            assert_eq!(refused["code"], "own_workspace", "{why}");
+        }
         assert!(rig.fake.take("worktree.remove").is_empty());
 
         rig.server.env.caller_pane = Some("w1:p1".into());
         let removed = rig.ok("herdr_remove_worktree", forced);
         assert_eq!(removed["workspaces"], json!(["w5"]));
-        assert_eq!(removed["left_open"], json!(["w6", "w7"]));
+        assert_eq!(removed["left_open"], json!(["w8", "w7", "w6"]));
         let note = removed["note"].as_str().unwrap();
-        assert!(note.contains("`w6`, `w7`"), "{note}");
+        assert!(note.contains("`w8`, `w7`, `w6`"), "{note}");
     }
 
     fn commit(checkout: &Path, message: &str) {
@@ -4340,11 +4360,12 @@ mod tests {
             "1 modified or untracked file(s)",
             "`fix` has 1 commit(s) no other branch holds",
             "`force` ends it mid-turn",
-            "`force` ends it unanswered",
+            "`force` leaves it waiting, on a folder that is gone",
             "`force` deletes them",
             "`force` loses none of them: the branch is kept, with those commits",
-            "`force: true` removes it all the same, at the cost named above and no other: put \
-             that to the user, and force once they agree.",
+            "`force: true` removes it all the same. Besides what is named above, that deletes \
+             the files Git ignores there and ends any other agent in the workspace it closes: \
+             put that to the user, and force once they agree.",
         ] {
             assert!(said.contains(part), "{part}: {said}");
         }
@@ -4471,7 +4492,10 @@ mod tests {
             "{said}"
         );
         assert!(
-            said.contains("`force` leaves no branch pointing at them, so Git can discard them"),
+            said.contains(
+                "`force` leaves no branch pointing at them, so unless a tag holds them Git can \
+                 discard them"
+            ),
             "{said}"
         );
 

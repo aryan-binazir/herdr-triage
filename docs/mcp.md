@@ -351,27 +351,28 @@ missing that you turned the server off.
   branch is never deleted, so its commits stay in the repository; files Git ignores go with the
   folder. Only the top folder of a linked worktree with a workspace open is taken, launched or
   not: a project's own checkout is refused (`not_linked_worktree`), as are the worktree the
-  caller runs in (`own_workspace`), by the folder its pane is in or by any pane of its workspace
-  being in that folder, and one
+  caller runs in (`own_workspace`), by the folder its pane is in or by its workspace being
+  one of those the busy-agent guard below covers, and one
   with another Git checkout anywhere inside it, a submodule or another repository's included
   (`holds_worktrees`), whose uncommitted files would go with it. Nothing is removed while an
-  agent is working or blocked (`agent_working`, `agent_blocked`) in any workspace with a pane
-  in that folder, wherever the agent's own pane is, while files there are modified or untracked, or marked
+  agent is working or blocked (`agent_working`, `agent_blocked`) in any workspace on that
+  worktree or with a pane in that folder, wherever the agent's own pane is, while files there are modified or untracked, or marked
   assume-unchanged or skip-worktree, which hides their changes from Git (`worktree_dirty`), or
   while it has commits no other branch holds (`unmerged_commits`): the refusal carries the
   first of those as its code and all of them under `reasons`. The base a
   launch started from is not recorded, so "merged" means some other branch, local or
   remote-tracking, has the commits; the branch's own pushed copy does not count, and a squash
   or rebase merge leaves them unmerged. `force: true` removes it despite those reasons, and
-  each refusal says what that costs: the agents are ended, and modified and untracked files,
-  which are in no commit, are deleted; a named branch is kept with every commit, so
-  `unmerged_commits` alone costs nothing there, while commits on a detached HEAD are left on
-  no branch, where Git can discard them. The tools tell agents to put that cost to you and
-  force once you agree; the three refusals before them stand even then. Herdr ties one
-  workspace to a worktree and that one is closed: any other workspace with a pane in the
-  folder is left open, on a folder that is gone, and named in `left_open`. The threads that
-  ran there stay in the triage list, closed, when their agents can be reopened; one with no
-  session leaves the list with its pane.
+  each refusal says what that costs: the agents in the workspace it closes are ended, and
+  modified and untracked files, which are in no commit, are deleted; a named branch is kept
+  with every commit, so `unmerged_commits` alone costs nothing there, while commits on a
+  detached HEAD are left on no branch, where Git can discard them unless a tag holds them. The
+  tools tell agents to put that cost to you and force once you agree; the three refusals
+  before them stand even then. Herdr removes a worktree through one workspace and closes that
+  one: any other it has on the worktree, and any with a pane in the folder, is left open on a
+  folder that is gone, its agents still running, and named in `left_open`. The threads that
+  ran in the closed one stay in the triage list, closed, when their agents can be reopened;
+  one with no session leaves the list with its pane.
 - **Reading** returns the terminal's recent rows, not a transcript; an agent showing a full-screen
   dialog is read as it shows now. That stays the default, because approval and question dialogs,
   an agent that failed to start and an agent with no session show only there.
@@ -539,9 +540,10 @@ and a client outside the app's terminals owns its threads across restarts only w
   open. A space whose folder is elsewhere counts as on it while one of its terminals is in
   that folder: its agents and a caller in it are guarded the same, and it is left open and
   named in `left_open`. Whether an agent is working or blocked, and where a terminal is, is
-  core's word, asked of every terminal on this machine that the app lists. The agents in those spaces end with them, and the app keeps no closed threads, so
+  core's word, read from one listing of its terminals (`hc --json`) and matched to those the
+  app shows on this machine. The agents in those spaces end with them, and the app keeps no closed threads, so
   they leave the list. A space the app will not close after its folder is gone is named in a
-  `space_still_open` error, for you to close.
+  `space_still_open` error and under `left_open`, for you to close.
 - A message sent from inside a Herdr terminal arrives marked with the sender
   (`<hc from="t3">…</hc>`): that is the app's doing.
 - `mcp connect` writes the plugin's entry only; add `--app` to a client's entry by hand, as above.

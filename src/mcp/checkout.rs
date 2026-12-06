@@ -180,7 +180,8 @@ impl Linked {
                 ),
                 None => format!(
                     "{ahead} commit(s) at {} are on no branch: `force` leaves no branch pointing \
-                     at them, so Git can discard them. A branch put there first keeps them",
+                     at them, so unless a tag holds them Git can discard them. A branch put \
+                     there first keeps them",
                     self.head
                 ),
             };
@@ -277,8 +278,9 @@ pub(super) fn refusal(mut reasons: Vec<Failure>) -> Option<Failure> {
         .collect();
     let mut first = (!reasons.is_empty()).then(|| reasons.swap_remove(0))?;
     first.message = format!(
-        "Nothing was removed. {}. `force: true` removes it all the same, at the cost named \
-         above and no other: put that to the user, and force once they agree.",
+        "Nothing was removed. {}. `force: true` removes it all the same. Besides what is named \
+         above, that deletes the files Git ignores there and ends any other agent in the \
+         workspace it closes: put that to the user, and force once they agree.",
         said.join(". ")
     );
     Some(first.with("reasons", codes))
