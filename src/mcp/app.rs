@@ -364,7 +364,7 @@ impl Call<'_> {
     /// One listing of every terminal: asking core for one at a time marks its news seen.
     fn core_terminals(&self) -> Result<Vec<Value>, Failure> {
         let mut listed = self.hc(&["--json"])?;
-        let Value::Array(terminals) = listed["terminals"].take() else {
+        let Some(Value::Array(terminals)) = listed.get_mut("terminals").map(Value::take) else {
             return Err(Failure::new(
                 "herdr_unavailable",
                 "core did not list its terminals, so nothing was removed: an agent could be \
@@ -372,6 +372,16 @@ impl Call<'_> {
             ));
         };
         Ok(terminals)
+    }
+
+    fn listed_or_asked(&self, listed: &[Value], address: &str) -> Done {
+        if let Some(got) = listed.iter().find(|got| got["address"] == address) {
+            return Ok(got.clone());
+        }
+        match self.hc(&["get", address, "--json"]) {
+            Err(gone) if gone.code == "not_found" => Ok(Value::Null),
+            got => got,
+        }
     }
 
     fn thread<'l>(&self, place: Place<'l>) -> Result<Thread<'l>, Failure> {
@@ -2045,11 +2055,10 @@ fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
     {
         let shown = space.tabs.iter().flat_map(|tab| &tab.terminals);
         for terminal in shown {
-            let got = core.iter().find(|got| got["address"] == *terminal.address);
-            let got = got.unwrap_or(&Value::Null);
+            let got = call.listed_or_asked(&core, &terminal.address)?;
             let id = space.id.as_str();
             let folder_is_elsewhere = !spaces.contains(&id);
-            if runs_there(got) && folder_is_elsewhere && !with_a_terminal_there.contains(&id) {
+            if runs_there(&got) && folder_is_elsewhere && !with_a_terminal_there.contains(&id) {
                 with_a_terminal_there.push(id);
             }
             terminals.push((space, terminal, got));
@@ -5722,13 +5731,12 @@ exit 0
         let at = left.to_str().unwrap();
         git(&acme, &["worktree", "add", "--quiet", "-b", "left", at]);
         rig.shows(&json!([]));
-        rig.says("hc --json", &json!({}));
-        let unlisted = rig.failure("herdr_remove_worktree", json!({"path": left}));
-        assert_eq!(
-            unlisted["code"], "herdr_unavailable",
-            "core listed no terminals"
-        );
-        assert!(left.is_dir());
+        for not_a_listing in [json!({}), json!([])] {
+            rig.says("hc --json", &not_a_listing);
+            let unlisted = rig.failure("herdr_remove_worktree", json!({"path": left}));
+            assert_eq!(unlisted["code"], "herdr_unavailable", "{not_a_listing}");
+            assert!(left.is_dir());
+        }
         rig.core_lists();
         let removed = rig.ok("herdr_remove_worktree", json!({"path": left}));
         assert_eq!(removed["workspaces"], json!([]));
@@ -5863,6 +5871,17 @@ exit 0
         assert!(
             !rig.ran().iter().any(asked_one_by_one),
             "asking core for one terminal marks its news seen"
+        );
+
+        let listed = fs::read_to_string(rig.at("hc.--json")).unwrap();
+        let mut listed: Value = serde_json::from_str(&listed).unwrap();
+        let terminals = listed["terminals"].as_array_mut().unwrap();
+        terminals.retain(|terminal| terminal["address"] != "t9");
+        rig.says("hc --json", &listed);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(
+            kept["code"], "agent_working",
+            "a terminal core's listing left out is asked for by itself"
         );
 
         rig.caller_terminal = Some("t1");

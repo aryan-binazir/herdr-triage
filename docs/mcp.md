@@ -541,7 +541,8 @@ and a client outside the app's terminals owns its threads across restarts only w
   that folder: its agents and a caller in it are guarded the same, and it is left open and
   named in `left_open`. Whether an agent is working or blocked, and where a terminal is, is
   core's word, read from one listing of its terminals (`hc --json`) and matched to those the
-  app shows on this machine. The agents in those spaces end with them, and the app keeps no closed threads, so
+  app shows on this machine; one the listing leaves out is asked for by itself, and nothing
+  is removed when core lists none. The agents in those spaces end with them, and the app keeps no closed threads, so
   they leave the list. A space the app will not close after its folder is gone is named in a
   `space_still_open` error and under `left_open`, for you to close.
 - A message sent from inside a Herdr terminal arrives marked with the sender
