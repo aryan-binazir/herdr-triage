@@ -3925,6 +3925,14 @@ done
     }
 
     #[test]
+    fn the_app_tool_listing_a_client_reads_is_the_recorded_one_to_the_byte() {
+        let listed = rig().request("tools/list", json!({}));
+        let mut read = serde_json::to_string_pretty(&listed).unwrap();
+        read.push('\n');
+        assert_eq!(read, include_str!("app_tools_list.json"));
+    }
+
+    #[test]
     fn the_off_switch_turns_the_app_server_off_too() {
         let rig = rig();
         rig.config("enabled: false\n");
