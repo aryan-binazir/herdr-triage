@@ -1753,8 +1753,34 @@ pub(super) fn own_thread() -> Failure {
     )
 }
 
-pub(super) const NOT_MID_TURN: &str =
-    "It is not mid-turn as far as Herdr can tell, so no key was pressed.";
+const NOT_MID_TURN: &str = "It is not mid-turn as far as Herdr can tell, so no key was pressed.";
+
+/// The thread `herdr_interrupt` names.
+pub(super) fn interrupt_target(arguments: Value) -> Result<String, Failure> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        thread: String,
+    }
+    Ok(decode::<Args>(arguments)?.thread)
+}
+
+/// Whether the turn `state` names is a prompt to dismiss, or `None` once `answer` says no key is
+/// pressed because there is no turn; it then also corrects a listed turn to `state`.
+pub(super) fn turn_to_stop(state: Option<&str>, answer: &mut Value) -> Option<bool> {
+    match state {
+        Some("working") => Some(false),
+        Some("blocked") => Some(true),
+        _ => {
+            if matches!(answer["state"].as_str(), Some("working" | "blocked")) {
+                answer["state"] = state.unwrap_or("unknown").into();
+            }
+            answer["interrupted"] = false.into();
+            answer["next"] = NOT_MID_TURN.into();
+            None
+        }
+    }
+}
 
 const DISMISSED_ENDS_WITHIN: Duration = Duration::from_secs(2);
 
@@ -1776,14 +1802,9 @@ pub(super) fn after_interrupt(interrupted: bool, blocked: bool) -> &'static str 
 }
 
 fn interrupt_tool(call: &mut Call, arguments: Value) -> Done {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Args {
-        thread: String,
-    }
-    let args: Args = decode(arguments)?;
+    let id = interrupt_target(arguments)?;
     let threads = call.threads()?;
-    let (item, pane) = threads.pane(&args.thread)?;
+    let (item, pane) = threads.pane(&id)?;
     if call.env.caller_pane.is_some() && !threads.caller.starts_with("terminal:") {
         return Err(Failure::new(
             "herdr_unavailable",
@@ -1797,19 +1818,9 @@ fn interrupt_tool(call: &mut Call, arguments: Value) -> Done {
     if threads.caller == format!("terminal:{terminal}") {
         return Err(own_thread());
     }
-    let status = agent["agent_status"].as_str().unwrap_or("unknown");
-    let blocked = match status {
-        "working" => false,
-        "blocked" => true,
-        _ => {
-            let mut result = threads.describe(item);
-            if matches!(item.row.display, Display::Working | Display::Blocked) {
-                result["state"] = status.into();
-            }
-            result["interrupted"] = false.into();
-            result["next"] = NOT_MID_TURN.into();
-            return Ok(result);
-        }
+    let mut listed = threads.describe(item);
+    let Some(blocked) = turn_to_stop(agent["agent_status"].as_str(), &mut listed) else {
+        return Ok(listed);
     };
     let keys = interrupt_keys(agent["agent"].as_str().unwrap_or_default(), blocked)?;
     for (pressed, key) in keys.iter().enumerate() {

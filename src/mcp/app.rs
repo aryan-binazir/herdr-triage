@@ -14,13 +14,13 @@ use super::Env;
 use super::checkout::{self, Linked, Removal};
 use super::config::{Config, HARNESSES};
 use super::ops::{
-    Awaited, Done, Failure, GONE, KEY_GAP, LIST_DEFAULT, LaunchArgs, NEVER_STOPPED, NOT_MID_TURN,
-    ReadArgs, RemoveArgs, Run, SENT, Tool, UNSURE_NEXT, WAIT_DEFAULT_MS, WAIT_MAX_MS, WaitArgs,
+    Awaited, Done, Failure, GONE, KEY_GAP, LIST_DEFAULT, LaunchArgs, NEVER_STOPPED, ReadArgs,
+    RemoveArgs, Run, SENT, Tool, UNSURE_NEXT, WAIT_DEFAULT_MS, WAIT_MAX_MS, WaitArgs,
     after_interrupt, after_launch, after_wait, busy_agent, cancelled, capabilities, checked_now,
-    decode, for_its_action, in_use, interrupt_keys, moved_to_retire, one_line, out_of_time,
-    own_thread, own_worktree, read_properties, remove_worktree_properties, removed, rfc3339,
-    selection_json, slug, snooze_until, stopped_thread, suffix, transcript_read, typeable,
-    wait_thread, wait_threads, waited_for_several,
+    decode, for_its_action, in_use, interrupt_keys, interrupt_target, moved_to_retire, one_line,
+    out_of_time, own_thread, own_worktree, read_properties, remove_worktree_properties, removed,
+    rfc3339, selection_json, slug, snooze_until, stopped_thread, suffix, transcript_read,
+    turn_to_stop, typeable, wait_thread, wait_threads, waited_for_several,
 };
 use crate::herdr::compact_screen;
 use crate::transcript::{self, Roots, Unavailable};
@@ -2282,13 +2282,7 @@ const EXITED: &str = "Its program ended: herdr_threads shows whether the thread 
 /// Core knows an agent's state first, so it alone decides whether a key is pressed and when the
 /// agent has stopped; the app's list can still show a turn that ended or an agent that left.
 fn interrupt_tool(call: &Call, arguments: Value) -> Done {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Args {
-        thread: String,
-    }
-    let args: Args = decode(arguments)?;
-    let id = args.thread.as_str();
+    let id = &interrupt_target(arguments)?;
     let listing = call.listing()?;
     let thread = call.find(&listing, id)?;
     if call.app.caller_terminal.as_deref() == Some(id) {
@@ -2302,17 +2296,8 @@ fn interrupt_tool(call: &Call, arguments: Value) -> Done {
             format!("core answered `{core}` for the state of {id}, which is not one it gives"),
         ));
     }
-    let blocked = match core["state"].as_str() {
-        Some("working") => false,
-        Some("blocked") => true,
-        at_rest => {
-            if matches!(thread.status(), "working" | "blocked") {
-                result["state"] = at_rest.unwrap_or("unknown").into();
-            }
-            result["interrupted"] = false.into();
-            result["next"] = NOT_MID_TURN.into();
-            return Ok(result);
-        }
+    let Some(blocked) = turn_to_stop(core["state"].as_str(), &mut result) else {
+        return Ok(result);
     };
     let keys = interrupt_keys(core["app"].as_str().unwrap_or_default(), blocked)?;
     let escape = |key: &&str| matches!(key.to_ascii_lowercase().as_str(), "esc" | "escape");
@@ -4813,6 +4798,23 @@ done
             ["hc interrupt t1 --json --timeout 0"],
             "the second Escape is not pressed into the prompt"
         );
+    }
+
+    #[test]
+    fn an_interrupt_answers_in_one_shape_whether_or_not_it_pressed_a_key() {
+        let tail = |answer: &Value| {
+            let keys: Vec<String> = answer.as_object().unwrap().keys().cloned().collect();
+            keys[keys.len() - 3..].to_vec()
+        };
+        let rig = rig();
+        three_agents(&rig);
+        core_reports(&rig, "t3", "claude-code", &[], "idle");
+        let rested = rig.ok("herdr_interrupt", json!({"thread": "t3"}));
+        assert_eq!(tail(&rested), ["turn", "interrupted", "next"]);
+
+        core_reports(&rig, "t1", "claude-code", &["working"], "idle");
+        let stopped = rig.ok("herdr_interrupt", json!({"thread": "t1"}));
+        assert_eq!(tail(&stopped), ["turn", "next", "interrupted"]);
     }
 
     #[test]

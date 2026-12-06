@@ -3985,6 +3985,24 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupt_answers_in_one_shape_whether_or_not_it_pressed_a_key() {
+        let tail = |answer: &Value| {
+            let keys: Vec<String> = answer.as_object().unwrap().keys().cloned().collect();
+            keys[keys.len() - 3..].to_vec()
+        };
+        let mut rig = rig(vec![resumable("w1:p1", "idle", 3)], None);
+        let rested = rig.ok("herdr_interrupt", json!({"thread": "w1:p1"}));
+        assert_eq!(tail(&rested), ["changed_at", "interrupted", "next"]);
+
+        let mut rig = self::rig(vec![resumable("w1:p1", "working", 3)], None);
+        rig.fake.on("agent.send_keys", |agents| {
+            agents[0]["agent_status"] = json!("idle");
+        });
+        let stopped = rig.ok("herdr_interrupt", json!({"thread": "w1:p1"}));
+        assert_eq!(tail(&stopped), ["changed_at", "interrupted", "next"]);
+    }
+
+    #[test]
     fn opencode_is_pressed_escape_twice_a_key_at_a_time() {
         let mut agent = resumable("w1:p1", "working", 3);
         agent["agent"] = json!("opencode");
