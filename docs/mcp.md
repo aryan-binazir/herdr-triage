@@ -523,7 +523,9 @@ and a client outside the app's terminals owns its threads across restarts only w
   exits at once leaves its terminal at your shell, which the app keeps open: when core shows
   that shell in the foreground running no command, the launch fails at once with
   `agent_start_failed` and what the terminal shows. A shell core does not let the server
-  recognise leaves it to the 40 seconds and `launch_failed`. A launch takes at most four minutes, as
+  recognise leaves it to the 40 seconds and `launch_failed`. The 10 and 40 seconds are checked
+  between looks, each of which the app has up to 20 seconds to answer, so a slow app can stretch
+  them. A launch takes at most four minutes, as
   in the terminal: past that it fails with `launch_timeout`, naming the worktree, branch and
   thread it made (`agent_prompt_stalled` when the first message was being typed, which may have
   gone in). A client started outside a Herdr terminal
@@ -539,29 +541,33 @@ and a client outside the app's terminals owns its threads across restarts only w
   snooze before its tab comes back, so the list does not put the tab away again in between.
   A rename to the title the thread already shows asks the app for nothing. A settle clears the
   thread's snooze, unread mark and pin in one write of its labels before its tab is put away;
-  when the app then refuses, the labels are written back and the error says so. If writing
-  them back fails, the server reads the thread again and the error names each label that
-  stands as the settle wrote it, listed under `not_restored`; when it cannot read it either,
-  the error says those labels may stand.
+  when the app then refuses, the labels that still hold what the settle wrote are written back
+  and the error says so; one changed since is left as it is and named. If writing them back
+  fails, the server reads the thread again and the error names each label that stands as the
+  settle wrote it. Every label not as it was is listed under `not_restored`; when the thread
+  cannot be read either, the error says the labels may stand as written.
 - A settle or snooze that would put a tab away first asks core, in one listing of its terminals
   (`hc --json`), whether another terminal in that tab is at a dialog, whatever the app's list
-  shows. Without that listing a tab with more than one terminal is not put away
-  (`herdr_unavailable`).
+  shows. Without that listing, or without a state core has for an agent in the tab, a tab with
+  more than one terminal is not put away (`herdr_unavailable`).
 - Whether an agent is working or blocked is core's word (`hc get`), not the app's list, which
   can run a moment behind: an agent core says is mid-turn or at a dialog is neither settled,
   marked unread nor sent to, and one whose turn core says is over can be. Only the app knows
   a finished turn from one you have seen, so idle and done are its own. An agent the list
   shows at rest whose state core does not give is not sent to, settled or marked unread
-  (`herdr_unavailable`): that is never done on the list's word alone.
+  (`herdr_unavailable`): that is never done on the list's word alone. Core's `error` state,
+  which the app shows as blocked, refuses a send, settle or mark-unread as blocked does, and
+  holds a neighbour's tab out of a settle.
 - A reply from `hc` or `herdr-app` that is not what was asked for is an error, never an answer:
   output that is not JSON, a `hc get` that is not the terminal asked about, a `hc read` with no
-  text or no word on whether it is complete, a `hc wait` that gives no reason, an app command
-  that answers with anything but an object that does not say `"ok": false`
+  text or no word on whether it is complete, a `hc wait` that gives no reason core's wait gives, an app
+  command that answers with nothing, an empty object, or an `ok` that is not `true`
   (`herdr_unavailable`), or a refusal the app prints while exiting 0 (`app_refused`). When core
   types a message and its answer cannot be read, the error is `agent_prompt_stalled`: read the
   thread before sending again.
-- `herdr_wait` answers by its own timeout: core's wait is cut off when the time is up, and the
-  app then has two seconds to say what state the thread is in. Past that the wait fails with
+- `herdr_wait` answers by its own timeout and at most two seconds past it: core's wait is cut
+  off when the time is up, and the app then has what is left of those two seconds to say what
+  state the thread is in. Past that the wait fails with
   `herdr_unavailable` instead of waiting on a program that does not answer. A thread core
   still calls working when the time is up is `timed_out: true`, whatever the app's list shows.
 - `herdr_wait` with `threads` lists the app's spaces four times a second, once however many
