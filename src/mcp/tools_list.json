@@ -346,6 +346,34 @@
         "destructiveHint": true,
         "openWorldHint": false
       }
+    },
+    {
+      "name": "herdr_remove_worktree",
+      "title": "Remove a worktree",
+      "description": "Close the workspace open on a linked Git worktree and delete the worktree's folder: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. Never a project's own checkout, nor the worktree you run in. Refused, with nothing removed, while an agent there is working (`agent_working`) or blocked (`agent_blocked`), while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds. `force` removes it anyway, ending those agents and deleting those files: only when the user asks. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "The worktree's folder, as herdr_launch answers it (`path`, in a failed launch's error too) and herdr_projects lists it."
+          },
+          "force": {
+            "type": "boolean",
+            "description": "Remove it despite working or blocked agents, uncommitted files and unmerged commits."
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Remove a worktree",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": false
+      }
     }
   ]
 }

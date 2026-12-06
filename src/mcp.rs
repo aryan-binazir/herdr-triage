@@ -1,4 +1,5 @@
 mod app;
+mod checkout;
 mod config;
 mod connect;
 mod launches;
@@ -39,7 +40,8 @@ threads marked `mine` (the ones you launched) unless the user names another. A t
 is `blocked` is waiting on an approval or a question that is the user's to answer: report it, never \
 answer it. herdr_interrupt stops a turn that is going wrong; on a blocked thread it dismisses that \
 approval or question, so use it there only when the user asks. Use herdr_retire's `forget` only \
-when the user asks for it.";
+when the user asks for it. herdr_remove_worktree deletes a launched worktree's folder: use it on \
+ones you launched and are done with, or when the user asks.";
 
 const TURNED_OFF: &str = "\
 Starts and drives coding agents in the user's Herdr, but the user has turned it off on this \
@@ -834,6 +836,7 @@ mod tests {
     use chrono::DateTime;
     use serde_json::{Value, json};
 
+    use super::app::tests::git;
     use super::*;
     use crate::fake_herdr::{self, FakeHerdr};
     use crate::herdr::Herdr;
@@ -1778,6 +1781,9 @@ mod tests {
                 }
                 "herdr_send" | "herdr_read" | "herdr_interrupt" | "herdr_organize"
                 | "herdr_retire" => (Some("thread_not_found"), Some("thread_not_found")),
+                "herdr_remove_worktree" => {
+                    (Some("not_linked_worktree"), Some("not_linked_worktree"))
+                }
                 other => panic!("say what {other} answers when its arguments are taken"),
             };
             for (arguments, expected) in [
@@ -1885,7 +1891,7 @@ mod tests {
         };
         assert_eq!(
             marked("destructiveHint"),
-            ["herdr_interrupt", "herdr_retire"]
+            ["herdr_interrupt", "herdr_retire", "herdr_remove_worktree"]
         );
         for tool in listed["result"]["tools"].as_array().unwrap() {
             let hints = &tool["annotations"];
@@ -2752,7 +2758,7 @@ mod tests {
         let off_switch_unread = rig.failure("herdr_threads", json!({}));
         assert_eq!(off_switch_unread["code"], "bad_config");
         let listed = rig.request("tools/list", json!({}));
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 11);
     }
 
     #[test]
@@ -2775,7 +2781,7 @@ mod tests {
         let hello = rig.request("initialize", json!({}));
         assert_eq!(hello["result"]["instructions"], INSTRUCTIONS);
         let listed = rig.request("tools/list", json!({}));
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 11);
         assert_eq!(rig.threads().len(), 1);
     }
 
@@ -3887,6 +3893,371 @@ mod tests {
             rig.threads()
                 .iter()
                 .all(|listed| listed["thread"] != thread)
+        );
+    }
+
+    fn linked_worktree(rig: &Rig) -> (PathBuf, PathBuf) {
+        let dir = rig.fake.dir.path().canonicalize().unwrap();
+        let repo = dir.join("acme");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+        git(
+            &repo,
+            &["commit", "--quiet", "--allow-empty", "-m", "first"],
+        );
+        let tree = dir.join("wt/fix");
+        let at = tree.to_str().unwrap();
+        git(&repo, &["worktree", "add", "--quiet", "-b", "fix", at]);
+        rig.fake.workspaces.lock().unwrap().push(json!({
+            "workspace_id": "w5", "label": "fix", "tab_count": 1, "pane_count": 1,
+            "worktree": {"repo_key": repo.join(".git"), "repo_name": "acme", "repo_root": repo,
+                         "checkout_path": tree, "is_linked_worktree": true}}));
+        let listing = json!({"type": "worktree_list",
+            "source": {"repo_key": repo.join(".git"), "repo_name": "acme", "repo_root": repo},
+            "worktrees": [
+                {"path": repo, "is_linked_worktree": false, "open_workspace_id": null},
+                {"path": tree, "is_linked_worktree": true, "open_workspace_id": "w5"}]});
+        let mut lists = rig.fake.worktree_lists.lock().unwrap();
+        lists.insert("w5".into(), listing);
+        drop(lists);
+        (repo, tree)
+    }
+
+    fn in_workspace(workspace: &str, pane: &str, status: &str) -> Value {
+        let mut agent = fake_herdr::agent(pane, status, 3);
+        agent["workspace_id"] = json!(workspace);
+        agent
+    }
+
+    #[test]
+    fn removing_a_worktree_closes_its_workspace_through_herdr_and_keeps_the_branch() {
+        let mut rig = rig(vec![in_workspace("w5", "w5:p1", "idle")], Some("w1:p1"));
+        let (repo, tree) = linked_worktree(&rig);
+        let head = git(&repo, &["rev-parse", "fix"]);
+        let removed = rig.ok("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(
+            removed,
+            json!({"removed": true, "path": tree, "workspaces": ["w5"], "branch": "fix",
+                   "head": head,
+                   "note": "The branch `fix` is kept, with every commit on it."})
+        );
+        assert_eq!(
+            rig.fake.take("worktree.remove"),
+            [json!({"workspace_id": "w5", "force": false})]
+        );
+    }
+
+    fn commit(checkout: &Path, message: &str) {
+        git(
+            checkout,
+            &["commit", "--quiet", "--allow-empty", "-m", message],
+        );
+    }
+
+    #[test]
+    fn only_the_top_folder_of_a_linked_worktree_is_removed_force_or_not() {
+        let mut rig = rig(vec![], Some("w1:p1"));
+        let (repo, tree) = linked_worktree(&rig);
+        fs::create_dir(tree.join("src")).unwrap();
+        let no_checkout = rig.fake.dir.path().canonicalize().unwrap();
+        let refused = [
+            (repo.clone(), "is a repository's own checkout"),
+            (tree.join("src"), "is inside the checkout at"),
+            (no_checkout, "is not a Git checkout"),
+            (PathBuf::from("wt/fix"), "is not a Git checkout"),
+        ];
+        for (path, why) in refused {
+            for force in [false, true] {
+                let arguments = json!({"path": path, "force": force});
+                let error = rig.failure("herdr_remove_worktree", arguments);
+                assert_eq!(error["code"], "not_linked_worktree", "{path:?}");
+                let said = error["message"].as_str().unwrap();
+                assert!(said.contains(why), "{path:?}: {said}");
+            }
+        }
+        assert!(rig.fake.take("worktree.remove").is_empty());
+        assert!(tree.is_dir());
+    }
+
+    #[test]
+    fn the_worktree_the_caller_runs_in_is_never_removed() {
+        let mut rig = rig(vec![], Some("w5:p1"));
+        let (_, tree) = linked_worktree(&rig);
+        let arguments = json!({"path": tree, "force": true});
+        let own = rig.failure("herdr_remove_worktree", arguments.clone());
+        assert_eq!(own["code"], "own_workspace");
+
+        let mut elsewhere = in_workspace("w1", "w1:p1", "idle");
+        elsewhere["cwd"] = json!(tree.join("src"));
+        rig.fake.agents.lock().unwrap().push(elsewhere);
+        rig.server.env.caller_pane = Some("w1:p1".into());
+        let inside = rig.failure("herdr_remove_worktree", arguments.clone());
+        assert_eq!(
+            inside["code"], "own_workspace",
+            "a pane of another workspace, in its folder"
+        );
+
+        rig.refuse("pane.get", "pane_not_found");
+        let unplaced = rig.failure("herdr_remove_worktree", arguments);
+        assert_eq!(unplaced["code"], "herdr_unavailable");
+        assert!(
+            unplaced["message"]
+                .as_str()
+                .unwrap()
+                .contains("could have been your own")
+        );
+        assert!(rig.fake.take("worktree.remove").is_empty());
+    }
+
+    #[test]
+    fn a_worktree_with_busy_agents_loose_files_or_unmerged_commits_is_kept_unless_forced() {
+        let mut elsewhere = in_workspace("w1", "w1:p7", "blocked");
+        let mut rig = rig(vec![in_workspace("w5", "w5:p1", "working")], Some("w1:p1"));
+        let (_, tree) = linked_worktree(&rig);
+        elsewhere["cwd"] = json!(tree.join("src"));
+        rig.fake.agents.lock().unwrap().push(elsewhere);
+        fs::write(tree.join("notes.txt"), "kept only here").unwrap();
+        commit(&tree, "only on fix");
+
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(kept["code"], "agent_working");
+        assert_eq!(
+            kept["reasons"],
+            json!([
+                "agent_working",
+                "agent_blocked",
+                "worktree_dirty",
+                "unmerged_commits"
+            ])
+        );
+        assert_eq!(kept["workspace_id"], "w5");
+        let said = kept["message"].as_str().unwrap();
+        for part in [
+            "Nothing was removed.",
+            "The agent `w5:p1` there is working: herdr_wait",
+            "The agent `w1:p7` there is blocked: it waits on the user",
+            "1 modified or untracked file(s)",
+            "`fix` has 1 commit(s) no other branch holds",
+            "`force: true` removes it despite all of that",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert!(rig.fake.take("worktree.remove").is_empty());
+
+        let forced = rig.ok(
+            "herdr_remove_worktree",
+            json!({"path": tree, "force": true}),
+        );
+        assert_eq!(forced["removed"], true);
+        assert_eq!(
+            rig.fake.take("worktree.remove"),
+            [json!({"workspace_id": "w5", "force": true})]
+        );
+    }
+
+    #[test]
+    fn commits_count_as_merged_once_another_branch_holds_them_and_a_pushed_copy_is_not_one() {
+        let mut rig = rig(vec![], Some("w1:p1"));
+        let (repo, tree) = linked_worktree(&rig);
+        commit(&tree, "only on fix");
+        git(&repo, &["remote", "add", "origin", "/nowhere"]);
+        git(&repo, &["update-ref", "refs/remotes/origin/fix", "fix"]);
+        let alias = [
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/fix",
+        ];
+        git(&repo, &alias);
+        git(&repo, &["tag", "fix", "main"]);
+        let pushed = rig.failure("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(pushed["code"], "unmerged_commits");
+        assert_eq!(pushed["reasons"], json!(["unmerged_commits"]));
+
+        let said = pushed["message"].as_str().unwrap();
+        assert!(said.contains("`fix` has 1 commit(s)"), "{said}");
+
+        git(&repo, &["remote", "add", "mirror", "/nowhere"]);
+        let renamed = "+refs/heads/fix:refs/remotes/mirror/alternate";
+        git(&repo, &["config", "remote.mirror.fetch", renamed]);
+        let copy = [
+            "update-ref",
+            "refs/remotes/mirror/alternate",
+            "refs/heads/fix",
+        ];
+        git(&repo, &copy);
+        let renamed = rig.failure("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(
+            renamed["code"], "unmerged_commits",
+            "its pushed copy under another name"
+        );
+
+        let elsewhere = "refs/remotes/origin/team/fix";
+        git(&repo, &["update-ref", elsewhere, "refs/heads/fix"]);
+        let merged = rig.ok("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(merged["branch"], "fix");
+    }
+
+    #[test]
+    fn a_copy_pushed_under_another_name_is_not_a_merge_and_a_remote_never_fetched_is_no_bar() {
+        let mut rig = rig(vec![], Some("w1:p1"));
+        let (repo, tree) = linked_worktree(&rig);
+        commit(&tree, "only on fix");
+        git(&repo, &["remote", "add", "origin", "/nowhere"]);
+        git(&repo, &["config", "--unset", "remote.origin.fetch"]);
+        let review = "refs/heads/fix:refs/heads/review/fix";
+        git(&repo, &["config", "remote.origin.push", review]);
+        let copy = [
+            "update-ref",
+            "refs/remotes/origin/review/fix",
+            "refs/heads/fix",
+        ];
+        git(&repo, &copy);
+        git(
+            &repo,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        );
+        let pushed = rig.failure("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(pushed["code"], "unmerged_commits");
+
+        git(&repo, &["config", "--unset", "remote.origin.fetch"]);
+        git(
+            &repo,
+            &["update-ref", "-d", "refs/remotes/origin/review/fix"],
+        );
+        git(&repo, &["merge", "--quiet", "--ff-only", "fix"]);
+        let merged = rig.ok("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(merged["branch"], "fix", "a remote with no fetch refspec");
+    }
+
+    #[test]
+    fn a_branch_merged_into_the_remote_branch_it_pushes_to_counts_as_merged() {
+        let mut rig = rig(vec![], Some("w1:p1"));
+        let (repo, tree) = linked_worktree(&rig);
+        commit(&tree, "only on fix");
+        git(&repo, &["remote", "add", "origin", "/nowhere"]);
+        git(&repo, &["config", "push.default", "upstream"]);
+        git(&repo, &["config", "branch.fix.remote", "origin"]);
+        git(&repo, &["config", "branch.fix.merge", "refs/heads/main"]);
+        git(
+            &repo,
+            &["update-ref", "refs/remotes/origin/main", "refs/heads/fix"],
+        );
+        let merged = rig.ok("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(merged["branch"], "fix");
+    }
+
+    #[test]
+    fn commits_on_no_branch_keep_a_detached_worktree_and_are_named_when_it_is_forced() {
+        let mut rig = rig(vec![], Some("w1:p1"));
+        let (_, tree) = linked_worktree(&rig);
+        git(&tree, &["checkout", "--quiet", "--detach"]);
+        commit(&tree, "on no branch");
+        let head = git(&tree, &["rev-parse", "HEAD"]);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(kept["code"], "unmerged_commits");
+        let said = kept["message"].as_str().unwrap();
+        assert!(
+            said.contains(&format!("1 commit(s) at {head} are on no branch")),
+            "{said}"
+        );
+
+        let forced = rig.ok(
+            "herdr_remove_worktree",
+            json!({"path": tree, "force": true}),
+        );
+        assert_eq!(forced["branch"], Value::Null);
+        assert_eq!(
+            forced["note"],
+            format!("It was on no branch: its last commit was {head}.")
+        );
+    }
+
+    #[test]
+    fn a_worktree_holding_another_worktree_is_kept_even_when_forced() {
+        let mut rig = rig(vec![], Some("w1:p1"));
+        let (repo, tree) = linked_worktree(&rig);
+        let inner = tree.join("scratch/inner");
+        let at = inner.to_str().unwrap();
+        git(&repo, &["worktree", "add", "--quiet", "-b", "inner", at]);
+        let other = tree.join("vendor/other");
+        fs::create_dir_all(&other).unwrap();
+        git(&other, &["init", "--quiet"]);
+        let held = rig.failure(
+            "herdr_remove_worktree",
+            json!({"path": tree, "force": true}),
+        );
+        assert_eq!(held["code"], "holds_worktrees");
+        assert_eq!(held["worktrees"], json!([inner, other]));
+        assert!(rig.fake.take("worktree.remove").is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_file_git_was_told_not_to_watch_counts_whatever_bytes_name_it() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut rig = rig(vec![], Some("w1:p1"));
+        let (repo, tree) = linked_worktree(&rig);
+        let named = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+        fs::write(tree.join(named), "as committed").unwrap();
+        git(&tree, &["add", "."]);
+        commit(&tree, "one file");
+        git(&repo, &["merge", "--quiet", "--ff-only", "fix"]);
+        let mut flag = std::process::Command::new("git");
+        flag.arg("-C").arg(&tree);
+        flag.args(["update-index", "--assume-unchanged", "--"])
+            .arg(named);
+        assert!(flag.status().unwrap().success());
+        fs::write(tree.join(named), "changed since").unwrap();
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(kept["code"], "worktree_dirty");
+    }
+
+    #[test]
+    fn a_changed_file_git_was_told_not_to_watch_keeps_the_worktree() {
+        let mut rig = rig(vec![], Some("w1:p1"));
+        let (repo, tree) = linked_worktree(&rig);
+        for name in ["assumed.txt", "skipped.txt"] {
+            fs::write(tree.join(name), "as committed").unwrap();
+        }
+        git(&tree, &["add", "."]);
+        commit(&tree, "two files");
+        git(&repo, &["merge", "--quiet", "--ff-only", "fix"]);
+        git(
+            &tree,
+            &["update-index", "--assume-unchanged", "assumed.txt"],
+        );
+        git(&tree, &["update-index", "--skip-worktree", "skipped.txt"]);
+        fs::write(tree.join("assumed.txt"), "changed since").unwrap();
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(kept["code"], "worktree_dirty");
+        let said = kept["message"].as_str().unwrap();
+        assert!(
+            said.contains("2 file(s) there are marked assume-unchanged"),
+            "{said}"
+        );
+        assert!(rig.fake.take("worktree.remove").is_empty());
+    }
+
+    #[test]
+    fn a_tree_herdr_finds_dirty_or_one_with_no_workspace_open_is_not_removed() {
+        let mut rig = rig(vec![], Some("w1:p1"));
+        let (_, tree) = linked_worktree(&rig);
+        rig.refuse("worktree.remove", "dirty_worktree_requires_force");
+        let dirty = rig.failure("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(dirty["code"], "worktree_dirty");
+        assert_eq!(dirty["reasons"], json!(["worktree_dirty"]));
+        rig.fake.stop_failing();
+
+        rig.fake.worktree_lists.lock().unwrap().clear();
+        let closed = rig.failure("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(closed["code"], "workspace_not_open");
+        assert!(
+            rig.fake.take("worktree.remove").len() == 1,
+            "only the refused one"
         );
     }
 

@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::Env;
 use super::app;
+use super::checkout::{self, Linked};
 use super::config::{Config, HARNESSES, Selection};
 use crate::herdr::{self, Herdr, Reach, Refused, Repository, Workspace};
 use crate::picker::Item;
@@ -537,7 +538,25 @@ fn triage_tools() -> Vec<Tool> {
             idempotent: false,
             run: Run::Plain(retire_tool),
         },
+        Tool {
+            name: "herdr_remove_worktree",
+            title: "Remove a worktree",
+            description: "Close the workspace open on a linked Git worktree and delete the worktree's folder: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. Never a project's own checkout, nor the worktree you run in. Refused, with nothing removed, while an agent there is working (`agent_working`) or blocked (`agent_blocked`), while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds. `force` removes it anyway, ending those agents and deleting those files: only when the user asks. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
+            properties: remove_worktree_properties(),
+            required: &["path"],
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            run: Run::Plain(remove_worktree_tool),
+        },
     ]
+}
+
+pub(super) fn remove_worktree_properties() -> Value {
+    json!({
+        "path": {"type": "string", "description": "The worktree's folder, as herdr_launch answers it (`path`, in a failed launch's error too) and herdr_projects lists it."},
+        "force": {"type": "boolean", "description": "Remove it despite working or blocked agents, uncommitted files and unmerged commits."},
+    })
 }
 
 pub(super) fn wait_threads() -> Value {
@@ -1814,5 +1833,124 @@ fn triaged(call: &mut Call, outcome: Outcome) -> Done {
             let notes: Vec<String> = notice.into_iter().chain(wake).collect();
             Ok(json!({"done": true, "thread": thread, "notes": notes}))
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RemoveArgs {
+    pub(super) path: String,
+    #[serde(default)]
+    pub(super) force: bool,
+}
+
+pub(super) fn own_worktree() -> Failure {
+    Failure::new(
+        "own_workspace",
+        "that is the worktree you are running in: removing it would end you mid-call.",
+    )
+}
+
+pub(super) fn busy_agent(id: &str, status: &str) -> Option<Failure> {
+    let (code, then) = match status {
+        "working" => (
+            "agent_working",
+            "herdr_wait for its turn to end, or herdr_interrupt it",
+        ),
+        "blocked" => (
+            "agent_blocked",
+            "it waits on the user for an approval or an answer, so tell them",
+        ),
+        _ => return None,
+    };
+    Some(Failure::new(
+        code,
+        format!("The agent `{id}` there is {status}: {then}"),
+    ))
+}
+
+pub(super) fn removed(worktree: &Linked, workspaces: &[&str]) -> Value {
+    json!({
+        "removed": true,
+        "path": worktree.path,
+        "workspaces": workspaces,
+        "branch": worktree.branch,
+        "head": worktree.head,
+        "note": worktree.kept(),
+    })
+}
+
+const REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn remove_worktree_tool(call: &mut Call, arguments: Value) -> Done {
+    let args: RemoveArgs = decode(arguments)?;
+    let worktree = Linked::at(Path::new(&args.path))?;
+    let runs_there = |terminal: &Value, workspace: &str| {
+        let inside = |cwd: &str| {
+            terminal[cwd]
+                .as_str()
+                .is_some_and(|cwd| worktree.holds(cwd))
+        };
+        terminal["workspace_id"] == workspace || inside("cwd") || inside("foreground_cwd")
+    };
+    let of = Repository::Containing(&args.path);
+    let listed = call.herdr.worktrees(of, QUICK);
+    let listed = listed.map_err(|error| call.late(error))??;
+    let open = listed.open_by_workspace_id.into_iter();
+    let Some((id, _)) = open
+        .into_iter()
+        .find(|(_, c)| worktree.holds(&c.checkout_path))
+    else {
+        return Err(Failure::new(
+            "workspace_not_open",
+            format!(
+                "no workspace is open on {}, and Herdr removes a worktree through its workspace: \
+                 the user can open it there, or remove it with `git worktree remove`.",
+                worktree.path.display()
+            ),
+        ));
+    };
+    if let Some(pane) = call.env.caller_pane.clone() {
+        let Ok(own) = call.ask("pane.get", &json!({"pane_id": pane}), QUICK) else {
+            return Err(Failure::new(
+                "herdr_unavailable",
+                "Herdr did not say where you are running, so nothing was removed: the worktree \
+                 could have been your own.",
+            ));
+        };
+        if runs_there(&own["pane"], &id) {
+            return Err(own_worktree());
+        }
+    }
+    if !args.force {
+        let mut reasons = worktree.at_risk()?;
+        // Asked last, so that a turn begun during the checks is seen.
+        let listed = call.ask("agent.list", &json!({}), QUICK)?;
+        let agents = listed["agents"].as_array().into_iter().flatten();
+        let busy = agents
+            .filter(|agent| runs_there(agent, &id))
+            .filter_map(|agent| {
+                let pane = agent["pane_id"].as_str().unwrap_or_default();
+                busy_agent(pane, agent["agent_status"].as_str().unwrap_or_default())
+            });
+        reasons.splice(0..0, busy);
+        if let Some(refusal) = checkout::refusal(reasons) {
+            return Err(refusal
+                .with("path", args.path.as_str())
+                .with("workspace_id", id));
+        }
+    }
+    let asked = json!({"workspace_id": id, "force": args.force});
+    match call.request("worktree.remove", &asked, REMOVE_TIMEOUT)? {
+        Ok(_) => Ok(removed(&worktree, &[&id])),
+        Err(refused) if refused.code == "dirty_worktree_requires_force" => {
+            let dirty = Failure::new(
+                "worktree_dirty",
+                "Files there are modified or untracked and would be lost: have its agent commit \
+                 them, or ask the user",
+            );
+            Err(checkout::refusal(vec![dirty]).unwrap_or_else(|| refused.into()))
+        }
+        Err(refused) => Err(refused.into()),
     }
 }

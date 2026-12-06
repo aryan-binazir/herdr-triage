@@ -18,6 +18,7 @@ time. It speaks MCP over stdin and stdout; there is no daemon, port or login. In
 | `herdr_threads` | Threads with their triage state, the caller's own first |
 | `herdr_organize` | What the picker does to a thread without closing or dropping it for good: unsettle, snooze, wake, reopen, pin, unpin, mark read or unread, rename |
 | `herdr_retire` | The rest of what the picker does: settle, forget, undo |
+| `herdr_remove_worktree` | Close the workspace open on a launched worktree and delete its folder, keeping the branch |
 
 ## Connect a client
 
@@ -272,7 +273,9 @@ missing that you turned the server off.
   answers an agent that is blocked on an approval or a question, and tells the calling agent to
   ask you.
 - **A launch that fails partway** leaves what it opened (the worktree, the workspace) in place and
-  names it in the error, branch and pane included; nothing is deleted for you. Retried with the
+  names it in the error, branch, path and pane included (only the branch, when Herdr's answer to
+  the worktree request never came); nothing is deleted for you, and `herdr_remove_worktree`
+  takes that path. Retried with the
   same `request_id`, it answers with that error again instead of opening more, even when Herdr's
   answer to the worktree request never came.
 - **Any thread can be messaged or triaged**, not only the caller's own, so one agent can pick up
@@ -299,8 +302,27 @@ missing that you turned the server off.
   these calls; a sidebar they could not update does not fail them, and the plugin's hooks report
   it.
 - **Settling a thread launched into a worktree leaves its workspace open** on a blank tab, because
-  its pane was the only one there. Closing the workspace and removing the worktree are yours
-  to do.
+  its pane was the only one there. `herdr_remove_worktree` closes the workspace and removes the
+  worktree; nothing does it unasked.
+- **Removing a worktree** takes its `path`, as `herdr_launch` answers it and `herdr_projects`
+  lists it, and asks Herdr to remove it, which closes its workspace and deletes its folder. The
+  branch is never deleted, so its commits stay in the repository; files Git ignores go with the
+  folder. Only the top folder of a linked worktree with a workspace open is taken, launched or
+  not: a project's own checkout is refused (`not_linked_worktree`), as are the worktree the
+  caller runs in (`own_workspace`), by its workspace or by the folder its pane is in, and one
+  with another Git checkout anywhere inside it, a submodule or another repository's included
+  (`holds_worktrees`), whose uncommitted files would go with it. Nothing is removed while an
+  agent there is working or blocked (`agent_working`, `agent_blocked`), in that workspace or in
+  that folder from another one, while files there are modified or untracked, or marked
+  assume-unchanged or skip-worktree, which hides their changes from Git (`worktree_dirty`), or
+  while it has commits no other branch holds (`unmerged_commits`): the refusal carries the
+  first of those as its code and all of them under `reasons`. The base a
+  launch started from is not recorded, so "merged" means some other branch, local or
+  remote-tracking, has the commits; the branch's own pushed copy does not count, and a squash
+  or rebase merge leaves them unmerged. `force: true` removes it despite those reasons, ending
+  the agents and deleting the files, and the tools tell agents to pass it only when you ask;
+  the three refusals before them stand even then. The threads that ran there stay in the
+  triage list, closed.
 - **Reading** returns the terminal's recent rows, not a transcript; an agent showing a full-screen
   dialog is read as it shows now. That stays the default, because approval and question dialogs,
   an agent that failed to start and an agent with no session show only there.
@@ -401,7 +423,7 @@ Each entry drives one Herdr, whichever one the calling agent is running in: `mcp
 terminal Herdr, `mcp --app` the app. `mcp connect` names the plugin's entry `herdr`, so give
 this one another name, as above, to have both; the tools are named the same in each.
 
-`mcp --app` offers the same ten tools over `hc` and `herdr-app`, with the app open, and reads
+`mcp --app` offers the same eleven tools over `hc` and `herdr-app`, with the app open, and reads
 and writes the [app's triage state](app.md#how-it-differs-from-the-terminal-plugin), so the list and
 the server agree. Waits, launches, cancellation and progress behave as in the terminal, and so
 do [retried launches and client ids](#a-client-that-reconnects): the remembered launches are in
@@ -453,6 +475,13 @@ the plugin's state directory even here. What changes:
   process holds open (so only when run with `--no-daemon`; this takes `lsof`). Pi, OpenCode
   and an agent on another machine are `transcript_unavailable`; a thread whose pane the list
   closed is not listed here at all.
+- `herdr_remove_worktree` removes the worktree itself, with `git worktree remove`, since the app
+  has no call for it, then closes every space open on that folder or one inside it. So a
+  worktree no space shows is removed too, such as one a launch left when its space would not
+  open. Whether an agent there is working or blocked is core's word, asked of every agent on
+  this machine that the app lists. The agents in those spaces end with them, and the app keeps no closed threads, so
+  they leave the list. A space the app will not close after its folder is gone is named in a
+  `space_still_open` error, for you to close.
 - A message sent from inside a Herdr terminal arrives marked with the sender
   (`<hc from="t3">…</hc>`): that is the app's doing.
 - `mcp connect` writes the plugin's entry only; add `--app` to a client's entry by hand, as above.
