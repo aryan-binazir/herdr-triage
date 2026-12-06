@@ -304,6 +304,7 @@ fn agent_api(
             started["workspace_id"] = json!(pane.split(':').next().unwrap());
             started["agent"] = params["kind"].clone();
             started["name"] = params["name"].clone();
+            started["started"] = json!(true);
             agents.push(started.clone());
             json!({"type": "agent_started", "agent": started, "argv": params["args"]})
         }
@@ -323,9 +324,6 @@ fn agent_api(
                 && agent.get("interactive_ready").is_none()
             {
                 agent["interactive_ready"] = json!(agent["agent_status"] != "blocked");
-            }
-            if let Some(agent) = agents.iter_mut().find(|a| a["pane_id"] == params["target"]) {
-                agent["looks"] = json!(agent["looks"].as_u64().unwrap_or(0) + 1);
             }
             json!({"type": "agent_info", "agent": found})
         }
@@ -374,14 +372,16 @@ fn process_info(agents: &[Value], params: &Value) -> Value {
     }})
 }
 
-/// An agent paints its screen a moment after it starts: with nothing staged on `screen`, the
-/// first look at a started agent's pane still shows the shell's line.
+/// With nothing staged on `screen`, the pane of an agent Herdr started shows what it drew.
 fn read_pane(agents: &[Value], screen: &str, params: &Value) -> Value {
-    let starting = screen.is_empty()
-        && agents
-            .iter()
-            .any(|a| a["pane_id"] == params["pane_id"] && a["looks"] == 1);
-    let text = if starting { "$ agent" } else { screen };
+    let started = agents
+        .iter()
+        .any(|a| a["pane_id"] == params["pane_id"] && a["started"] == true);
+    let text = if screen.is_empty() && started {
+        "$ agent\n Agent 1.0\n /tmp\n> "
+    } else {
+        screen
+    };
     json!({"type": "pane_read", "read": {
         "pane_id": params["target"], "text": text, "truncated": false,
     }})

@@ -2967,6 +2967,50 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_the_starting_agent_cleared_is_not_one_it_has_drawn() {
+        let mut rig = rig(vec![], None);
+        *rig.fake.screen.lock().unwrap() = "$ claude".into();
+        let screen = rig.fake.screen.clone();
+        let mut looks = 0;
+        rig.fake.on("agent.get", move |agents| {
+            looks += 1;
+            if looks == 2 {
+                *screen.lock().unwrap() = "\n\n".into();
+            }
+            if looks == 16 {
+                *screen.lock().unwrap() = "Do you trust this folder?\n> No, exit\n  Yes".into();
+                agents.last_mut().unwrap()["agent_status"] = json!("blocked");
+            }
+        });
+        let launched = rig.ok(
+            "herdr_launch",
+            json!({"project": "acme-api", "title": "Cleared", "message": "go"}),
+        );
+        assert_eq!(
+            (&launched["ready"], &launched["sent"]),
+            (&json!(false), &json!(false))
+        );
+        assert!(rig.fake.take("agent.prompt").is_empty());
+    }
+
+    #[test]
+    fn an_agent_whose_prompt_is_up_by_the_first_look_is_ready() {
+        let mut rig = rig(vec![], None);
+        let screen = rig.fake.screen.clone();
+        rig.fake.on("agent.start", move |_| {
+            *screen.lock().unwrap() = "$ pi\n pi 1.0\n /tmp\n> ".into();
+        });
+        let launched = rig.ok(
+            "herdr_launch",
+            json!({"project": "acme-api", "title": "Quick", "message": "go"}),
+        );
+        assert_eq!(
+            (&launched["ready"], &launched["sent"]),
+            (&json!(true), &json!(true))
+        );
+    }
+
+    #[test]
     fn a_dialog_that_appears_as_the_first_message_is_about_to_be_typed_leaves_it_unsent() {
         let mut rig = rig(vec![], None);
         rig.refuse("agent.prompt", "agent_blocked");
@@ -3300,6 +3344,42 @@ mod tests {
         let next = stopped["next"].as_str().unwrap();
         assert!(next.contains("ended the agent"), "{next}");
         assert!(!next.contains("herdr_send tells"), "{next}");
+    }
+
+    #[test]
+    fn an_agent_that_leaves_while_the_interrupt_waits_is_answered_as_ended() {
+        for code in ["agent_not_found", "agent_not_running"] {
+            let mut rig = rig(vec![resumable("w1:p1", "blocked", 3)], None);
+            rig.refuse("agent.wait", code);
+            rig.fake.on("agent.send_keys", |agents| {
+                agents[0]["at_shell"] = json!(true);
+            });
+            let stopped = rig.ok("herdr_interrupt", json!({"thread": "w1:p1"}));
+            assert_eq!(stopped["interrupted"], true, "{code}");
+            assert!(
+                stopped["next"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ended the agent")
+            );
+        }
+    }
+
+    #[test]
+    fn a_wait_herdr_refuses_for_an_agent_still_there_stays_an_error() {
+        let mut rig = rig(vec![resumable("w1:p1", "blocked", 3)], None);
+        rig.refuse("agent.wait", "agent_not_running");
+        let error = rig.failure("herdr_interrupt", json!({"thread": "w1:p1"}));
+        assert_eq!(error["code"], "agent_not_running");
+    }
+
+    #[test]
+    fn a_thread_gone_after_the_interrupt_is_not_said_to_take_a_message() {
+        let mut rig = rig(vec![resumable("w1:p1", "working", 3)], None);
+        rig.fake.on("agent.wait", Vec::clear);
+        let stopped = rig.ok("herdr_interrupt", json!({"thread": "w1:p1"}));
+        assert_eq!(stopped["open"], false);
+        assert!(!stopped["next"].as_str().unwrap().contains("herdr_send"));
     }
 
     #[test]
@@ -4852,8 +4932,8 @@ mod tests {
             .collect();
         // However many looks the agent takes to come up, each is these three.
         let look = ["agent.get", "pane.process_info", "pane.read"];
-        while asked.len() >= 10 && asked[4..7] == asked[7..10] {
-            asked.drain(4..7);
+        while asked.len() >= 11 && asked[5..8] == asked[8..11] {
+            asked.drain(5..8);
         }
         let sync = ["agent.list", "workspace.list", "pane.report_metadata"];
         let expected = [
@@ -4861,6 +4941,7 @@ mod tests {
                 "workspace.list",
                 "worktree.list",
                 "worktree.create",
+                "pane.read",
                 "agent.start",
             ][..],
             &look,

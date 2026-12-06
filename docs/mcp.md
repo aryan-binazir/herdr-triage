@@ -296,7 +296,9 @@ missing that you turned the server off.
   only projects already open.
 - **A launch waits for the agent to come up**, usually a few seconds and at most 40. Herdr can
   call an agent ready before it has drawn anything, on a busy machine above all, so the launch
-  also waits until the agent has drawn its screen and left it alone for two seconds. If its
+  also waits until the agent has drawn its screen and left it alone for two seconds (an agent
+  whose screen never stops changing is taken at Herdr's word eight seconds after it first drew;
+  one that draws nothing fails the launch with `agent_start_timeout`). If its
   command exits instead, for example on a flag it does not know, the launch fails with
   `agent_start_failed` within a few seconds and the error carries what the pane printed.
 - **Git's own checks on a repository still apply**: one Git refuses, such as a checkout owned by
@@ -457,8 +459,9 @@ missing that you turned the server off.
   doing is dropped; the agent and its conversation stay. An agent that is not mid-turn is pressed
   nothing. On a blocked Claude Code, Codex or Pi the key dismisses the approval or question
   rather than answering it, which declines it, and the tools tell agents to do that only when
-  you ask. Declining a dialog an agent shows at startup, such as Claude Code's trust dialog, ends
-  the agent: the answer then says the thread is gone instead of pointing at `herdr_send`. OpenCode and Antigravity document no key that is sure to dismiss theirs, so a blocked
+  you ask. Declining a dialog an agent shows at startup can end the agent, as it does for Claude
+  Code's trust dialog: when the terminal server sees the agent leave within two seconds, its
+  answer says the thread is gone instead of pointing at `herdr_send`. OpenCode and Antigravity document no key that is sure to dismiss theirs, so a blocked
   one is left alone, as is any agent with no documented stop key. The thread the caller runs in
   is refused. If you rebound the key in an agent, this presses the default.
 - A retried launch with the same `request_id` returns the first launch instead of starting a

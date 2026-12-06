@@ -27,6 +27,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(40);
 /// How long a starting agent's screen has to stay as it is before Herdr's word on it is taken.
 const STILL: Duration = Duration::from_secs(2);
 /// An agent whose screen never stops moving is taken at Herdr's word this long after it first drew.
+/// A dialog that comes up in that very moment is caught as the first message is typed, if at all.
 const DRAWN_LONG: Duration = Duration::from_secs(8);
 /// How long a pane may sit at its shell, with no agent seen in it, before its command is taken to
 /// have ended rather than not to have begun.
@@ -1019,15 +1020,17 @@ fn start_agent(call: &mut Call, start: &Value, deadline: Instant) -> Result<bool
     let pane_id = start["pane_id"].as_str().unwrap_or_default();
     let pane = json!({"target": pane_id});
     let by = (Instant::now() + START_TIMEOUT).min(deadline);
-    loop {
+    let left = |by: Instant| QUICK.min(by.saturating_duration_since(Instant::now()));
+    let before = loop {
+        let before = pane_text(call, pane_id, "visible", left(by)).unwrap_or_default();
         match call.request("agent.start", start, QUICK)? {
-            Ok(_) => break,
+            Ok(_) => break before,
             Err(refused) if refused.code == "agent_pane_busy" && Instant::now() < by => {
                 thread::sleep(POLL);
             }
             Err(refused) => return Err(refused.into()),
         }
-    }
+    };
     let ended = || {
         Failure::new(
             "agent_start_failed",
@@ -1035,9 +1038,7 @@ fn start_agent(call: &mut Call, start: &Value, deadline: Instant) -> Result<bool
         )
     };
     let started = Instant::now();
-    let mut seen = false;
-    let mut screen = None;
-    let mut drawn: Option<(Instant, Instant)> = None;
+    let (mut seen, mut screen, mut changed, mut drawn) = (false, None, started, None);
     loop {
         let mut found = match call.request("agent.get", &pane, QUICK)? {
             Ok(found) => found,
@@ -1050,20 +1051,18 @@ fn start_agent(call: &mut Call, start: &Value, deadline: Instant) -> Result<bool
         }
         seen |= agent["agent"].is_string();
         // Herdr keeps the record of a command that ended before it looked, and of one after.
-        if at_shell(call, pane_id) && (seen || started.elapsed() >= NEVER_SEEN) {
+        if at_shell(call, pane_id, left(by)) && (seen || started.elapsed() >= NEVER_SEEN) {
             return Err(ended());
         }
-        let shows = pane_text(call, pane_id, 60);
-        if shows.is_some() && shows != screen {
-            // The shell's own line, typed before the agent's process is there, is not its screen.
-            if seen && screen.is_some() {
-                let now = Instant::now();
-                drawn = Some((drawn.map_or(now, |(first, _)| first), now));
+        if let Some(shows) = pane_text(call, pane_id, "visible", left(by)) {
+            let now = Instant::now();
+            drawn = drew(&before, &shows).then(|| drawn.unwrap_or(now));
+            if screen.as_ref() != Some(&shows) {
+                (screen, changed) = (Some(shows), now);
             }
-            screen = shows;
         }
-        let settled = drawn
-            .is_some_and(|(first, last)| last.elapsed() >= STILL || first.elapsed() >= DRAWN_LONG);
+        let settled =
+            drawn.is_some_and(|first| changed.elapsed() >= STILL || first.elapsed() >= DRAWN_LONG);
         if agent["interactive_ready"] == true && settled {
             return Ok(true);
         }
@@ -1077,9 +1076,16 @@ fn start_agent(call: &mut Call, start: &Value, deadline: Instant) -> Result<bool
     }
 }
 
+/// Whether `screen` holds an agent's own drawing: more than `before`, the pane as its shell left
+/// it, with the shell's prompt and the agent's command typed after it.
+fn drew(before: &str, screen: &str) -> bool {
+    let added = screen.strip_prefix(before.trim_end()).unwrap_or(screen);
+    added.lines().filter(|line| !line.trim().is_empty()).count() >= 3
+}
+
 /// Whether the pane's shell is all that runs in it: `false` when Herdr does not say.
-fn at_shell(call: &mut Call, pane: &str) -> bool {
-    let asked = call.ask("pane.process_info", &json!({"pane_id": pane}), QUICK);
+fn at_shell(call: &mut Call, pane: &str, within: Duration) -> bool {
+    let asked = call.ask("pane.process_info", &json!({"pane_id": pane}), within);
     let info = asked.unwrap_or_default()["process_info"].take();
     let foreground = info["foreground_processes"].as_array();
     info["shell_pid"].is_u64()
@@ -1121,11 +1127,12 @@ fn open_worktree(
     })
 }
 
-fn pane_text(call: &mut Call, pane: &str, lines: u64) -> Option<String> {
+/// `visible` is the pane as it shows now; `recent` reaches back, which can scroll an agent's view.
+fn pane_text(call: &mut Call, pane: &str, source: &str, within: Duration) -> Option<String> {
     let params = json!({
-        "pane_id": pane, "source": "recent", "lines": lines, "format": "text", "strip_ansi": true,
+        "pane_id": pane, "source": source, "lines": 30, "format": "text", "strip_ansi": true,
     });
-    let mut read = call.ask("pane.read", &params, QUICK).ok()?;
+    let mut read = call.ask("pane.read", &params, within).ok()?;
     match read["read"]["text"].take() {
         Value::String(text) => Some(text),
         _ => None,
@@ -1133,7 +1140,8 @@ fn pane_text(call: &mut Call, pane: &str, lines: u64) -> Option<String> {
 }
 
 fn screen_of(call: &mut Call, pane: &str) -> String {
-    let text = herdr::compact_screen(&pane_text(call, pane, 30).unwrap_or_default());
+    let read = pane_text(call, pane, "recent", QUICK).unwrap_or_default();
+    let text = herdr::compact_screen(&read);
     let cut = text.chars().count().saturating_sub(800);
     text.chars().skip(cut).collect()
 }
@@ -1720,36 +1728,43 @@ fn interrupt_tool(call: &mut Call, arguments: Value) -> Done {
     };
     let params = json!({"target": pane, "until": until, "timeout_ms": INTERRUPT_MS});
     let within = Duration::from_millis(INTERRUPT_MS) + MARGIN;
-    let (interrupted, mut ended) = match call.request("agent.wait", &params, within)? {
-        Ok(_) => (true, false),
-        Err(refused) if refused.code == "timeout" => (false, false),
-        Err(refused) if refused.code == "agent_not_found" => (true, true),
+    // Herdr refuses the wait for an agent that left while it waited, and for a pane that moved.
+    let (interrupted, left) = match call.request("agent.wait", &params, within)? {
+        Ok(_) => (true, None),
+        Err(refused) if refused.code == "timeout" => (false, None),
+        Err(refused) if matches!(&*refused.code, "agent_not_found" | "agent_not_running") => {
+            (true, Some(refused))
+        }
         Err(refused) => return Err(refused.into()),
     };
     // An agent whose startup dialog is dismissed exits a moment after Herdr shows it at rest.
     let until = Instant::now() + ENDS_WITHIN;
-    while blocked && interrupted && !ended {
+    let mut ended = false;
+    while interrupted && (blocked || left.is_some()) && !ended {
+        let within = QUICK.min(until.saturating_duration_since(Instant::now()));
         let gone = matches!(
-            call.request("agent.get", &json!({"target": pane}), QUICK)?,
+            call.request("agent.get", &json!({"target": pane}), within.max(POLL))?,
             Err(refused) if refused.code == "agent_not_found"
         );
-        ended = gone || at_shell(call, &pane);
+        ended = gone || at_shell(call, &pane, within.max(POLL));
         if Instant::now() >= until {
             break;
         }
         thread::sleep(POLL);
     }
+    if let Some(refused) = left.filter(|_| !ended) {
+        return Err(refused.into());
+    }
     let now = call.threads()?;
-    let (mut result, still_blocked) = match now.pane(&pane) {
-        Ok((item, _)) => (now.describe(item), item.row.display == Display::Blocked),
-        Err(_) => (threads.describe(item), false),
+    let (mut result, at_rest) = match now.pane(&pane) {
+        Ok((item, _)) => {
+            let blocked = item.row.display == Display::Blocked;
+            (now.describe(item), after_interrupt(interrupted, blocked))
+        }
+        Err(_) => (json!({"thread": threads.id(item), "open": false}), GONE),
     };
     result["interrupted"] = interrupted.into();
-    result["next"] = if ended {
-        ENDED.into()
-    } else {
-        after_interrupt(interrupted, still_blocked).into()
-    };
+    result["next"] = if ended { ENDED } else { at_rest }.into();
     Ok(result)
 }
 
