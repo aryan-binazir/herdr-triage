@@ -491,8 +491,7 @@ impl Call<'_> {
                 format!("`herdr-app ls` answered something else than its spaces: {why}"),
             )
         };
-        // The app always names each of these, null or not: one left out is not a null.
-        let rows = |of: &Value, keys: &[&str]| {
+        let each_names = |of: &Value, keys: &[&str]| {
             of.as_array().is_none_or(|rows| {
                 rows.iter().all(|row| {
                     row.as_object()
@@ -501,14 +500,14 @@ impl Call<'_> {
             })
         };
         let spaces = &listed["spaces"];
-        let whole = rows(spaces, &["folder", "machine"])
+        let whole = each_names(spaces, &["folder", "machine"])
             && spaces.as_array().into_iter().flatten().all(|space| {
-                rows(&space["tabs"], &[])
+                each_names(&space["tabs"], &[])
                     && space["tabs"]
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .all(|tab| rows(&tab["terminals"], &["status"]))
+                        .all(|tab| each_names(&tab["terminals"], &["status"]))
             });
         if !whole {
             return Err(unlisted(
@@ -1456,8 +1455,6 @@ fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done {
 /// Opens a space as `space` asks, and names the terminal core shows the app started in it.
 fn open_space(call: &Call, before: &Listing, asked: &Value) -> Result<(Value, String), Failure> {
     let made = call.herdr_app(&["do", "space.new", &asked.to_string()])?;
-    // The app answers with the space, tab and terminal it made, none of which it listed before;
-    // core labels the terminal with the first two as it starts it.
     let named = |key: &str| made[key].as_str().filter(|id| !id.trim().is_empty());
     let local = named("terminal").filter(|terminal| terminal_id(terminal).is_some());
     let had = |space: &str, tab: &str, terminal: &str| {
@@ -1485,7 +1482,6 @@ fn open_space(call: &Call, before: &Listing, asked: &Value) -> Result<(Value, St
     };
     let got = call.get(terminal)?;
     let labels = &got["labels"];
-    // Core's word for the folder a terminal started in: the one the space was asked for.
     let folder = |of: &Value| fs::canonicalize(of.as_str()?).ok();
     let started_there = folder(&got["cwd"])
         .zip(folder(&asked["folder"]))
@@ -1547,7 +1543,6 @@ fn bring_up(
             (Some(place), Some(message)) if !at_work => {
                 // Only the screen: a read of rows above it can scroll a full-screen program.
                 let shows = match call.hc(&["read", terminal, "--json"]) {
-                    // One core does not plainly answer never settles, so nothing is typed.
                     Ok(read) => screen_read(&read).map(|(text, _)| compact_screen(text)),
                     Err(late) if late.code == "launch_timeout" => {
                         return Err(left_open(late, running(unsent)));
@@ -1704,7 +1699,6 @@ fn send(call: &Call, thread: &Thread, message: &str) -> Result<(), Failure> {
             unread.message
         ))
     })?;
-    // Core always names all three, null or not.
     let has = |key: &str, of: fn(&Value) -> bool| typed.get(key).is_some_and(of);
     let answered = has("turn", Value::is_u64)
         && has("status", |status| status.is_null() || status.is_string())
@@ -2110,7 +2104,6 @@ fn wait_tool(call: &mut Call, arguments: Value) -> Done {
                     format!("`hc wait {id}` did not answer for that terminal"),
                 ));
             }
-            // Core's wait has ended on what it waited for, or on a message or the timeout.
             Some(waited) => match (waited["reason"].as_str(), waited["ended"].as_bool()) {
                 (Some("timeout"), Some(false)) => true,
                 (Some("status" | "exit" | "output"), Some(true))
@@ -2238,10 +2231,9 @@ fn press_stop_key(call: &Call, id: &str) -> Result<(), Failure> {
             outcome,
             Some("stopped" | "exited" | "still_working" | "unknown")
         );
-        // Only an agent whose stop key is Escape is pressed one, and core says which it sent.
         let key = said["key"].as_str().map(str::to_ascii_lowercase);
-        let key = matches!(key.as_deref(), Some("esc" | "escape"));
-        if known && key {
+        let pressed_escape = matches!(key.as_deref(), Some("esc" | "escape"));
+        if known && pressed_escape {
             return Ok(());
         }
         Err(unsure(&format!("`{said}`")))
@@ -2342,8 +2334,6 @@ fn interrupt_tool(call: &Call, arguments: Value) -> Done {
         }
         polled = true;
         let left = until.saturating_duration_since(Instant::now());
-        // Only a look core is slow to answer counts as `not stopped yet`, never one that says
-        // something else.
         let asked = ["get", id, "--json"];
         let exited = match call.hc_wait(&asked, left.min(call.app.patience)) {
             Ok(Some(answered)) => core_says(&got_as(id, answered)?, &mut result, &mut state)?,
@@ -2900,25 +2890,34 @@ struct OnWorktree {
     closes: Vec<String>,
     /// Other spaces with a terminal in it: left open.
     left_open: Vec<String>,
-    /// Each terminal shown in one of those spaces, or in the worktree, by space, with the state
-    /// it is in.
-    shown: Vec<(String, String, String)>,
+    shown: Vec<ShownTerminal>,
     /// The terminals in the panes of the spaces it closes.
     panes: Vec<String>,
 }
 
+#[derive(Clone)]
+struct ShownTerminal {
+    space: String,
+    address: String,
+    state: String,
+}
+
 impl OnWorktree {
     fn refusal(&self, at_risk: Vec<Failure>) -> Option<Failure> {
-        let busy = self.shown.iter().filter_map(|(space, address, state)| {
-            busy_agent(address, state, self.closes.contains(space))
+        let busy = self.shown.iter().filter_map(|shown| {
+            busy_agent(
+                &shown.address,
+                &shown.state,
+                self.closes.contains(&shown.space),
+            )
         });
         checkout::refusal(busy.chain(at_risk).collect())
     }
 
     fn shows(&self, space: &str, address: &str) -> bool {
-        let same =
-            |(known, shown, _): &&(String, String, String)| known == space && shown == address;
-        self.shown.iter().any(|shown| same(&shown))
+        self.shown
+            .iter()
+            .any(|shown| shown.space == space && shown.address == address)
     }
 }
 
@@ -2965,9 +2964,10 @@ fn on_worktree(call: &Call, worktree: &Linked) -> Result<OnWorktree, Failure> {
     let on_it = terminals
         .iter()
         .filter(|shown| there(shown.space) || shown.runs_there);
-    let shown = on_it.map(|shown| {
-        let space = shown.space.id.clone();
-        (space, shown.address.to_owned(), shown.state.clone())
+    let shown = on_it.map(|shown| ShownTerminal {
+        space: shown.space.id.clone(),
+        address: shown.address.to_owned(),
+        state: shown.state.clone(),
     });
     let closing = listing
         .spaces
@@ -3080,7 +3080,6 @@ fn until_dropped(call: &Call, ended: &[String]) -> Result<(), Failure> {
 
 const REMOVAL_TIME: Duration = Duration::from_mins(1);
 
-/// Every terminal core lists as started, at any depth, by one of `roots`.
 fn descendants(core: &[Value], roots: &[String]) -> Vec<String> {
     let mut found: Vec<String> = roots.to_vec();
     let mut next = 0;
@@ -3205,12 +3204,10 @@ fn end_what_was_checked(call: &Call, worktree: &Linked, ended: &mut Vec<String>)
     };
     let mut first: Option<OnWorktree> = None;
     let mut clear_before = false;
-    // Every terminal seen started under one it was about to end.
-    let mut watched: Vec<String> = Vec::new();
+    let mut descendants_of_ended: Vec<String> = Vec::new();
     loop {
         in_time()?;
         let seen = on_worktree(call, worktree)?;
-        // Git last, as near to ending anything as it can be asked.
         let (now, at_risk) = checked_now(worktree, by).map_err(|failure| {
             if failure.code == "removal_timeout" {
                 return late();
@@ -3219,7 +3216,9 @@ fn end_what_was_checked(call: &Call, worktree: &Linked, ended: &mut Vec<String>)
         })?;
         let first = first.get_or_insert_with(|| seen.clone());
         let mut came = seen.shown.iter();
-        if let Some((space, address, _)) = came.find(|(s, a, _)| !first.shows(s, a)) {
+        if let Some(ShownTerminal { space, address, .. }) =
+            came.find(|shown| !first.shows(&shown.space, &shown.address))
+        {
             return Err(in_use(&format!(
                 "The terminal `{address}` (in space `{space}`)"
             )));
@@ -3240,22 +3239,27 @@ fn end_what_was_checked(call: &Call, worktree: &Linked, ended: &mut Vec<String>)
             ));
         }
         if !ended.is_empty() {
-            until_ended_with(call, &now, (ended, &watched), Duration::ZERO)?;
+            until_ended_with(call, &now, (ended, &descendants_of_ended), Duration::ZERO)?;
         }
         if let Some(next) = seen.panes.first() {
             clear_before = false;
             let next = std::slice::from_ref(next);
             // Core leaves out an ended terminal, so what it had started is known from before.
             for under in descendants(&call.core_terminals()?, next) {
-                if !watched.contains(&under) {
-                    watched.push(under);
+                if !descendants_of_ended.contains(&under) {
+                    descendants_of_ended.push(under);
                 }
             }
             if end_checked(call, &next[0], &in_time)? {
                 ended.push(next[0].clone());
             }
             until_dropped(call, next)?;
-            until_ended_with(call, &now, (ended, &watched), call.app.patience)?;
+            until_ended_with(
+                call,
+                &now,
+                (ended, &descendants_of_ended),
+                call.app.patience,
+            )?;
             continue;
         }
         if let Some(open) = seen.closes.first() {
@@ -3268,7 +3272,6 @@ fn end_what_was_checked(call: &Call, worktree: &Linked, ended: &mut Vec<String>)
                 ),
             ));
         }
-        // One more look: a terminal that opened while the app and core were being asked.
         if !clear_before {
             clear_before = true;
             continue;
@@ -3283,7 +3286,6 @@ fn strs(ids: &[String]) -> Vec<&str> {
     ids.iter().map(String::as_str).collect()
 }
 
-/// A forced removal's close: every space on the folder, with whatever is in it.
 fn close_spaces(call: &Call, worktree: &Linked, on: &OnWorktree) -> Done {
     let mut closed = Vec::new();
     let mut failed = Vec::new();
@@ -3620,13 +3622,13 @@ exit 0
             self.says_at_first("herdr-app ls", 1000, &listing);
             let unstaged = self.at("herdr-app.do.space.new.then-unstaged");
             fs::write(unstaged, "herdr-app.ls.first").unwrap();
-            // The terminal it starts there starts in the folder the space was opened on.
-            let started = r##"folder=$(printf '%s' "$3" | sed -n 's/.*"folder":"\([^"]*\)".*/\1/p')
+            let starts_in_the_folder = r##"folder=$(printf '%s' "$3" | sed -n 's/.*"folder":"\([^"]*\)".*/\1/p')
 for got in "$dir"/hc.get.t4 "$dir"/hc.get.t4.first "$dir"/hc.get.t4.then; do
   [ -f "$got" ] && sed -i "s#\"cwd\": *\"[^\"]*\"#\"cwd\":\"$folder\"#g" "$got"
 done
 "##;
-            fs::write(self.at("herdr-app.do.space.new.then-run"), started).unwrap();
+            let then_run = self.at("herdr-app.do.space.new.then-run");
+            fs::write(then_run, starts_in_the_folder).unwrap();
         }
 
         fn has(&self, terminal: &str, labels: &Value) {
@@ -3707,7 +3709,6 @@ done
             let mut listing: Value = serde_json::from_str(&listed).unwrap();
             for terminal in terminals {
                 let spaces = listing["spaces"].as_array_mut().unwrap();
-                // The app drops the pane, then a tab or space that leaves empty, nothing else.
                 let mut emptied = false;
                 for space in spaces.iter_mut() {
                     let tabs = space["tabs"].as_array_mut().unwrap();
@@ -7861,7 +7862,6 @@ done
 
     #[test]
     fn a_removal_looks_again_before_each_terminal_it_ends() {
-        // What has changed by the time core has ended `t2`, the first of the two it checked.
         let after_t2 = |rig: &Rig, change: &dyn Fn(&mut Value, &mut Value)| {
             let shown = rig.at("hc.kill.t2.then-shown");
             let mut listing: Value =
@@ -7977,8 +7977,9 @@ done
 
     #[test]
     fn a_removal_ends_nothing_the_app_is_parking_or_shows_from_another_machine() {
-        // The app writes the labels empty and core drops a label written empty.
-        for labels in [json!({}), json!({"herdr.space": "", "herdr.tab": ""})] {
+        let dropped = json!({});
+        let written_empty = json!({"herdr.space": "", "herdr.tab": ""});
+        for labels in [dropped, written_empty] {
             let rig = rig();
             let (_, fix) = two_spaces_on_a_worktree(&rig);
             rig.ends(&["t2", "t4"]);
@@ -8072,7 +8073,6 @@ done
                 "foreground": {"cwd": folder}, "labels": {}, "state": "live",
                 "status": {"app": "pi", "state": "idle"}, "turn": 2})
         };
-        // Core leaves out a terminal once it has ended, so a grandchild is known from before.
         core_then(&rig, "hc.--json", &|terminals| {
             terminals.push(under("t6", "t2", &fix));
             terminals.push(under("t7", "t6", &fix));
@@ -8090,7 +8090,6 @@ done
         assert!(kept["message"].as_str().unwrap().contains("`t7`"), "{kept}");
         assert!(fix.is_dir());
 
-        // A child elsewhere when the app dropped the last pane, there by the next look.
         let mut rig = self::rig();
         rig.patience = Duration::from_millis(300);
         let (_, fix) = two_spaces_on_a_worktree(&rig);
@@ -8103,10 +8102,9 @@ done
         });
         let run = "cp \"$dir/core-after-t2\" \"$dir/hc.--json\"\n";
         fs::write(rig.at("hc.kill.t2.then-run"), run).unwrap();
-        // The first list after the last end is the app dropping its pane; the next is a look.
-        let moves = "n=$(($(cat \"$dir/lists\") + 1)); echo $n > \"$dir/lists\"\n\
+        let moves_once_the_pane_is_dropped = "n=$(($(cat \"$dir/lists\") + 1)); echo $n > \"$dir/lists\"\n\
                      [ $n -ge 2 ] && cp \"$dir/core-moved\" \"$dir/hc.--json\"\n";
-        fs::write(rig.at("moves"), moves).unwrap();
+        fs::write(rig.at("moves"), moves_once_the_pane_is_dropped).unwrap();
         let run = "echo 0 > \"$dir/lists\"; cp \"$dir/moves\" \"$dir/herdr-app.ls.then-run\"\n";
         fs::write(rig.at("hc.kill.t4.then-run"), run).unwrap();
         let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
@@ -9180,8 +9178,8 @@ done
         again["folder"] = json!("/elsewhere");
         twice["spaces"].as_array_mut().unwrap().push(again);
         let launch = json!({"title": "fix it", "project": acme, "branch": "fix-shape"});
-        // Every listing here is the app's whole answer, before a launch or after it.
-        fs::remove_file(rig.at("herdr-app.ls.first.times")).unwrap();
+        let staged_before_launch = rig.at("herdr-app.ls.first.times");
+        fs::remove_file(staged_before_launch).unwrap();
         let checkouts = worktrees(&acme);
         for (listed, why) in [
             (json!({"recent": []}), "no spaces"),
@@ -9339,7 +9337,6 @@ done
             assert!(message.contains("`t4`"), "{why}: {message}");
         }
 
-        // A terminal the app shows in the new space that started somewhere else.
         rig.has("t4", &json!({}));
         rig.before_launch();
         fs::remove_file(rig.at("herdr-app.do.space.new.then-run")).unwrap();

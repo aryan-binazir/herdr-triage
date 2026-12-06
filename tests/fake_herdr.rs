@@ -2030,16 +2030,14 @@ fn the_app_server_places_terminals_for_a_removal_without_telling_core_who_asks()
         .lines()
         .filter(|ran| ran.starts_with("hc get "))
         .collect();
-    // Two looks in a row before Git deletes the folder, each placing every terminal and then
-    // the caller.
-    let look = [
+    let each_terminal_then_the_caller = [
         "hc get t1 --json from nobody",
         "hc get t2 --json from nobody",
         "hc get t1 --json from nobody",
     ];
     assert_eq!(
         placing,
-        [look, look].concat(),
+        [each_terminal_then_the_caller, each_terminal_then_the_caller].concat(),
         "a terminal's news counts as seen once the terminal that started it looks at it"
     );
 }
