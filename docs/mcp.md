@@ -658,12 +658,14 @@ and a client outside the app's terminals owns its threads across restarts only w
   that is not the terminal asked about or has no labels, or, once a key is pressed or before
   a terminal is ended, a state core does not give, a `hc read` with no text or no word on
   whether it is complete, a `hc wait` that does not name the terminal, gives no reason core's
-  wait gives or does not say whether it ended (a timeout never has), a `hc interrupt` that
-  does not say what came of the key or which key (the error says it may have been pressed),
+  wait gives or does not say whether it ended (only a timeout or a message has not), a
+  `hc interrupt` that does not say what came of the key or names a key other than Escape
+  (the error says it may have been pressed),
   a `hc kill` that does not show the terminal ended, an app
   command that makes nothing and does not answer `{"ok": true}`, one that makes something and
   answers with nothing or an empty object, or a `space.new` that does not name a space, tab
-  and terminal (here) the app did not list before (`herdr_unavailable`), or a refusal the app prints while exiting
+  and terminal (here) the app did not list before, with its shell started in the folder
+  asked for (`herdr_unavailable`), or a refusal the app prints while exiting
   0 (`app_refused`). A launch's new terminal is marked as the caller's only once core shows it
   labelled with that space and tab. When core types a message and its answer cannot be read
   or lacks the turn it went in on, its status or whether it started, the error is
@@ -707,17 +709,22 @@ and a client outside the app's terminals owns its threads across restarts only w
   (`worktree_in_use`); an agent working or blocked there, a child of one included, files
   modified or untracked, commits no other branch holds, or a checkout Git now says is another
   stop the removal as they would have at the start. Otherwise the next terminal in a pane of
-  a space it closes is asked about once more (`hc get`, which must give core's state) and
-  ended (`hc kill`), and the app drops its pane, and the tab and space that leaves empty.
+  a space it closes is asked about once more (`hc get`, which must give core's state, and
+  keeps the worktree if the app is parking it out of its pane) and ended (`hc kill`), and the
+  app drops its pane, and the tab and space that leaves empty. Nothing is ended unless every
+  pane in those spaces is on this machine (`herdr_unavailable`). A terminal one it ended had
+  started (core's `parent`) that is still running on the worktree once the app has had its
+  time keeps the worktree (`worktree_in_use`).
   Once a look finds nothing left to end, one more look must find nothing new before Git
   deletes the folder. A space on the worktree with no terminal the app lists (a mod's pane
   alone) is never closed this way, so its worktree is kept: close it, or pass `force`. A
   removal stopped after it ended a terminal names those in `ended_terminals`, and says
   whether the folder is still there; one core may or may not have ended is
-  `end_unconfirmed`; one still going after a minute is `removal_timeout`. What it cannot rule
+  `end_unconfirmed`; one still going after a minute, checked before each end and before
+  Git's delete, is `removal_timeout`. What it cannot rule
   out: an agent at rest when last asked that is prompted in the instant before it is ended is
-  ended mid-turn; terminals one it ends had started end with it (core's rule, unless started
-  to outlive it), even one started after the look; and a terminal that comes into the folder
+  ended mid-turn; terminals one it ends had started end with it (core's rule; one that does
+  not keeps the worktree), even one started after the look; and a terminal that comes into the folder
   between the last look and Git's delete is left running on a folder that is gone. `force`
   closes each space whole with `space.close`, as before, once the
   folder is gone. A space whose folder is elsewhere counts as on it while one of its terminals is in

@@ -99,8 +99,9 @@ the app:
 - **Removing a worktree over MCP** without `force` closes its spaces terminal by terminal:
   before each one, the server looks at the app, core and Git again, then core ends that
   terminal and the app drops its pane, tab and space after it. A terminal that came in
-  meanwhile is left running and the worktree kept (`worktree_in_use`); a busy agent or new
-  files stop it there too. What remains: an agent prompted in the instant before it is ended
+  meanwhile is left running and the worktree kept (`worktree_in_use`); a busy agent, new
+  files, a pane the app is parking, and a program an ended terminal started that is still
+  running stop it there too, and a pane from another machine stops it before it ends any. What remains: an agent prompted in the instant before it is ended
   is ended mid-turn, programs it started end with it, a terminal that opens in the folder
   after the server's last look and before Git deletes it is left on a folder that is gone,
   and a space with only a mod's pane keeps its worktree. [docs/mcp.md](mcp.md#herdr-app---app)
