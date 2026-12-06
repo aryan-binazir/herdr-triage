@@ -24,6 +24,13 @@ use crate::triage::{Action, Display, Park, Status, Want};
 pub const LAUNCH_BUDGET: Duration = Duration::from_secs(240);
 const RESERVED_AFTER_CHECKOUT: Duration = Duration::from_secs(60);
 const START_TIMEOUT: Duration = Duration::from_secs(40);
+/// How long a starting agent's screen has to stay as it is before Herdr's word on it is taken.
+const STILL: Duration = Duration::from_secs(2);
+/// An agent whose screen never stops moving is taken at Herdr's word this long after it first drew.
+const DRAWN_LONG: Duration = Duration::from_secs(8);
+/// How long a pane may sit at its shell, with no agent seen in it, before its command is taken to
+/// have ended rather than not to have begun.
+const NEVER_SEEN: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(200);
 const TURN_START_MS: u64 = 10_000;
 pub(super) const WAIT_DEFAULT_MS: u64 = 30_000;
@@ -74,8 +81,8 @@ impl From<Refused> for Failure {
                 " The agent is waiting on an approval or a question: read it and ask the user."
             }
             "agent_prompt_stalled" => {
-                " The message was typed but no turn was seen to start: read the thread before \
-                 sending again."
+                " Herdr saw no turn start, but the message was typed and may have been taken: \
+                 read the thread before sending again, or the agent could get it twice."
             }
             "not_git_worktree" => {
                 " Agents launch into a new worktree, so the project has to be a Git repository."
@@ -477,7 +484,7 @@ fn thread_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_interrupt",
             title: "Stop an agent's turn",
-            description: "Stop an open thread's agent in the middle of its turn, as the user would from its keyboard (Escape), and wait up to ten seconds for it to stop. What the turn was doing is dropped and cannot be resumed; the agent and its conversation stay, so herdr_send can redirect it. An agent that is not mid-turn is pressed no key. On a blocked Claude Code, Codex or Pi it dismisses the approval or question instead of answering it, which declines it: do that only when the user asks. Refused on your own thread, on a blocked OpenCode or Antigravity, and for an agent with no documented stop key. `interrupted` says whether it stopped in time.",
+            description: "Stop an open thread's agent in the middle of its turn, as the user would from its keyboard (Escape), and wait up to ten seconds for it to stop. What the turn was doing is dropped and cannot be resumed; the agent and its conversation stay, so herdr_send can redirect it. An agent that is not mid-turn is pressed no key. On a blocked Claude Code, Codex or Pi it dismisses the approval or question instead of answering it, which declines it: do that only when the user asks. An agent may end when a dialog it shows at startup is dismissed: `next` says when it did. Refused on your own thread, on a blocked OpenCode or Antigravity, and for an agent with no documented stop key. `interrupted` says whether it stopped in time.",
             properties: json!({"thread": thread}),
             required: &["thread"],
             read_only: false,
@@ -939,13 +946,8 @@ pub fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done
         .message
         .as_deref()
         .filter(|text| !text.trim().is_empty());
-    let sent = match message {
-        Some(text) if ready => {
-            in_time(deadline).map_err(with_place)?;
-            Some(prompt(call, &opened.pane, text, deadline).map_err(with_place)?)
-        }
-        _ => None,
-    };
+    let (ready, sent) =
+        first_message(call, &opened.pane, message, ready, deadline).map_err(with_place)?;
     let mut result = opened.detail;
     result.insert(
         "thread".into(),
@@ -953,16 +955,37 @@ pub fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done
     );
     result.insert("launched".into(), selection_json(&selection));
     result.insert("ready".into(), ready.into());
-    result.insert("sent".into(), sent.is_some().into());
-    result.insert("next".into(), after_launch(ready, sent.is_some()).into());
+    result.insert("sent".into(), sent.into());
+    result.insert("next".into(), after_launch(ready, sent).into());
     Ok(Value::Object(result))
+}
+
+/// Types a ready agent its first message and answers whether it was ready and whether the message
+/// went. A dialog that came up after the agent looked ready leaves it unready, nothing typed.
+fn first_message(
+    call: &mut Call,
+    pane: &str,
+    message: Option<&str>,
+    ready: bool,
+    deadline: Instant,
+) -> Result<(bool, bool), Failure> {
+    let Some(text) = message.filter(|_| ready) else {
+        return Ok((ready, false));
+    };
+    in_time(deadline)?;
+    match prompt(call, pane, text, deadline) {
+        Ok(()) => Ok((true, true)),
+        Err(failure) if failure.code == "agent_blocked" => Ok((false, false)),
+        Err(failure) => Err(failure),
+    }
 }
 
 pub(super) fn after_launch(ready: bool, sent: bool) -> &'static str {
     match (ready, sent) {
         (false, _) => {
-            "The agent stopped at a dialog before taking input, so nothing was sent: \
-             herdr_read it and tell the user."
+            "The agent stopped at a dialog of its own before taking input, so nothing was sent \
+             and nothing was answered: herdr_read shows the dialog. Tell the user, who has to \
+             answer it; herdr_send gives it the message once it is at its prompt."
         }
         (true, true) => SENT,
         (true, false) => "It is idle: herdr_send gives it work.",
@@ -988,9 +1011,13 @@ pub(super) const SENT: &str = "herdr_wait for the turn to end, then herdr_read. 
                     same instant would end first.";
 
 /// Herdr's `agent.start` answers before the agent is up, and refuses a pane whose shell has not
-/// reached its first prompt yet.
+/// reached its first prompt yet. Herdr calls an agent ready a few seconds after it sees the
+/// agent's process, whatever that has drawn by then: one slow to start is called ready while its
+/// screen is still empty, and blocked only once its dialog is up. So the agent has to have drawn
+/// its screen, and left it alone for a moment, before it is ready here.
 fn start_agent(call: &mut Call, start: &Value, deadline: Instant) -> Result<bool, Failure> {
-    let pane = json!({"target": start["pane_id"]});
+    let pane_id = start["pane_id"].as_str().unwrap_or_default();
+    let pane = json!({"target": pane_id});
     let by = (Instant::now() + START_TIMEOUT).min(deadline);
     loop {
         match call.request("agent.start", start, QUICK)? {
@@ -1001,23 +1028,44 @@ fn start_agent(call: &mut Call, start: &Value, deadline: Instant) -> Result<bool
             Err(refused) => return Err(refused.into()),
         }
     }
+    let ended = || {
+        Failure::new(
+            "agent_start_failed",
+            "the agent's command did not come up: `screen` shows what it printed.",
+        )
+    };
+    let started = Instant::now();
+    let mut seen = false;
+    let mut screen = None;
+    let mut drawn: Option<(Instant, Instant)> = None;
     loop {
         let mut found = match call.request("agent.get", &pane, QUICK)? {
             Ok(found) => found,
-            Err(refused) if refused.code == "agent_not_found" => {
-                return Err(Failure::new(
-                    "agent_start_failed",
-                    "the agent's command did not come up: `screen` shows what it printed.",
-                ));
-            }
+            Err(refused) if refused.code == "agent_not_found" => return Err(ended()),
             Err(refused) => return Err(refused.into()),
         };
         let agent = found["agent"].take();
-        if agent["interactive_ready"] == true {
-            return Ok(true);
-        }
         if agent["agent_status"] == "blocked" {
             return Ok(false);
+        }
+        seen |= agent["agent"].is_string();
+        // Herdr keeps the record of a command that ended before it looked, and of one after.
+        if at_shell(call, pane_id) && (seen || started.elapsed() >= NEVER_SEEN) {
+            return Err(ended());
+        }
+        let shows = pane_text(call, pane_id, 60);
+        if shows.is_some() && shows != screen {
+            // The shell's own line, typed before the agent's process is there, is not its screen.
+            if seen && screen.is_some() {
+                let now = Instant::now();
+                drawn = Some((drawn.map_or(now, |(first, _)| first), now));
+            }
+            screen = shows;
+        }
+        let settled = drawn
+            .is_some_and(|(first, last)| last.elapsed() >= STILL || first.elapsed() >= DRAWN_LONG);
+        if agent["interactive_ready"] == true && settled {
+            return Ok(true);
         }
         if Instant::now() >= by {
             return Err(Failure::new(
@@ -1027,6 +1075,17 @@ fn start_agent(call: &mut Call, start: &Value, deadline: Instant) -> Result<bool
         }
         thread::sleep(POLL);
     }
+}
+
+/// Whether the pane's shell is all that runs in it: `false` when Herdr does not say.
+fn at_shell(call: &mut Call, pane: &str) -> bool {
+    let asked = call.ask("pane.process_info", &json!({"pane_id": pane}), QUICK);
+    let info = asked.unwrap_or_default()["process_info"].take();
+    let foreground = info["foreground_processes"].as_array();
+    info["shell_pid"].is_u64()
+        && foreground.is_some_and(|running| {
+            !running.is_empty() && running.iter().all(|p| p["pid"] == info["shell_pid"])
+        })
 }
 
 fn open_worktree(
@@ -1062,12 +1121,19 @@ fn open_worktree(
     })
 }
 
-fn screen_of(call: &mut Call, pane: &str) -> String {
+fn pane_text(call: &mut Call, pane: &str, lines: u64) -> Option<String> {
     let params = json!({
-        "pane_id": pane, "source": "recent", "lines": 30, "format": "text", "strip_ansi": true,
+        "pane_id": pane, "source": "recent", "lines": lines, "format": "text", "strip_ansi": true,
     });
-    let read = call.ask("pane.read", &params, QUICK).unwrap_or_default();
-    let text = herdr::compact_screen(read["read"]["text"].as_str().unwrap_or_default());
+    let mut read = call.ask("pane.read", &params, QUICK).ok()?;
+    match read["read"]["text"].take() {
+        Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn screen_of(call: &mut Call, pane: &str) -> String {
+    let text = herdr::compact_screen(&pane_text(call, pane, 30).unwrap_or_default());
     let cut = text.chars().count().saturating_sub(800);
     text.chars().skip(cut).collect()
 }
@@ -1127,11 +1193,20 @@ fn prompt(call: &mut Call, pane: &str, text: &str, deadline: Instant) -> Result<
     let until = deadline.min(Instant::now() + another_senders_turn);
     let _typing = Typing::at(call.env, pane, until)?;
     let status = call.ask("agent.get", &json!({"target": pane}), QUICK)?;
-    if status["agent"]["agent_status"] == "working" {
-        return Err(Failure::new(
+    let busy = match status["agent"]["agent_status"].as_str() {
+        Some("working") => Some((
             "agent_working",
             "it is in the middle of a turn: herdr_wait for it to end, then send.",
-        ));
+        )),
+        Some("blocked") => Some((
+            "agent_blocked",
+            "it is waiting on an approval or a question, so nothing was typed: herdr_read it \
+             and ask the user.",
+        )),
+        _ => None,
+    };
+    if let Some((code, why)) = busy {
+        return Err(Failure::new(code, why));
     }
     let params = json!({
         "target": pane,
@@ -1569,6 +1644,12 @@ pub(super) fn own_thread() -> Failure {
 pub(super) const NOT_MID_TURN: &str =
     "It is not mid-turn as far as Herdr can tell, so no key was pressed.";
 
+/// How long an agent gets to end after its dialog is dismissed, before it is taken to live on.
+const ENDS_WITHIN: Duration = Duration::from_secs(2);
+
+pub(super) const ENDED: &str = "Dismissing it ended the agent: the thread is gone and nothing can be sent to it. \
+     Tell the user; herdr_launch starts another.";
+
 pub(super) fn after_interrupt(interrupted: bool, blocked: bool) -> &'static str {
     match (interrupted, blocked) {
         (true, true) => after_wait(false, true),
@@ -1639,16 +1720,36 @@ fn interrupt_tool(call: &mut Call, arguments: Value) -> Done {
     };
     let params = json!({"target": pane, "until": until, "timeout_ms": INTERRUPT_MS});
     let within = Duration::from_millis(INTERRUPT_MS) + MARGIN;
-    let interrupted = match call.request("agent.wait", &params, within)? {
-        Ok(_) => true,
-        Err(refused) if refused.code == "timeout" => false,
+    let (interrupted, mut ended) = match call.request("agent.wait", &params, within)? {
+        Ok(_) => (true, false),
+        Err(refused) if refused.code == "timeout" => (false, false),
+        Err(refused) if refused.code == "agent_not_found" => (true, true),
         Err(refused) => return Err(refused.into()),
     };
-    let threads = call.threads()?;
-    let (item, _) = threads.pane(&pane)?;
-    let mut result = threads.describe(item);
+    // An agent whose startup dialog is dismissed exits a moment after Herdr shows it at rest.
+    let until = Instant::now() + ENDS_WITHIN;
+    while blocked && interrupted && !ended {
+        let gone = matches!(
+            call.request("agent.get", &json!({"target": pane}), QUICK)?,
+            Err(refused) if refused.code == "agent_not_found"
+        );
+        ended = gone || at_shell(call, &pane);
+        if Instant::now() >= until {
+            break;
+        }
+        thread::sleep(POLL);
+    }
+    let now = call.threads()?;
+    let (mut result, still_blocked) = match now.pane(&pane) {
+        Ok((item, _)) => (now.describe(item), item.row.display == Display::Blocked),
+        Err(_) => (threads.describe(item), false),
+    };
     result["interrupted"] = interrupted.into();
-    result["next"] = after_interrupt(interrupted, item.row.display == Display::Blocked).into();
+    result["next"] = if ended {
+        ENDED.into()
+    } else {
+        after_interrupt(interrupted, still_blocked).into()
+    };
     Ok(result)
 }
 

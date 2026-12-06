@@ -319,8 +319,13 @@ fn agent_api(
                 .iter()
                 .find(|a| a["pane_id"] == params["target"])
                 .cloned();
-            if let Some(agent) = &mut found {
+            if let Some(agent) = &mut found
+                && agent.get("interactive_ready").is_none()
+            {
                 agent["interactive_ready"] = json!(agent["agent_status"] != "blocked");
+            }
+            if let Some(agent) = agents.iter_mut().find(|a| a["pane_id"] == params["target"]) {
+                agent["looks"] = json!(agent["looks"].as_u64().unwrap_or(0) + 1);
             }
             json!({"type": "agent_info", "agent": found})
         }
@@ -338,30 +343,48 @@ fn agent_api(
                 "cwd": found.map(|a| a["cwd"].clone()),
             }})
         }
-        // The agent's own process, started with no options unless `started_as` says how,
-        // beside whatever else `foreground` lists.
-        "pane.process_info" => {
-            let found = agents.iter().find(|a| a["pane_id"] == params["pane_id"]);
-            let cwd = found.map(|a| a.get("started_in").unwrap_or(&a["cwd"]));
-            let process =
-                |argv: &Value| json!({"pid": 4242, "name": "agent", "argv": argv, "cwd": cwd});
-            let mut foreground = Vec::new();
-            if let Some(agent) = found {
-                let bare = json!([agent["agent"]]);
-                foreground.push(process(agent.get("started_as").unwrap_or(&bare)));
-                let others = agent["foreground"].as_array();
-                foreground.extend(others.into_iter().flatten().map(process));
-            }
-            json!({"type": "pane_process_info", "process_info": {
-                "pane_id": params["pane_id"], "foreground_processes": foreground,
-            }})
-        }
+        "pane.process_info" => process_info(agents, params),
         "agent.wait" => json!({"type": "wait_matched"}),
-        "agent.read" | "pane.read" => json!({"type": "pane_read", "read": {
-            "pane_id": params["target"], "text": *screen.lock().unwrap(), "truncated": false,
-        }}),
+        "agent.read" | "pane.read" => read_pane(agents, &screen.lock().unwrap(), params),
         _ => json!({"type": "ok"}),
     }
+}
+
+/// The agent's own process, started with no options unless `started_as` says how, beside
+/// whatever else `foreground` lists. `at_shell` is the pane whose agent's command has ended:
+/// only its shell is left.
+fn process_info(agents: &[Value], params: &Value) -> Value {
+    let found = agents.iter().find(|a| a["pane_id"] == params["pane_id"]);
+    let cwd = found.map(|a| a.get("started_in").unwrap_or(&a["cwd"]));
+    let process = |argv: &Value| json!({"pid": 4242, "name": "agent", "argv": argv, "cwd": cwd});
+    let mut foreground = Vec::new();
+    if let Some(agent) = found {
+        let bare = json!([agent["agent"]]);
+        foreground.push(process(agent.get("started_as").unwrap_or(&bare)));
+        let others = agent["foreground"].as_array();
+        foreground.extend(others.into_iter().flatten().map(process));
+    }
+    let at_shell = found.is_some_and(|a| a["at_shell"] == true);
+    if at_shell {
+        foreground = vec![json!({"pid": 77, "name": "bash", "argv": ["bash"], "cwd": cwd})];
+    }
+    json!({"type": "pane_process_info", "process_info": {
+        "pane_id": params["pane_id"], "foreground_processes": foreground,
+        "shell_pid": at_shell.then_some(77),
+    }})
+}
+
+/// An agent paints its screen a moment after it starts: with nothing staged on `screen`, the
+/// first look at a started agent's pane still shows the shell's line.
+fn read_pane(agents: &[Value], screen: &str, params: &Value) -> Value {
+    let starting = screen.is_empty()
+        && agents
+            .iter()
+            .any(|a| a["pane_id"] == params["pane_id"] && a["looks"] == 1);
+    let text = if starting { "$ agent" } else { screen };
+    json!({"type": "pane_read", "read": {
+        "pane_id": params["target"], "text": text, "truncated": false,
+    }})
 }
 
 fn follow_moved_pane(moved: &std::collections::BTreeMap<String, String>, params: &Value) -> Value {

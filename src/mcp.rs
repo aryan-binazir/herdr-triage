@@ -2910,8 +2910,99 @@ mod tests {
             (&launched["ready"], &launched["sent"]),
             (&json!(false), &json!(false))
         );
-        assert!(launched["next"].as_str().unwrap().contains("tell the user"));
+        assert!(launched["next"].as_str().unwrap().contains("Tell the user"));
         assert!(rig.fake.take("agent.prompt").is_empty());
+    }
+
+    #[test]
+    fn an_agent_herdr_calls_ready_while_it_shows_a_dialog_is_not_prompted() {
+        let mut rig = rig(vec![], None);
+        rig.fake.on("agent.start", |agents| {
+            let agent = agents.last_mut().unwrap();
+            agent["agent_status"] = json!("blocked");
+            agent["interactive_ready"] = json!(true);
+        });
+        let launched = rig.ok(
+            "herdr_launch",
+            json!({"project": "acme-api", "title": "Blocked", "message": "go"}),
+        );
+        assert_eq!(
+            (&launched["ready"], &launched["sent"]),
+            (&json!(false), &json!(false))
+        );
+        assert!(rig.fake.take("agent.prompt").is_empty());
+    }
+
+    #[test]
+    fn a_launch_does_not_prompt_an_agent_herdr_calls_ready_before_it_has_drawn_its_screen() {
+        let mut rig = rig(vec![], None);
+        *rig.fake.screen.lock().unwrap() = "$ claude --model haiku".into();
+        let screen = rig.fake.screen.clone();
+        let mut looks = 0;
+        rig.fake.on("agent.get", move |agents| {
+            looks += 1;
+            if looks == 6 {
+                *screen.lock().unwrap() = "Do you trust this folder?\n> No, exit".into();
+            }
+            if looks == 9 {
+                agents.last_mut().unwrap()["agent_status"] = json!("blocked");
+                agents.last_mut().unwrap()["interactive_ready"] = json!(true);
+            }
+        });
+        let launched = rig.ok(
+            "herdr_launch",
+            json!({"project": "acme-api", "title": "Slow to draw", "message": "go"}),
+        );
+        assert_eq!(
+            (&launched["ready"], &launched["sent"]),
+            (&json!(false), &json!(false))
+        );
+        let next = launched["next"].as_str().unwrap();
+        assert!(
+            next.contains("herdr_read") && next.contains("the user"),
+            "{next}"
+        );
+        assert!(rig.fake.take("agent.prompt").is_empty());
+        assert!(rig.fake.take("agent.send_keys").is_empty());
+    }
+
+    #[test]
+    fn a_dialog_that_appears_as_the_first_message_is_about_to_be_typed_leaves_it_unsent() {
+        let mut rig = rig(vec![], None);
+        rig.refuse("agent.prompt", "agent_blocked");
+        let launched = rig.ok(
+            "herdr_launch",
+            json!({"project": "acme-api", "title": "Late dialog", "message": "go"}),
+        );
+        assert_eq!(
+            (&launched["ready"], &launched["sent"]),
+            (&json!(false), &json!(false))
+        );
+        assert!(launched["next"].as_str().unwrap().contains("herdr_read"));
+    }
+
+    #[test]
+    fn a_command_that_ends_before_herdr_sees_its_agent_fails_the_launch_as_one_that_ended_after() {
+        for seen in [false, true] {
+            let mut rig = rig(vec![], None);
+            *rig.fake.screen.lock().unwrap() = "$ claude --bogus\nerror: unknown option".into();
+            rig.fake.on("agent.start", move |agents| {
+                let agent = agents.last_mut().unwrap();
+                agent["at_shell"] = json!(true);
+                if !seen {
+                    agent["agent"] = Value::Null;
+                    agent["agent_status"] = json!("unknown");
+                    agent["interactive_ready"] = Value::Null;
+                }
+            });
+            let error = rig.failure(
+                "herdr_launch",
+                json!({"project": "acme-api", "title": "Typo", "message": "go"}),
+            );
+            assert_eq!(error["code"], "agent_start_failed", "seen: {seen}");
+            assert!(error["screen"].as_str().unwrap().contains("unknown option"));
+            assert!(rig.fake.take("agent.prompt").is_empty());
+        }
     }
 
     #[test]
@@ -3175,6 +3266,40 @@ mod tests {
         let error = rig.failure("herdr_send", json!({"thread": "w1:p1", "message": "yes"}));
         assert_eq!(error["code"], "agent_blocked");
         assert!(error["message"].as_str().unwrap().contains("ask the user"));
+    }
+
+    #[test]
+    fn a_message_is_not_typed_at_an_agent_herdr_shows_blocked() {
+        let mut rig = rig(vec![resumable("w1:p1", "blocked", 3)], None);
+        let error = rig.failure("herdr_send", json!({"thread": "w1:p1", "message": "yes"}));
+        assert_eq!(error["code"], "agent_blocked");
+        assert!(error["message"].as_str().unwrap().contains("ask the user"));
+        assert!(rig.fake.take("agent.prompt").is_empty());
+    }
+
+    #[test]
+    fn a_stalled_send_says_the_message_may_have_been_taken() {
+        let mut rig = rig(vec![resumable("w1:p1", "idle", 3)], None);
+        rig.refuse("agent.prompt", "agent_prompt_stalled");
+        let error = rig.failure("herdr_send", json!({"thread": "w1:p1", "message": "go"}));
+        assert_eq!(error["code"], "agent_prompt_stalled");
+        let said = error["message"].as_str().unwrap();
+        assert!(said.contains("may have been taken"), "{said}");
+        assert!(said.contains("before sending again"), "{said}");
+    }
+
+    #[test]
+    fn an_interrupt_that_ends_the_agent_with_its_dialog_says_nothing_can_be_sent() {
+        let mut rig = rig(vec![resumable("w1:p1", "blocked", 3)], None);
+        rig.fake.on("agent.wait", |agents| {
+            agents[0]["agent_status"] = json!("done");
+            agents[0]["at_shell"] = json!(true);
+        });
+        let stopped = rig.ok("herdr_interrupt", json!({"thread": "w1:p1"}));
+        assert_eq!(stopped["interrupted"], true);
+        let next = stopped["next"].as_str().unwrap();
+        assert!(next.contains("ended the agent"), "{next}");
+        assert!(!next.contains("herdr_send tells"), "{next}");
     }
 
     #[test]
@@ -4717,7 +4842,7 @@ mod tests {
             "herdr_launch",
             json!({"project": "acme-api", "title": "Order", "message": "go"}),
         );
-        let asked: Vec<String> = rig
+        let mut asked: Vec<String> = rig
             .fake
             .requests
             .lock()
@@ -4725,6 +4850,11 @@ mod tests {
             .iter()
             .map(|request| request["method"].as_str().unwrap().to_owned())
             .collect();
+        // However many looks the agent takes to come up, each is these three.
+        let look = ["agent.get", "pane.process_info", "pane.read"];
+        while asked.len() >= 10 && asked[4..7] == asked[7..10] {
+            asked.drain(4..7);
+        }
         let sync = ["agent.list", "workspace.list", "pane.report_metadata"];
         let expected = [
             &[
@@ -4732,8 +4862,8 @@ mod tests {
                 "worktree.list",
                 "worktree.create",
                 "agent.start",
-                "agent.get",
             ][..],
+            &look,
             &sync,
             &["agent.view.set", "agent.get", "agent.prompt"],
         ]

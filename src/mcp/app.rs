@@ -925,7 +925,7 @@ fn thread_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_interrupt",
             title: "Stop an agent's turn",
-            description: "Stop a thread's agent in the middle of its turn, as the user would from its keyboard (Escape), and wait up to ten seconds for it to stop. What the turn was doing is dropped and cannot be resumed; the agent and its conversation stay, so herdr_send can redirect it. An agent that is not mid-turn is pressed no key. On a blocked Claude Code, Codex or Pi it dismisses the approval or question instead of answering it, which declines it: do that only when the user asks. Refused on your own thread, on a blocked OpenCode or Antigravity, and for an agent with no documented stop key. `interrupted` says whether it stopped in time.",
+            description: "Stop a thread's agent in the middle of its turn, as the user would from its keyboard (Escape), and wait up to ten seconds for it to stop. What the turn was doing is dropped and cannot be resumed; the agent and its conversation stay, so herdr_send can redirect it. An agent that is not mid-turn is pressed no key. On a blocked Claude Code, Codex or Pi it dismisses the approval or question instead of answering it, which declines it: do that only when the user asks. An agent may end when a dialog it shows at startup is dismissed: `next` says when it did. Refused on your own thread, on a blocked OpenCode or Antigravity, and for an agent with no documented stop key. `interrupted` says whether it stopped in time.",
             properties: json!({"thread": thread}),
             required: &["thread"],
             read_only: false,
@@ -1245,6 +1245,10 @@ fn bring_up(
                     Err(failure) if failure.code == "agent_working" => {
                         Ok((true, false, WORKS_UNSENT))
                     }
+                    // A dialog that came up after the app listed the agent at rest.
+                    Err(failure) if failure.code == "agent_blocked" => {
+                        Ok((false, false, after_launch(false, false)))
+                    }
                     Err(failure) => {
                         let typed = failure.code == "agent_prompt_stalled";
                         Err(left_open(failure, running(if typed { "" } else { unsent })))
@@ -1332,8 +1336,8 @@ fn send(call: &Call, thread: &Thread, message: &str) -> Result<(), Failure> {
         return Ok(());
     }
     Err(stalled(format!(
-        "{id} started no turn that core saw. The message was typed but no turn was seen to start: \
-         read the thread before sending again."
+        "{id} started no turn that core saw, but the message was typed and may have been taken: \
+         read the thread before sending again, or the agent could get it twice."
     )))
 }
 
@@ -3361,8 +3365,8 @@ exit 0
             let said = stalled(typed.clone());
             assert!(
                 said.ends_with(
-                    "The message was typed but no turn was seen to start: read the thread \
-                     before sending again."
+                    "the message was typed and may have been taken: read the thread before \
+                     sending again, or the agent could get it twice."
                 ),
                 "{typed:?}: {said}"
             );
@@ -4863,13 +4867,27 @@ exit 0
             (&launched["thread"], &launched["ready"], &launched["sent"]),
             (&json!("t4"), &json!(false), &json!(false))
         );
-        assert_eq!(
-            launched["next"],
-            "The agent stopped at a dialog before taking input, so nothing was sent: \
-             herdr_read it and tell the user."
-        );
+        assert_eq!(launched["next"], after_launch(false, false));
         let typed = |ran: &String| ran.starts_with("hc send ");
         assert!(!rig.ran().iter().any(typed));
+    }
+
+    #[test]
+    fn a_dialog_core_finds_as_the_first_message_is_typed_leaves_the_launch_unsent() {
+        let rig = rig();
+        launching(&rig);
+        let at_a_dialog = json!({"error": {"kind": "blocked", "message": "t4 is blocked",
+            "hint": "typing would answer its dialog; read its screen first (hc read t4), or --force"}});
+        rig.fails("hc send t4", 9, &at_a_dialog.to_string());
+        let launched = rig.ok(
+            "herdr_launch",
+            json!({"project": "acme-api", "title": "Late trust", "message": "fix it"}),
+        );
+        assert_eq!(
+            (&launched["thread"], &launched["ready"], &launched["sent"]),
+            (&json!("t4"), &json!(false), &json!(false))
+        );
+        assert_eq!(launched["next"], after_launch(false, false));
     }
 
     #[test]
@@ -5536,7 +5554,7 @@ exit 0
         assert_eq!(error["thread"], "t4");
         assert!(error["branch"].as_str().unwrap().starts_with("stalled-"));
         let said = error["message"].as_str().unwrap();
-        assert!(said.contains("no turn was seen to start"), "{said}");
+        assert!(said.contains("may have been taken"), "{said}");
         assert!(!said.contains("was not given its message"), "{said}");
 
         let started = json!({"error": {"kind": "status_mismatch",
