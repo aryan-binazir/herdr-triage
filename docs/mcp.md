@@ -296,9 +296,10 @@ missing that you turned the server off.
   only projects already open.
 - **A launch waits for the agent to come up**, usually a few seconds and at most 40. Herdr can
   call an agent ready before it has drawn anything, on a busy machine above all, so the launch
-  also waits until the agent has drawn its screen and left it alone for two seconds (an agent
-  whose screen never stops changing is taken at Herdr's word eight seconds after it first drew;
-  one that draws nothing fails the launch with `agent_start_timeout`). If its
+  also waits until the agent has drawn its screen and left it alone for two seconds . An
+  agent Herdr has called ready for ten seconds whose screen never settled that way is reported as
+  launched with the message unsent (`ready: true, sent: false`), and `next` says to read its
+  screen before sending. If its
   command exits instead, for example on a flag it does not know, the launch fails with
   `agent_start_failed` within a few seconds and the error carries what the pane printed.
 - **Git's own checks on a repository still apply**: one Git refuses, such as a checkout owned by

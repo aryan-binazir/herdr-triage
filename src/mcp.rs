@@ -2994,11 +2994,32 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_herdr_calls_ready_whose_screen_never_shows_it_is_left_its_message_unsent() {
+        let mut rig = rig(vec![], None);
+        let screen = rig.fake.screen.clone();
+        rig.fake.on("agent.start", move |_| {
+            *screen.lock().unwrap() = "claude\n\nacme main $ claude\n".into();
+        });
+        let launched = rig.ok(
+            "herdr_launch",
+            json!({"project": "acme-api", "title": "Never drew", "message": "go",
+                   "harness": "claude"}),
+        );
+        assert_eq!(
+            (&launched["ready"], &launched["sent"]),
+            (&json!(true), &json!(false))
+        );
+        let next = launched["next"].as_str().unwrap();
+        assert!(next.contains("nothing was typed"), "{next}");
+        assert!(rig.fake.take("agent.prompt").is_empty());
+    }
+
+    #[test]
     fn an_agent_whose_prompt_is_up_by_the_first_look_is_ready() {
         let mut rig = rig(vec![], None);
         let screen = rig.fake.screen.clone();
         rig.fake.on("agent.start", move |_| {
-            *screen.lock().unwrap() = "$ pi\n pi 1.0\n /tmp\n> ".into();
+            *screen.lock().unwrap() = "$ pi\n pi 1.0\n> ".into();
         });
         let launched = rig.ok(
             "herdr_launch",
@@ -3351,9 +3372,7 @@ mod tests {
         for code in ["agent_not_found", "agent_not_running"] {
             let mut rig = rig(vec![resumable("w1:p1", "blocked", 3)], None);
             rig.refuse("agent.wait", code);
-            rig.fake.on("agent.send_keys", |agents| {
-                agents[0]["at_shell"] = json!(true);
-            });
+            rig.fake.on("agent.send_keys", Vec::clear);
             let stopped = rig.ok("herdr_interrupt", json!({"thread": "w1:p1"}));
             assert_eq!(stopped["interrupted"], true, "{code}");
             assert!(
@@ -3363,6 +3382,17 @@ mod tests {
                     .contains("ended the agent")
             );
         }
+    }
+
+    #[test]
+    fn an_agent_whose_pane_moved_while_the_interrupt_waited_is_not_called_ended() {
+        let mut rig = rig(vec![resumable("w1:p1", "blocked", 3)], None);
+        rig.refuse("agent.wait", "agent_not_running");
+        rig.fake.on("agent.send_keys", |agents| {
+            agents[0]["pane_id"] = json!("w2:p4");
+        });
+        let error = rig.failure("herdr_interrupt", json!({"thread": "w1:p1"}));
+        assert_eq!(error["code"], "agent_not_running");
     }
 
     #[test]
