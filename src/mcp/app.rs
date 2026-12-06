@@ -2412,27 +2412,37 @@ fn put_back(
             .map(|label| label.split('=').next().unwrap_or(label));
         named.map(str::to_owned).collect::<Vec<_>>()
     };
-    let labelled = |now: &Thread| now.got["labels"].is_object();
-    let now = call.thread(thread.place).ok().filter(labelled);
-    let ours = |wrote: &&str| now.as_ref().is_none_or(|now| holds(now, wrote));
-    let back = |was: &String| now.as_ref().is_some_and(|now| holds(now, was));
+    let what = if pinned { "labels and pin" } else { "labels" };
+    // `hc label` sets what it is given whatever stands, so only a label read back as the settle
+    // wrote it is shown to be still the settle's to put back.
+    let now = match call.thread(thread.place) {
+        Ok(now) => now,
+        Err(unread) => {
+            let changed = written.iter().zip(before).filter(|(wrote, was)| **wrote != *was);
+            let changed: Vec<&str> = changed.map(|(wrote, _)| *wrote).collect();
+            failure.message = format!(
+                "{}. Its {what} could not be read back ({}), so nothing was put back: `{}` may \
+                 stand as the settle wrote it, or as changed since.",
+                failure.message.trim_end_matches('.'),
+                unread.message.trim_end_matches('.'),
+                changed.join(" ")
+            );
+            return failure.with("not_restored", json!(names(&changed)));
+        }
+    };
     let (mine, moved): (Vec<_>, Vec<_>) = written
         .iter()
         .zip(before)
-        .filter(|(_, was)| !back(was))
-        .partition(|(wrote, _)| ours(wrote));
+        .filter(|(_, was)| !holds(&now, was))
+        .partition(|(wrote, _)| holds(&now, wrote));
     let asked: Vec<&str> = mine.iter().map(|(_, was)| was.as_str()).collect();
     let wrote: Vec<&str> = mine.iter().map(|(wrote, _)| **wrote).collect();
     let mut moved: Vec<&str> = moved.iter().map(|(wrote, _)| **wrote).collect();
-    let stands = if asked.is_empty() {
+    let stands: Result<Vec<&str>, Failure> = if asked.is_empty() {
         Ok(Vec::new())
     } else {
         label(&asked).map(|_| Vec::new()).or_else(|_| {
             let now = call.thread(thread.place)?;
-            if !labelled(&now) {
-                let said = format!("`hc get {id}` gave no labels");
-                return Err(Failure::new("herdr_unavailable", said));
-            }
             let since = mine
                 .iter()
                 .filter(|(wrote, was)| !holds(&now, wrote) && !holds(&now, was));
@@ -2441,7 +2451,6 @@ fn put_back(
             Ok(stands.copied().collect::<Vec<_>>())
         })
     };
-    let what = if pinned { "labels and pin" } else { "labels" };
     let (mut state, mut not_restored) = match stands {
         Ok(stands) if stands.is_empty() && moved.is_empty() => (
             format!("Its {what} were put back, so the thread is as it was."),
@@ -4983,29 +4992,53 @@ exit 0
         assert_eq!(error["not_restored"], Value::Null, "{error}");
         let said = error["message"].as_str().unwrap();
         assert!(said.ends_with("so the thread is as it was."), "{said}");
+    }
 
-        for unreadable in [
-            "garbage",
-            r#"{"address": "t5", "status": {"state": "idle"}}"#,
+    #[test]
+    fn a_refused_settle_puts_nothing_back_it_cannot_read_back() {
+        for (unreadable, why) in [
+            (Some("garbage"), "no JSON"),
+            (
+                Some(r#"{"address": "t5", "status": {"state": "idle"}}"#),
+                "no labels",
+            ),
+            (
+                Some(r#"{"address": "t5", "labels": {"triage.unread": 2}}"#),
+                "a label that is no word",
+            ),
+            (None, "core refuses the look"),
         ] {
-            rig.says_at_first("hc label t5", 1, &ok);
+            let rig = rig();
+            triaged(&rig);
+            rig.has("t5", &json!({"herdr.pinned": "1", "triage.unread": "1"}));
+            let at_first: Value =
+                serde_json::from_str(&fs::read_to_string(rig.at("hc.get.t5")).unwrap()).unwrap();
             rig.says_at_first("hc get t5", 1, &at_first);
-            fs::write(rig.at("hc.get.t5"), unreadable).unwrap();
-            let error = rig.failure("herdr_retire", settle.clone());
+            match unreadable {
+                Some(said) => fs::write(rig.at("hc.get.t5"), said).unwrap(),
+                None => rig.fails("hc get t5", 1, "core is away"),
+            }
+            rig.says("herdr-app do tab.settle", &json!({"error": "not now"}));
+            rig.ran();
+            let error = rig.failure("herdr_retire", json!({"action": "settle", "thread": "t5"}));
+            assert_eq!(error["code"], "app_refused", "{why}: {error}");
+            assert_eq!(
+                changes(&rig),
+                [
+                    "hc label t5 triage.until= triage.unread= herdr.pinned=",
+                    r#"herdr-app do tab.settle {"id":"tb5"}"#,
+                ],
+                "{why}: nothing is written over what could not be read"
+            );
             assert_eq!(
                 error["not_restored"],
-                json!(["triage.until", "triage.unread", "herdr.pinned"])
+                json!(["triage.unread", "herdr.pinned"]),
+                "{why}: the labels the settle changed"
             );
             let said = error["message"].as_str().unwrap();
             assert!(
-                said.contains("could not be put back or read"),
-                "{unreadable}: {said}"
-            );
-            assert!(
-                said.ends_with(
-                    "`triage.until= triage.unread= herdr.pinned=` may stand as written."
-                ),
-                "{said}"
+                said.contains("could not be read back") && said.contains("nothing was put back"),
+                "{why}: {said}"
             );
         }
     }
