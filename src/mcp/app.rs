@@ -52,12 +52,9 @@ pub struct Desktop {
     pub send: Duration,
     /// How long an interrupted agent gets to stop.
     pub interrupt: Duration,
-    /// How long past its timeout a wait gets to read what it answers with.
     pub wait_grace: Duration,
-    /// How long a launched agent's screen has to stay as it is before its first message is typed.
-    pub still: Duration,
-    /// How long a launched agent can be at rest with no such screen before it is left unsent.
-    pub unsure: Duration,
+    pub still_screen_before_send: Duration,
+    pub at_rest_before_unsure: Duration,
 }
 
 impl Desktop {
@@ -81,8 +78,8 @@ impl Desktop {
             send: Duration::from_secs(70),
             interrupt: Duration::from_secs(10),
             wait_grace: Duration::from_secs(2),
-            still: Duration::from_secs(2),
-            unsure: Duration::from_secs(10),
+            still_screen_before_send: Duration::from_secs(2),
+            at_rest_before_unsure: Duration::from_secs(10),
         }
     }
 }
@@ -94,8 +91,7 @@ pub struct Call<'a> {
     transcripts: &'a Roots,
     caller: String,
     deadline: Option<Instant>,
-    /// The deadline is a wait's, not a launch's.
-    waiting: bool,
+    deadline_is_a_wait: bool,
     /// Set, the app's programs this call runs are killed and it ends with `cancelled`.
     stop: &'a AtomicBool,
     pub(super) before_worktree: Option<super::BeforeWorktree<'a>>,
@@ -120,7 +116,7 @@ impl<'a> Call<'a> {
             transcripts: &env.transcripts,
             caller,
             deadline: None,
-            waiting: false,
+            deadline_is_a_wait: false,
             stop: &NEVER_STOPPED,
             before_worktree: None,
         })
@@ -218,7 +214,6 @@ fn not_run(program: &Path, args: &[&str], patience: Duration, error: &io::Error)
     Failure::new("herdr_unavailable", said)
 }
 
-/// What a program that ended well printed: nothing, or JSON. Anything else is no answer.
 fn answer(program: &str, args: &[&str], output: &Output) -> Done {
     if output.stdout.iter().all(u8::is_ascii_whitespace) {
         return Ok(Value::Null);
@@ -253,7 +248,6 @@ fn hc_ended_well(args: &[&str], output: &Output) -> Result<(), Failure> {
     ))
 }
 
-/// Only what was asked for as JSON is read as it.
 fn hc_answer(args: &[&str], output: &Output) -> Done {
     if args.contains(&"--json") {
         answer("hc", args, output)
@@ -278,7 +272,7 @@ impl Call<'_> {
         };
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(if self.waiting {
+            return Err(if self.deadline_is_a_wait {
                 Failure::new(
                     "herdr_unavailable",
                     "the Herdr app did not answer before the wait had to",
@@ -294,7 +288,7 @@ impl Call<'_> {
         let within = self.left(patience)?;
         run(program, args, within, self.stop).map_err(|error| {
             let failure = not_run(program, args, within, &error);
-            if self.waiting || within == patience || self.left(patience).is_ok() {
+            if self.deadline_is_a_wait || within == patience || self.left(patience).is_ok() {
                 return failure;
             }
             let (program, asked) = (program.display(), args.first().copied());
@@ -316,7 +310,6 @@ impl Call<'_> {
         hc_answer(args, &output)
     }
 
-    /// Core's wait, or nothing when it had not answered by the time it was given.
     fn hc_wait(&self, args: &[&str], patience: Duration) -> Result<Option<Value>, Failure> {
         let within = self.left(patience)?;
         match run(&self.app.hc, args, within, self.stop) {
@@ -368,7 +361,6 @@ impl Call<'_> {
         })
     }
 
-    /// A command that makes nothing: done only when the app answers `{"ok": true}`.
     fn act(&self, command: &str, args: &Value) -> Done {
         let said = self.herdr_app(&["do", command, &args.to_string()])?;
         if said["ok"] != true {
@@ -457,7 +449,6 @@ impl Call<'_> {
         Ok(self.thread_as(place, got))
     }
 
-    /// Core's word on one terminal, and only that terminal's.
     fn get(&self, id: &str) -> Done {
         let got = self.hc(&["get", id, "--json"])?;
         // Another machine's terminal is asked for as `machine/t7` and answers as `t7`.
@@ -471,7 +462,6 @@ impl Call<'_> {
         Ok(got)
     }
 
-    /// The thread a terminal is, as core's `got` says it is.
     fn thread_as<'l>(&self, place: Place<'l>, got: Value) -> Thread<'l> {
         let until = got["labels"]["triage.until"].as_str();
         let snoozed_until = until
@@ -502,8 +492,6 @@ impl Call<'_> {
         if others.is_empty() {
             return Ok(None);
         }
-        // One listing of them all: asking core for one at a time marks its news seen, and the
-        // app's own list can still show an agent at rest that core knows is at a dialog.
         let mut listed = self.hc(&["--json"])?;
         let Some(Value::Array(mut core)) = listed.get_mut("terminals").map(Value::take) else {
             return Err(Failure::new(
@@ -521,12 +509,11 @@ impl Call<'_> {
                 tab,
                 terminal: other,
             };
-            // A row with no state core has says nothing of the terminal: core is asked about it.
-            let told = |got: &&mut Value| {
+            let core_knows = |got: &&mut Value| {
                 let shell = other.status.is_none() && got.get("status") == Some(&Value::Null);
                 got["address"] == *other.address && (shell || known_state(got).is_some())
             };
-            let other = match core.iter_mut().find(told) {
+            let other = match core.iter_mut().find(core_knows) {
                 Some(got) => self.thread_as(place, got.take()),
                 None => match self.thread(place) {
                     Ok(other) => other,
@@ -670,7 +657,6 @@ impl Thread<'_> {
         status(self.place.terminal, &self.got)
     }
 
-    /// The app shows core's `error` as blocked, and nothing is changed for an agent there.
     fn status_to_change(&self) -> &str {
         if self.got["status"]["state"] == "error" {
             "blocked"
@@ -679,8 +665,6 @@ impl Thread<'_> {
         }
     }
 
-    /// Core's own word for the agent's state. What is only done to an agent at rest is not done
-    /// on the app's word alone.
     fn core_state(&self) -> Result<&str, Failure> {
         match known_state(&self.got) {
             Some(state) => Ok(state),
@@ -772,11 +756,10 @@ impl Thread<'_> {
         }
     }
 
-    /// A tab with no name of its own shows its number, and its thread its space's name.
     fn title(&self) -> &str {
         let Place { space, tab, .. } = self.place;
-        let numbered = tab.name.chars().all(|c| c.is_ascii_digit());
-        if numbered { &space.name } else { &tab.name }
+        let unnamed = tab.name.chars().all(|c| c.is_ascii_digit());
+        if unnamed { &space.name } else { &tab.name }
     }
 
     fn describe(&self) -> Value {
@@ -1381,7 +1364,7 @@ fn bring_up(
     let unsent = ", but was not given its message: herdr_send it";
     let started = Instant::now();
     // Core can call an agent idle before a dialog of its own is drawn, so a first message waits
-    // until two looks at the screen, `still` apart, show the same thing.
+    // until two looks at the screen, `still_screen_before_send` apart, show the same thing.
     let (mut screen, mut shown_since, mut at_rest_since) = (None, started, None);
     let unsure = Ok((true, false, UNSURE_NEXT));
     let started_as = || format!("Its agent was started in it as `{terminal}`.");
@@ -1422,7 +1405,7 @@ fn bring_up(
                 let looked = Instant::now();
                 let still = shows.is_some()
                     && shows == screen
-                    && looked.duration_since(shown_since) >= call.app.still;
+                    && looked.duration_since(shown_since) >= call.app.still_screen_before_send;
                 if shows.is_none() || shows != screen {
                     (screen, shown_since) = (shows, looked);
                 }
@@ -1453,7 +1436,7 @@ fn bring_up(
                     _ => {
                         at_rest = true;
                         let since = *at_rest_since.get_or_insert(looked);
-                        if since.elapsed() >= call.app.unsure {
+                        if since.elapsed() >= call.app.at_rest_before_unsure {
                             return unsure;
                         }
                     }
@@ -1480,7 +1463,6 @@ fn bring_up(
     Err(left_open(failure, state))
 }
 
-/// A launch with no message is up once core agrees its agent is there.
 fn up_unasked(
     call: &Call,
     terminal: &str,
@@ -1584,7 +1566,6 @@ fn send(call: &Call, thread: &Thread, message: &str) -> Result<(), Failure> {
     )))
 }
 
-/// The end of what a launched terminal shows, or the launch's own failure when its time is up.
 fn startup_screen(call: &Call, terminal: &str) -> Result<String, Failure> {
     let read = match call.hc(&["read", terminal, "--json", "--lines", "20"]) {
         Err(late) if late.code == "launch_timeout" => return Err(late),
@@ -1870,7 +1851,6 @@ enum Kept {
     CodexRollout(PathBuf),
 }
 
-/// A read's text, and whether that is all of it: a reply without both is no read.
 fn screen_read(read: &Value) -> Option<(&str, bool)> {
     Some((read["text"].as_str()?, read["complete"].as_bool()?))
 }
@@ -1923,13 +1903,11 @@ fn read_tool(call: &Call, arguments: Value) -> Done {
     Ok(result)
 }
 
-/// A wait answers by its own timeout, and the app is given `wait_grace` more to say what the
-/// answer is: no program of the app's is waited on past that.
 fn wait_tool(call: &mut Call, arguments: Value) -> Done {
     let args = WaitArgs::decode(arguments)?;
     let until = Instant::now() + Duration::from_millis(args.timeout_ms);
     call.deadline = Some(until + call.app.wait_grace);
-    call.waiting = true;
+    call.deadline_is_a_wait = true;
     let call = &*call;
     let id = match args.awaited {
         Awaited::One(thread) => thread,
@@ -1981,7 +1959,6 @@ fn wait_tool(call: &mut Call, arguments: Value) -> Done {
         thread::sleep(Duration::from_millis(100).min(left));
     };
     let thread = call.find(&listing, &id)?;
-    // The app's list can run behind core, which knows the agent is still mid-turn.
     let timed_out = ran_out || (thread.status() == "working" && Instant::now() >= until);
     let mut result = thread.describe();
     result["timed_out"] = timed_out.into();
@@ -2286,7 +2263,6 @@ fn retire_tool(call: &Call, arguments: Value) -> Done {
     triage(call, &settle)
 }
 
-/// Puts back what a settle wrote, after `failure`, and says what it could not.
 fn put_back(
     call: &Call,
     thread: &Thread,
@@ -2307,7 +2283,6 @@ fn put_back(
             .map(|label| label.split('=').next().unwrap_or(label));
         named.map(str::to_owned).collect::<Vec<_>>()
     };
-    // A label changed since the settle wrote it is someone else's, and is left as it is.
     let labelled = |now: &Thread| now.got["labels"].is_object();
     let now = call.thread(thread.place).ok().filter(labelled);
     let ours = |wrote: &&str| now.as_ref().is_none_or(|now| holds(now, wrote));
@@ -2320,7 +2295,6 @@ fn put_back(
     let asked: Vec<&str> = mine.iter().map(|(_, was)| was.as_str()).collect();
     let wrote: Vec<&str> = mine.iter().map(|(wrote, _)| **wrote).collect();
     let mut moved: Vec<&str> = moved.iter().map(|(wrote, _)| **wrote).collect();
-    // A write that failed may still have been made: core says what the labels are now.
     let stands = if asked.is_empty() {
         Ok(Vec::new())
     } else {
@@ -2379,8 +2353,6 @@ fn put_back(
     failure.with("not_restored", json!(names(&not_restored)))
 }
 
-/// Puts a thread's tab away as settled: read, awake and unpinned. A settle that fails part-way
-/// leaves the thread as it was, or says what it could not put back.
 fn settle(call: &Call, thread: &Thread) -> Done {
     let id = thread.place.terminal.address.as_str();
     let tab = &thread.place.tab.id;
@@ -2396,7 +2368,6 @@ fn settle(call: &Call, thread: &Thread) -> Done {
     label(&written).map_err(&put_back)?;
     call.act("tab.settle", &json!({"id": tab}))
         .or_else(|failure| {
-            // A settle the app did not plainly refuse may have been made: its list says.
             let away = failure.code != "app_refused"
                 && call.listing().is_ok_and(|now| {
                     let mut tabs = now.spaces.iter().flat_map(|space| &space.tabs);
@@ -2443,7 +2414,6 @@ fn triage(call: &Call, args: &Organize) -> Done {
     if lacks && matches!(args.action, Verb::Settle | Verb::MarkUnread) {
         thread.core_state()?;
     }
-    // An action already in effect asks nothing of the thread's neighbours.
     let held = if lacks {
         call.holder(&thread, args.action)?
     } else {
@@ -2708,8 +2678,8 @@ exit 0
         send: Duration,
         interrupt: Duration,
         wait_grace: Duration,
-        still: Duration,
-        unsure: Duration,
+        still_screen_before_send: Duration,
+        at_rest_before_unsure: Duration,
     }
 
     fn rig() -> Rig {
@@ -2734,8 +2704,8 @@ exit 0
             send: Duration::from_secs(30),
             interrupt: Duration::from_secs(5),
             wait_grace: Duration::from_secs(30),
-            still: Duration::ZERO,
-            unsure: Duration::from_secs(30),
+            still_screen_before_send: Duration::ZERO,
+            at_rest_before_unsure: Duration::from_secs(30),
         }
     }
 
@@ -2777,8 +2747,8 @@ exit 0
                     send: self.send,
                     interrupt: self.interrupt,
                     wait_grace: self.wait_grace,
-                    still: self.still,
-                    unsure: self.unsure,
+                    still_screen_before_send: self.still_screen_before_send,
+                    at_rest_before_unsure: self.at_rest_before_unsure,
                 }),
             }
         }
@@ -2883,7 +2853,6 @@ exit 0
             self.stages(command, "first", times, reply);
         }
 
-        /// What it says once its first replies are used up, before its own.
         fn says_then(&self, command: &str, times: u32, reply: &Value) {
             self.stages(command, "then", times, reply);
         }
@@ -4536,7 +4505,6 @@ exit 0
             serde_json::from_str(&fs::read_to_string(rig.at("hc.get.t5")).unwrap()).unwrap();
         let mut written = at_first.clone();
         written["labels"] = json!({});
-        // Core reads the thread as it was, then as the settle wrote it, then as `now`.
         let reads = |now: &Value| {
             rig.says_at_first("hc get t5", 1, &at_first);
             rig.says_then("hc get t5", 1, &written);
@@ -4611,7 +4579,6 @@ exit 0
             serde_json::from_str(&fs::read_to_string(rig.at("hc.get.t5")).unwrap()).unwrap();
         let mut written = at_first.clone();
         written["labels"] = json!({});
-        // Core reads the thread as it was, then as the settle wrote it, then as `now`.
         let reads = |now: &Value| {
             rig.says_at_first("hc get t5", 1, &at_first);
             rig.says_then("hc get t5", 1, &written);
@@ -5814,8 +5781,8 @@ exit 0
     fn a_first_message_waits_for_the_agents_screen_to_stay_as_it_is() {
         let mut rig = rig();
         launching(&rig);
-        rig.still = Duration::from_millis(600);
-        rig.unsure = Duration::from_secs(2);
+        rig.still_screen_before_send = Duration::from_millis(600);
+        rig.at_rest_before_unsure = Duration::from_secs(2);
         let launch = |title: &str| {
             rig.ran();
             let asked = Instant::now();
@@ -5831,7 +5798,7 @@ exit 0
             (&launched["ready"], &launched["sent"]),
             (&json!(true), &json!(true))
         );
-        assert!(took >= rig.still, "{took:?}");
+        assert!(took >= rig.still_screen_before_send, "{took:?}");
         assert!(
             reads(&ran) > 1,
             "the screen is read until it rests: {ran:?}"
@@ -5868,7 +5835,7 @@ exit 0
                 (&json!(true), &json!(false)),
                 "a screen that never rests is typed at by nobody: {unreadable}"
             );
-            assert!(took >= rig.unsure, "{took:?}");
+            assert!(took >= rig.at_rest_before_unsure, "{took:?}");
             let next = launched["next"].as_str().unwrap();
             assert!(next.contains("did not settle"), "{next}");
             assert!(!typed(&ran), "{ran:?}");
@@ -5884,7 +5851,10 @@ exit 0
             (launched, asked.elapsed(), rig.ran())
         };
         assert_eq!(launched["ready"], true);
-        assert!(took < rig.unsure && reads(&ran) == 0, "{took:?}: {ran:?}");
+        assert!(
+            took < rig.at_rest_before_unsure && reads(&ran) == 0,
+            "{took:?}: {ran:?}"
+        );
     }
 
     #[test]
