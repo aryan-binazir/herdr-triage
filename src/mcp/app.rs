@@ -3818,6 +3818,27 @@ done
         assert_eq!(unix_time(&snoozed["changed_at"]), STATUS_MS / 1000);
         snoozed["snoozed_until"] = json!(null);
         snoozed["changed_at"] = json!(null);
+        let keys: Vec<&String> = snoozed.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            [
+                "thread",
+                "title",
+                "agent",
+                "state",
+                "parked",
+                "snoozed_until",
+                "woke",
+                "pinned",
+                "open",
+                "pane_id",
+                "where",
+                "cwd",
+                "mine",
+                "changed_at",
+                "turn"
+            ]
+        );
         assert_eq!(
             snoozed,
             json!({"thread": "t2", "title": "api", "agent": "pi", "state": "idle",
@@ -3978,6 +3999,23 @@ done
         rig.fails("hc get t2", 4, &down.to_string());
         let error = rig.failure("herdr_threads", json!({}));
         assert_eq!(error["code"], "unreachable", "any other failure is one");
+
+        for (arguments, refused) in [
+            (
+                json!({"limit": -1}),
+                "invalid value: integer `-1`, expected usize",
+            ),
+            (
+                json!({"open": true}),
+                "unknown field `open`, expected one of `project`, `mine`, `include_settled`, `limit`",
+            ),
+        ] {
+            let error = rig.failure("herdr_threads", arguments);
+            assert_eq!(
+                (&error["code"], &error["message"]),
+                (&json!("invalid_arguments"), &json!(refused))
+            );
+        }
     }
 
     fn kept_up(rig: &Rig) -> (Vec<Value>, Vec<String>) {
