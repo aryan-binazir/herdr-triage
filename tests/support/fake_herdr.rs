@@ -98,10 +98,8 @@ impl FakeHerdr {
                         store_tokens(&mut agents.lock().unwrap(), params);
                         json!({"type": "ok"})
                     }
-                    "pane.close" => {
-                        close_pane(&mut agents.lock().unwrap(), &workspaces, params);
-                        json!({"type": "ok"})
-                    }
+                    "pane.close" => close_pane(&mut agents.lock().unwrap(), &workspaces, params),
+                    "worktree.remove" => remove_worktree(&agents, &workspaces, params),
                     "notification.show" => {
                         let shown = *shown.lock().unwrap();
                         json!({"type": "notification_show", "shown": shown, "reason": (!shown).then_some("rate_limited")})
@@ -335,6 +333,7 @@ fn agent_api(
                 found.map_or_else(|| json!(format!("t-{pane}")), |a| a["terminal_id"].clone());
             json!({"type": "pane_info", "pane": {
                 "pane_id": pane, "workspace_id": workspace, "terminal_id": terminal,
+                "cwd": found.map(|a| a["cwd"].clone()),
             }})
         }
         // The agent's own process, started with no options unless `started_as` says how,
@@ -406,12 +405,28 @@ fn worktree_source(workspaces: &[Value], params: &Value) -> Value {
     json!({"type": "worktree_list", "source": {"repo_root": root}, "worktrees": []})
 }
 
-fn close_pane(agents: &mut Vec<Value>, workspaces: &Mutex<Vec<Value>>, params: &Value) {
+fn remove_worktree(
+    agents: &Mutex<Vec<Value>>,
+    workspaces: &Mutex<Vec<Value>>,
+    params: &Value,
+) -> Value {
+    let gone = &params["workspace_id"];
+    let mut workspaces = workspaces.lock().unwrap();
+    let at = workspaces.iter().position(|w| w["workspace_id"] == *gone);
+    let path = at.map(|at| workspaces.remove(at)["worktree"]["checkout_path"].take());
+    let mut agents = agents.lock().unwrap();
+    agents.retain(|a| a["workspace_id"] != *gone);
+    json!({"type": "worktree_removed", "workspace_id": gone, "path": path,
+           "forced": params["force"]})
+}
+
+fn close_pane(agents: &mut Vec<Value>, workspaces: &Mutex<Vec<Value>>, params: &Value) -> Value {
     let closed = agents.iter().find(|a| a["pane_id"] == params["pane_id"]);
     if let Some(workspace) = closed.map(|a| a["workspace_id"].clone()) {
         count_panes(workspaces, &workspace, -1);
     }
     agents.retain(|a| a["pane_id"] != params["pane_id"]);
+    json!({"type": "ok"})
 }
 
 fn count_opened_tab<'a>(

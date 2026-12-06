@@ -11,14 +11,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::Env;
+use super::checkout::{self, Linked};
 use super::config::{Config, HARNESSES};
 use super::ops::{
     Awaited, Done, Failure, GONE, KEY_GAP, LIST_DEFAULT, LaunchArgs, NEVER_STOPPED, NOT_MID_TURN,
-    ReadArgs, Run, SENT, Tool, WAIT_DEFAULT_MS, WAIT_MAX_MS, WaitArgs, after_interrupt,
-    after_launch, after_wait, cancelled, capabilities, decode, interrupt_keys, moved_to_retire,
-    one_line, out_of_time, own_thread, read_properties, rfc3339, selection_json, slug,
-    snooze_until, stopped_thread, suffix, transcript_read, typeable, wait_threads,
-    waited_for_several,
+    ReadArgs, RemoveArgs, Run, SENT, Tool, WAIT_DEFAULT_MS, WAIT_MAX_MS, WaitArgs, after_interrupt,
+    after_launch, after_wait, busy_agent, cancelled, capabilities, decode, interrupt_keys,
+    moved_to_retire, one_line, out_of_time, own_thread, own_worktree, read_properties,
+    remove_worktree_properties, removed, rfc3339, selection_json, slug, snooze_until,
+    stopped_thread, suffix, transcript_read, typeable, wait_threads, waited_for_several,
 };
 use crate::herdr::compact_screen;
 use crate::transcript::{self, Roots, Unavailable};
@@ -32,7 +33,8 @@ ones you launched) unless the user names another. A thread whose state is `block
 an approval or a question that is the user's to answer: report it, never answer it. \
 herdr_interrupt stops a turn that is going wrong; on a blocked thread it dismisses that approval \
 or question, so use it there only when the user asks. Settled and snoozed threads are put away, \
-not closed: their agents keep running.";
+not closed: their agents keep running. herdr_remove_worktree deletes a launched worktree's folder: \
+use it on ones you launched and are done with, or when the user asks.";
 
 pub struct Desktop {
     pub hc: PathBuf,
@@ -143,7 +145,7 @@ fn said_by(pipe: &mpsc::Receiver<Vec<u8>>, until: Instant) -> Vec<u8> {
 }
 
 /// A program's output, or `TimedOut` once it has had `patience` and been killed.
-fn output(command: Command, patience: Duration) -> io::Result<Output> {
+pub(super) fn output(command: Command, patience: Duration) -> io::Result<Output> {
     output_unless(command, patience, &NEVER_STOPPED)
 }
 
@@ -965,6 +967,17 @@ fn triage_tools() -> Vec<Tool> {
             destructive: false,
             idempotent: true,
             run: Run::App(retire_tool),
+        },
+        Tool {
+            name: "herdr_remove_worktree",
+            title: "Remove a worktree",
+            description: "Delete a linked Git worktree's folder and close every space open on it: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. Never a project's own checkout, nor the worktree you run in. Refused, with nothing removed, while an agent there is working (`agent_working`) or blocked (`agent_blocked`), while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds. `force` removes it anyway, ending those agents and deleting those files: only when the user asks. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
+            properties: remove_worktree_properties(),
+            required: &["path"],
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            run: Run::App(remove_worktree_tool),
         },
     ]
 }
@@ -1982,8 +1995,86 @@ fn triage(call: &Call, args: &Organize) -> Done {
     Ok(json!({"done": true, "thread": thread, "notes": []}))
 }
 
+fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
+    let args: RemoveArgs = decode(arguments)?;
+    let worktree = Linked::at(Path::new(&args.path))?;
+    let at_risk = if args.force {
+        Vec::new()
+    } else {
+        worktree.at_risk()?
+    };
+    let listing = call.listing()?;
+    let on_it = |space: &Space| {
+        let here = space.folder.as_deref().filter(|_| space.machine.is_none());
+        here.is_some_and(|here| worktree.holds(here))
+    };
+    let runs_there = |got: &Value| {
+        let folders = [&got["cwd"], &got["foreground"]["cwd"]];
+        let mut folders = folders.into_iter().filter_map(Value::as_str);
+        folders.any(|folder| worktree.holds(folder))
+    };
+    let spaces = listing.spaces.iter().filter(|space| on_it(space));
+    let spaces: Vec<&str> = spaces.map(|space| space.id.as_str()).collect();
+    if let Some(own) = call.app.caller_terminal.as_deref() {
+        let Ok(got) = call.hc(&["get", own, "--json"]) else {
+            return Err(Failure::new(
+                "herdr_unavailable",
+                "core did not say where you are running, so nothing was removed: the worktree \
+                 could have been your own.",
+            ));
+        };
+        let shown = listing.space_of(own);
+        if runs_there(&got) || shown.is_some_and(|space| spaces.contains(&space.id.as_str())) {
+            return Err(own_worktree());
+        }
+    }
+    if !args.force {
+        let mut reasons = Vec::new();
+        let local = |place: &Place| place.space.machine.is_none();
+        for place in listing.agents().filter(local) {
+            match call.thread(place) {
+                Ok(thread)
+                    if spaces.contains(&place.space.id.as_str()) || runs_there(&thread.got) =>
+                {
+                    reasons.extend(busy_agent(&place.terminal.address, thread.status()));
+                }
+                Ok(_) => {}
+                Err(gone) if gone.code == "not_found" => {}
+                Err(failure) => return Err(failure),
+            }
+        }
+        reasons.extend(at_risk);
+        if let Some(refusal) = checkout::refusal(reasons) {
+            return Err(refusal.with("path", args.path.as_str()));
+        }
+    }
+    worktree.remove(args.force)?;
+    let closes = spaces.iter().map(|id| {
+        let closed = call.act("space.close", &json!({"id": id, "confirmed": true}));
+        closed.map_err(|failure| format!("{id}: {}", failure.message))
+    });
+    let open: Vec<String> = closes.filter_map(Result::err).collect();
+    let removed = removed(&worktree, &spaces);
+    if open.is_empty() {
+        return Ok(removed);
+    }
+    let mut left_open = Failure::new(
+        "space_still_open",
+        format!(
+            "the worktree at {} is removed, but the app did not close every space on it ({}): \
+             the user can close what is left.",
+            worktree.path.display(),
+            open.join("; ")
+        ),
+    );
+    left_open
+        .detail
+        .extend(removed.as_object().cloned().unwrap_or_default());
+    Err(left_open)
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::fs;
     use std::io;
     use std::process::Command;
@@ -2041,7 +2132,7 @@ exit 0
         time.unwrap().timestamp()
     }
 
-    fn git(dir: &Path, args: &[&str]) -> String {
+    pub(in crate::mcp) fn git(dir: &Path, args: &[&str]) -> String {
         let ran = Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -2306,7 +2397,7 @@ exit 0
     }
 
     #[test]
-    fn a_client_is_told_it_drives_the_app_and_offered_the_same_ten_tools() {
+    fn a_client_is_told_it_drives_the_app_and_offered_the_same_eleven_tools() {
         let rig = rig();
         let hello = rig.request("initialize", json!({}));
         let instructions = hello["instructions"].as_str().unwrap();
@@ -2333,7 +2424,8 @@ exit 0
                 "herdr_interrupt",
                 "herdr_threads",
                 "herdr_organize",
-                "herdr_retire"
+                "herdr_retire",
+                "herdr_remove_worktree"
             ]
         );
         let plugins: Vec<&str> = crate::mcp::ops::tools().iter().map(|t| t.name).collect();
@@ -4358,7 +4450,10 @@ exit 0
             let marked = tools.filter(|tool| tool["annotations"][hint] == true);
             marked.map(|tool| tool["name"].as_str().unwrap()).collect()
         };
-        assert_eq!(marked("destructiveHint"), ["herdr_interrupt"]);
+        assert_eq!(
+            marked("destructiveHint"),
+            ["herdr_interrupt", "herdr_remove_worktree"]
+        );
         assert_eq!(marked("idempotentHint"), ["herdr_retire"]);
     }
 
@@ -5449,6 +5544,222 @@ exit 0
         let said = error["message"].as_str().unwrap();
         assert!(said.contains(settings.to_str().unwrap()), "{said}");
         assert_eq!(worktrees(&acme), 3);
+    }
+
+    fn two_spaces_on_a_worktree(rig: &Rig) -> (PathBuf, PathBuf) {
+        let (acme, fix, _) = three_spaces(rig);
+        fs::create_dir(fix.join("src")).unwrap();
+        git(
+            &fix,
+            &["commit", "--quiet", "--allow-empty", "-m", "in fix"],
+        );
+        git(&acme, &["merge", "--quiet", "--ff-only", "fix"]);
+        let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let mut listing: Value = serde_json::from_str(&listed).unwrap();
+        let tabs = json!([tab("tb4", "1", false, json!([agent("t4", "idle")]))]);
+        let inside = fix.join("src");
+        let spaces = listing["spaces"].as_array_mut().unwrap();
+        spaces[1]["tabs"][0]["terminals"][0]["status"] = json!("idle");
+        spaces.push(space("sp4", "fix-src", inside.to_str().unwrap(), tabs));
+        rig.shows(&listing["spaces"]);
+        rig.core_has("t2", &json!({}), "idle");
+        rig.ran();
+        (acme, fix)
+    }
+
+    fn closed(rig: &Rig) -> Vec<String> {
+        let closes = |ran: &String| ran.starts_with("herdr-app do space.close ");
+        rig.ran().into_iter().filter(closes).collect()
+    }
+
+    #[test]
+    fn an_agent_on_another_machine_is_not_asked_about_a_worktree_here() {
+        let rig = rig();
+        let (_, fix) = two_spaces_on_a_worktree(&rig);
+        let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let mut listing: Value = serde_json::from_str(&listed).unwrap();
+        listing["spaces"][2]["machine"] = json!("far");
+        rig.shows(&listing["spaces"]);
+        rig.fails(
+            "hc get t3",
+            1,
+            r#"{"error": {"kind": "unreachable", "message": "far is off"}}"#,
+        );
+        let removed = rig.ok("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(removed["removed"], true);
+    }
+
+    #[test]
+    fn a_space_reached_through_a_link_in_the_worktree_is_not_one_on_it() {
+        let rig = rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        std::os::unix::fs::symlink(acme.join("docs"), fix.join("link")).unwrap();
+        let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let mut listing: Value = serde_json::from_str(&listed).unwrap();
+        listing["spaces"][0]["folder"] = json!(fix.join("link"));
+        rig.shows(&listing["spaces"]);
+        rig.ran();
+        let removed = rig.ok("herdr_remove_worktree", json!({"path": fix, "force": true}));
+        assert_eq!(removed["workspaces"], json!(["sp2", "sp4"]));
+        assert_eq!(closed(&rig).len(), 2);
+    }
+
+    #[test]
+    fn removing_a_worktree_deletes_it_with_git_and_closes_every_space_on_it() {
+        let rig = rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        let head = git(&fix, &["rev-parse", "HEAD"]);
+        let removed = rig.ok("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(
+            removed,
+            json!({"removed": true, "path": fix, "workspaces": ["sp2", "sp4"], "branch": "fix",
+                   "head": head,
+                   "note": "The branch `fix` is kept, with every commit on it."})
+        );
+        assert!(!fix.exists());
+        assert_eq!(worktrees(&acme), 1);
+        assert_eq!(
+            git(&acme, &["rev-parse", "fix"]),
+            head,
+            "the branch is kept"
+        );
+        assert_eq!(
+            closed(&rig),
+            [
+                r#"herdr-app do space.close {"id":"sp2","confirmed":true}"#,
+                r#"herdr-app do space.close {"id":"sp4","confirmed":true}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_worktree_no_space_shows_is_removed_all_the_same() {
+        let rig = rig();
+        let acme = rig.repo("acme-api");
+        let left = rig.dir("wt").join("left");
+        let at = left.to_str().unwrap();
+        git(&acme, &["worktree", "add", "--quiet", "-b", "left", at]);
+        rig.shows(&json!([]));
+        let removed = rig.ok("herdr_remove_worktree", json!({"path": left}));
+        assert_eq!(removed["workspaces"], json!([]));
+        assert!(!left.exists());
+        assert!(closed(&rig).is_empty());
+
+        for (kept, why) in [
+            (acme.clone(), "is a repository's own checkout"),
+            (rig.dir("notes"), "is not a Git checkout"),
+        ] {
+            let arguments = json!({"path": kept, "force": true});
+            let error = rig.failure("herdr_remove_worktree", arguments);
+            assert_eq!(error["code"], "not_linked_worktree");
+            assert!(error["message"].as_str().unwrap().contains(why), "{error}");
+            assert!(kept.is_dir());
+        }
+    }
+
+    #[test]
+    fn a_worktree_core_says_an_agent_is_busy_in_or_git_says_holds_work_is_kept_unless_forced() {
+        let rig = rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        rig.core_has("t2", &json!({}), "working");
+        rig.core_has("t4", &json!({}), "blocked");
+        let in_its_folder = json!({"address": "t3", "cwd": fix.join("src"), "labels": {},
+            "status": {"app": "pi", "state": "working"}, "status_ms": STATUS_MS, "turn": 2});
+        rig.says("hc get t3", &in_its_folder);
+        fs::write(fix.join("notes.txt"), "kept only here").unwrap();
+        git(
+            &fix,
+            &["commit", "--quiet", "--allow-empty", "-m", "only on fix"],
+        );
+
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(kept["code"], "agent_working");
+        assert_eq!(
+            kept["reasons"],
+            json!([
+                "agent_working",
+                "agent_working",
+                "agent_blocked",
+                "worktree_dirty",
+                "unmerged_commits"
+            ])
+        );
+        let said = kept["message"].as_str().unwrap();
+        assert!(said.contains("The agent `t2` there is working"), "{said}");
+        assert!(said.contains("The agent `t4` there is blocked"), "{said}");
+        assert!(
+            said.contains("The agent `t3` there is working"),
+            "another space's agent, in its folder: {said}"
+        );
+        assert!(fix.join("notes.txt").is_file());
+        assert!(closed(&rig).is_empty());
+
+        let forced = rig.ok("herdr_remove_worktree", json!({"path": fix, "force": true}));
+        assert_eq!(forced["removed"], true);
+        assert!(!fix.exists());
+        assert_eq!(worktrees(&acme), 1);
+        assert_eq!(closed(&rig).len(), 2);
+    }
+
+    #[test]
+    fn the_worktree_the_caller_runs_in_is_never_removed_from_the_app_either() {
+        let mut rig = rig();
+        let (_, fix) = two_spaces_on_a_worktree(&rig);
+        let arguments = json!({"path": fix, "force": true});
+        rig.caller_terminal = Some("t4");
+        let own = rig.failure("herdr_remove_worktree", arguments.clone());
+        assert_eq!(own["code"], "own_workspace");
+
+        rig.caller_terminal = Some("t77");
+        rig.fails(
+            "hc get t77",
+            1,
+            r#"{"error": {"kind": "not_found", "message": "no t77"}}"#,
+        );
+        let unplaced = rig.failure("herdr_remove_worktree", arguments.clone());
+        assert_eq!(unplaced["code"], "herdr_unavailable");
+
+        rig.caller_terminal = Some("t3");
+        let in_its_folder = json!({"address": "t3", "cwd": fix.join("src"), "labels": {},
+            "status": {"app": "pi", "state": "idle"}, "status_ms": STATUS_MS, "turn": 2});
+        rig.says("hc get t3", &in_its_folder);
+        let inside = rig.failure("herdr_remove_worktree", arguments.clone());
+        assert_eq!(
+            inside["code"], "own_workspace",
+            "a terminal of another space, in its folder"
+        );
+        let editing_there = json!({"address": "t3", "cwd": "/", "foreground": {"cwd": fix},
+            "labels": {}, "status": {"app": "pi", "state": "idle"}, "status_ms": STATUS_MS,
+            "turn": 2});
+        rig.says("hc get t3", &editing_there);
+        let inside = rig.failure("herdr_remove_worktree", arguments.clone());
+        assert_eq!(
+            inside["code"], "own_workspace",
+            "a terminal whose foreground program is in its folder"
+        );
+        assert!(fix.is_dir());
+
+        rig.caller_terminal = Some("t1");
+        assert_eq!(rig.ok("herdr_remove_worktree", arguments)["removed"], true);
+    }
+
+    #[test]
+    fn a_space_that_will_not_close_is_named_once_its_worktree_is_gone() {
+        let rig = rig();
+        let (_, fix) = two_spaces_on_a_worktree(&rig);
+        fs::write(
+            rig.at("herdr-app.do.space.close"),
+            r#"{"error": "no such space"}"#,
+        )
+        .unwrap();
+        rig.fails("herdr-app do space.close", 1, "");
+        let open = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(open["code"], "space_still_open");
+        assert_eq!(open["removed"], true);
+        assert_eq!(open["workspaces"], json!(["sp2", "sp4"]));
+        assert_eq!(open["branch"], "fix");
+        assert_eq!(open["head"].as_str().unwrap().len(), 40);
+        assert!(!fix.exists());
     }
 
     #[test]
