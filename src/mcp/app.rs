@@ -3161,16 +3161,20 @@ fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
 /// in a row find nothing left to end and nothing new.
 fn end_what_was_checked(call: &Call, worktree: &Linked, ended: &mut Vec<String>) -> Done {
     let by = Instant::now() + REMOVAL_TIME;
-    let in_time = || {
-        if Instant::now() < by {
-            return Ok(());
-        }
-        Err(Failure::new(
+    let late = || {
+        Failure::new(
             "removal_timeout",
             "the removal ran past a minute, with terminals still coming and going on the \
-             worktree or the app slow to drop them, so it stopped: call again once that has \
+             worktree or the app or Git slow to answer, so it stopped: call again once that has \
              settled.",
-        ))
+        )
+    };
+    let in_time = || {
+        if Instant::now() < by {
+            Ok(())
+        } else {
+            Err(late())
+        }
     };
     let mut first: Option<OnWorktree> = None;
     let mut clear_before = false;
@@ -3178,7 +3182,12 @@ fn end_what_was_checked(call: &Call, worktree: &Linked, ended: &mut Vec<String>)
         in_time()?;
         let seen = on_worktree(call, worktree)?;
         // Git last, as near to ending anything as it can be asked.
-        let (now, at_risk) = checked_now(worktree)?;
+        let (now, at_risk) = checked_now(worktree, by).map_err(|failure| {
+            if failure.code == "removal_timeout" {
+                return late();
+            }
+            failure
+        })?;
         let first = first.get_or_insert_with(|| seen.clone());
         let mut came = seen.shown.iter();
         if let Some((space, address, _)) = came.find(|(s, a, _)| !first.shows(s, a)) {
