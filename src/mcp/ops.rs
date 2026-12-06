@@ -997,8 +997,6 @@ impl LaunchArgs {
             .filter(|text| !text.trim().is_empty())
     }
 
-    /// The harness the launch runs, its arguments, the branch's name before its random suffix, and
-    /// the place's label.
     pub(super) fn plan(
         &self,
         config: &Config,

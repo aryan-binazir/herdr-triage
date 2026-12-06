@@ -1173,6 +1173,7 @@ fn launch_project<'l>(
 fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done {
     call.deadline = Some(Instant::now() + budget);
     let call = &*call;
+    let message = args.message();
     let listing = call.listing()?;
     let found = launch_project(call, &listing, args.project.as_deref());
     // Git cut off at the deadline looks like a folder that is no repository.
@@ -1234,7 +1235,7 @@ fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done {
             format!("Its agent is running in it as `{terminal}`, but is not marked as yours.");
         left_open(failure, state)
     })?;
-    let (ready, sent, next) = bring_up(call, terminal, args.message(), &left_open)?;
+    let (ready, sent, next) = bring_up(call, terminal, message, &left_open)?;
     Ok(json!({
         "thread": terminal,
         "space": made["space"],
