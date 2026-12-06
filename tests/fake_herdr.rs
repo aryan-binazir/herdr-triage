@@ -1986,7 +1986,7 @@ fn the_app_server_places_terminals_for_a_removal_without_telling_core_who_asks()
     ]);
     let says = |asked: &str, reply: Value| std::fs::write(at.join(asked), reply.to_string());
     let terminals = json!([{"terminal": "t1", "status": "idle", "sub_agents": []},
-                           {"terminal": "t2", "sub_agents": []}]);
+                           {"terminal": "t2", "status": null, "sub_agents": []}]);
     let tabs = json!([{"id": "tb1", "terminals": terminals}]);
     let spaces = json!([{"id": "sp1", "folder": repo, "machine": null, "tabs": tabs}]);
     says("herdr-app.ls", json!({"spaces": spaces})).unwrap();
@@ -2030,13 +2030,16 @@ fn the_app_server_places_terminals_for_a_removal_without_telling_core_who_asks()
         .lines()
         .filter(|ran| ran.starts_with("hc get "))
         .collect();
+    // Two looks in a row before Git deletes the folder, each placing every terminal and then
+    // the caller.
+    let look = [
+        "hc get t1 --json from nobody",
+        "hc get t2 --json from nobody",
+        "hc get t1 --json from nobody",
+    ];
     assert_eq!(
         placing,
-        [
-            "hc get t1 --json from nobody",
-            "hc get t2 --json from nobody",
-            "hc get t1 --json from nobody",
-        ],
+        [look, look].concat(),
         "a terminal's news counts as seen once the terminal that started it looks at it"
     );
 }

@@ -260,7 +260,10 @@ fn hc_answer(args: &[&str], output: &Output) -> Done {
 fn got(id: &str, output: &Output) -> Done {
     let asked = ["get", id, "--json"];
     hc_ended_well(&asked, output)?;
-    let got = hc_answer(&asked, output)?;
+    got_as(id, hc_answer(&asked, output)?)
+}
+
+fn got_as(id: &str, got: Value) -> Done {
     // Another machine's terminal is asked for as `machine/t7` and answers as `t7`.
     let named = got["address"].as_str();
     if !named.is_some_and(|named| id == named || id.ends_with(&format!("/{named}"))) {
@@ -482,14 +485,43 @@ impl Call<'_> {
     }
 
     fn listed(&self, listed: Value) -> Result<Listing, Failure> {
-        let listing: Result<Listing, _> = serde_json::from_value(listed);
         let unlisted = |why: &dyn std::fmt::Display| {
             Failure::new(
                 "herdr_unavailable",
                 format!("`herdr-app ls` answered something else than its spaces: {why}"),
             )
         };
+        // The app always names each of these, null or not: one left out is not a null.
+        let rows = |of: &Value, keys: &[&str]| {
+            of.as_array().is_none_or(|rows| {
+                rows.iter().all(|row| {
+                    row.as_object()
+                        .is_some_and(|row| keys.iter().all(|key| row.contains_key(*key)))
+                })
+            })
+        };
+        let spaces = &listed["spaces"];
+        let whole = rows(spaces, &["folder", "machine"])
+            && spaces.as_array().into_iter().flatten().all(|space| {
+                rows(&space["tabs"], &[])
+                    && space["tabs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .all(|tab| rows(&tab["terminals"], &["status"]))
+            });
+        if !whole {
+            return Err(unlisted(
+                &"a space, tab or terminal without what the app always says of it",
+            ));
+        }
+        let listing: Result<Listing, _> = serde_json::from_value(listed);
         let listing = listing.map_err(|error| unlisted(&error))?;
+        let mut seen = std::collections::HashSet::new();
+        let mut ids = listing.spaces.iter().map(|space| space.id.as_str());
+        if let Some(id) = ids.find(|id| !seen.insert(*id)) {
+            return Err(unlisted(&format!("the space `{id}` twice")));
+        }
         let tabs = listing.spaces.iter().flat_map(|space| &space.tabs);
         let unnamed = listing.spaces.iter().find_map(|space| {
             let tabs = space.tabs.iter();
@@ -1205,7 +1237,7 @@ fn triage_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_remove_worktree",
             title: "Remove a worktree",
-            description: "Delete a linked Git worktree's folder and close every space open on it: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. A space elsewhere with a terminal in that folder is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a terminal of your space is in (`own_workspace`), and never while the app or core does not say where every terminal the app shows is (`herdr_unavailable`): `force` overrides neither. Refused, with nothing removed, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any space with a terminal in that folder, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. `force` removes it anyway: it ends every agent in the space it closes, leaves those of a space it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`). Without `force`, the terminals in the spaces it closes are ended one at a time, each once core says again that it is at rest, and the folder is deleted only once the app shows none of those spaces and nothing new there: a terminal that came in meanwhile is left running and the worktree kept (`worktree_in_use`). A removal stopped partway names the terminals it had already ended in `ended_terminals`.",
+            description: "Delete a linked Git worktree's folder and close every space open on it: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. A space elsewhere with a terminal in that folder is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a terminal of your space is in (`own_workspace`), and never while the app or core does not say where every terminal the app shows is (`herdr_unavailable`): `force` overrides neither. Refused, with nothing removed, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any space with a terminal in that folder, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. `force` removes it anyway: it ends every agent in the space it closes, leaves those of a space it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`). Without `force`, the terminals in the spaces it closes are ended one at a time, each after a fresh look at the app, core and Git finds nothing new and nothing busy there and core says again that it is at rest, and the folder is deleted only once two looks in a row find nothing left: a terminal that came in meanwhile is left running and the worktree kept (`worktree_in_use`), as is one with a space it cannot close (a mod's pane alone: close it, or pass `force`). A removal stopped partway names the terminals it had already ended in `ended_terminals`.",
             properties: remove_worktree_properties(),
             required: &["path"],
             read_only: false,
@@ -1391,7 +1423,7 @@ fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done {
             .with("path", path.as_ref())
     };
     let space = json!({"name": name, "folder": path, "argv": command, "focus": false});
-    let (made, terminal) = open_space(call, &space).map_err(&left)?;
+    let (made, terminal) = open_space(call, &listing, &space).map_err(&left)?;
     let terminal = terminal.as_str();
     let left_open = |failure: Failure, state: String| {
         let mut failure = left(failure)
@@ -1422,13 +1454,27 @@ fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done {
 }
 
 /// Opens a space as `space` asks, and names the terminal core shows the app started in it.
-fn open_space(call: &Call, space: &Value) -> Result<(Value, String), Failure> {
+fn open_space(call: &Call, before: &Listing, space: &Value) -> Result<(Value, String), Failure> {
     let made = call.herdr_app(&["do", "space.new", &space.to_string()])?;
-    // The app answers with the space, tab and terminal it made; core labels the terminal with
-    // the first two as it starts it.
+    // The app answers with the space, tab and terminal it made, none of which it listed before;
+    // core labels the terminal with the first two as it starts it.
     let named = |key: &str| made[key].as_str().filter(|id| !id.trim().is_empty());
     let local = named("terminal").filter(|terminal| terminal_id(terminal).is_some());
-    let (Some(space), Some(tab), Some(terminal)) = (named("space"), named("tab"), local) else {
+    let had = |space: &str, tab: &str, terminal: &str| {
+        before.spaces.iter().any(|known| {
+            known.id == space
+                || known.tabs.iter().any(|known| {
+                    known.id == tab || known.terminals.iter().any(|t| t.address == terminal)
+                })
+        })
+    };
+    let new = match (named("space"), named("tab"), local) {
+        (Some(space), Some(tab), Some(terminal)) if !had(space, tab, terminal) => {
+            Some((space, tab, terminal))
+        }
+        _ => None,
+    };
+    let Some((space, tab, terminal)) = new else {
         return Err(Failure::new(
             "herdr_unavailable",
             format!(
@@ -1653,9 +1699,13 @@ fn send(call: &Call, thread: &Thread, message: &str) -> Result<(), Failure> {
             unread.message
         ))
     })?;
-    let answered = typed["turn"].is_u64()
-        && (typed["status"].is_null() || typed["status"].is_string())
-        && (typed["started"].is_null() || typed["started"].is_boolean());
+    // Core always names all three, null or not.
+    let has = |key: &str, of: fn(&Value) -> bool| typed.get(key).is_some_and(of);
+    let answered = has("turn", Value::is_u64)
+        && has("status", |status| status.is_null() || status.is_string())
+        && has("started", |started| {
+            started.is_null() || started.is_boolean()
+        });
     if !answered {
         return Err(stalled(format!(
             "`hc send {id}` answered `{typed}`, which is not what core answers, so the message \
@@ -2055,10 +2105,10 @@ fn wait_tool(call: &mut Call, arguments: Value) -> Done {
                     format!("`hc wait {id}` did not answer for that terminal"),
                 ));
             }
-            Some(waited) => match waited["reason"].as_str() {
-                Some(
-                    reason @ ("status" | "exit" | "output" | "timeout" | "not_started" | "message"),
-                ) => reason == "timeout",
+            // Core's wait is ended unless it timed out.
+            Some(waited) => match (waited["reason"].as_str(), waited["ended"].as_bool()) {
+                (Some("timeout"), Some(false)) => true,
+                (Some("status" | "exit" | "output" | "not_started" | "message"), Some(_)) => false,
                 _ => {
                     return Err(Failure::new(
                         "herdr_unavailable",
@@ -2139,13 +2189,22 @@ fn wait_for_first(call: &Call, named: Vec<String>, until: Instant) -> Done {
 }
 
 /// Takes core's word for a thread's state into its answer, and says whether its program ended.
-fn core_says(got: &Value, answer: &mut Value, state: &mut String) -> bool {
-    let seen = got["status"]["state"].as_str();
+fn core_says(got: &Value, answer: &mut Value, state: &mut String) -> Result<bool, Failure> {
+    let seen = known_state(got);
+    if seen.is_none() && !got["status"].is_null() {
+        return Err(Failure::new(
+            "herdr_unavailable",
+            format!(
+                "core answered `{}` for the state of {}, which is not one it gives",
+                got["status"], got["address"]
+            ),
+        ));
+    }
     seen.unwrap_or("unknown").clone_into(state);
     answer["turn"] = got["turn"].clone();
     let changed = got["status_ms"].as_i64();
     answer["changed_at"] = changed.map(|at| rfc3339(at / 1000)).into();
-    got["finished_ms"].is_number()
+    Ok(got["finished_ms"].is_number())
 }
 
 /// Core's own interrupt presses Escape at an agent without waiting for a person there to stop
@@ -2153,23 +2212,32 @@ fn core_says(got: &Value, answer: &mut Value, state: &mut String) -> bool {
 /// after this has given up.
 fn press_stop_key(call: &Call, id: &str) -> Result<(), Failure> {
     let asked = Instant::now();
-    let pressed = call.hc(&["interrupt", id, "--json", "--timeout", "0"]);
-    let pressed = pressed.and_then(|said| {
+    let args = ["interrupt", id, "--json", "--timeout", "0"];
+    let unsure = |said: &str| {
+        Failure::new(
+            "herdr_unavailable",
+            format!(
+                "`hc interrupt {id}` answered {said}, which is not what core answers, so the key \
+                 may have been pressed or not: herdr_read {id} before trying again."
+            ),
+        )
+    };
+    let pressed = call.run(&call.app.hc, &args, call.app.patience);
+    let pressed = pressed.and_then(|output| {
+        hc_ended_well(&args, &output)?;
+        let said = hc_answer(&args, &output).map_err(|_| unsure("something that is not JSON"))?;
         let outcome = said["outcome"].as_str();
         let known = matches!(
             outcome,
             Some("stopped" | "exited" | "still_working" | "unknown")
         );
-        if known && said["key"].is_string() {
+        let key = said["key"]
+            .as_str()
+            .is_some_and(|key| !key.trim().is_empty());
+        if known && key {
             return Ok(());
         }
-        Err(Failure::new(
-            "herdr_unavailable",
-            format!(
-                "`hc interrupt {id}` answered `{said}`, which is not what core answers, so the key \
-                 may have been pressed or not: herdr_read {id} before trying again."
-            ),
-        ))
+        Err(unsure(&format!("`{said}`")))
     });
     pressed.map_err(|failure| {
         if failure.code != "herdr_unavailable" || asked.elapsed() < call.app.patience {
@@ -2234,7 +2302,7 @@ fn interrupt_tool(call: &Call, arguments: Value) -> Done {
         if pressed > 0 {
             thread::sleep(KEY_GAP);
             let now = call.get(id)?;
-            if core_says(&now, &mut result, &mut state) || state != "working" {
+            if core_says(&now, &mut result, &mut state)? || state != "working" {
                 break;
             }
         }
@@ -2264,13 +2332,10 @@ fn interrupt_tool(call: &Call, arguments: Value) -> Done {
         // Only a look core is slow to answer counts as `not stopped yet`, never one that says
         // something else.
         let asked = ["get", id, "--json"];
-        let exited = match call.run(&call.app.hc, &asked, left.min(call.app.patience)) {
-            Ok(output) => match got(id, &output) {
-                Ok(got) => core_says(&got, &mut result, &mut state),
-                Err(gone) if gone.code == "not_found" => true,
-                Err(failure) => return Err(failure),
-            },
-            Err(slow) if slow.code == "herdr_unavailable" => false,
+        let exited = match call.hc_wait(&asked, left.min(call.app.patience)) {
+            Ok(Some(answered)) => core_says(&got_as(id, answered)?, &mut result, &mut state)?,
+            Ok(None) => false,
+            Err(gone) if gone.code == "not_found" => true,
             Err(failure) => return Err(failure),
         };
         if exited {
@@ -2436,12 +2501,18 @@ fn put_back(
                 .zip(before)
                 .filter(|(wrote, was)| **wrote != *was);
             let changed: Vec<&str> = changed.map(|(wrote, _)| *wrote).collect();
+            let stands = if changed.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ": `{}` may stand as the settle wrote it, or as changed since",
+                    changed.join(" ")
+                )
+            };
             failure.message = format!(
-                "{}. Its {what} could not be read back ({}), so nothing was put back: `{}` may \
-                 stand as the settle wrote it, or as changed since.",
+                "{}. Its {what} could not be read back ({}), so nothing was put back{stands}.",
                 failure.message.trim_end_matches('.'),
                 unread.message.trim_end_matches('.'),
-                changed.join(" ")
             );
             return failure.with("not_restored", json!(names(&changed)));
         }
@@ -2810,6 +2881,7 @@ fn terminal_id(id: &str) -> Option<u32> {
 }
 
 /// What one look at the app and core finds on a worktree, with the caller kept off it.
+#[derive(Clone)]
 struct OnWorktree {
     /// The spaces whose folder is in it: a removal closes them.
     closes: Vec<String>,
@@ -2914,9 +2986,20 @@ fn end_checked(call: &Call, terminal: &str) -> Result<bool, Failure> {
             format!("`hc get {terminal}` answered something else than that terminal"),
         ));
     }
-    let state = match known_state(&got) {
-        Some("error") => "blocked",
-        state => state.unwrap_or_default(),
+    // Core always says what state a terminal is in, null for a program that never reports one.
+    let state = match (known_state(&got), got.get("status")) {
+        (Some("error"), _) => "blocked",
+        (Some(state), _) => state,
+        (None, Some(Value::Null)) => "",
+        (None, _) => {
+            return Err(Failure::new(
+                "herdr_unavailable",
+                format!(
+                    "`hc get {terminal}` answered without a state core gives, so it was not \
+                     ended"
+                ),
+            ));
+        }
     };
     let busy = busy_agent(terminal, state, true).into_iter().collect();
     if let Some(refusal) = checkout::refusal(busy) {
@@ -2964,76 +3047,112 @@ fn until_dropped(call: &Call, ended: &[String]) -> Result<(), Failure> {
     }
 }
 
+const REMOVAL_TIME: Duration = Duration::from_mins(1);
+
 fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
     let args: RemoveArgs = decode(arguments)?;
     let worktree = Linked::at(Path::new(&args.path))?;
-    let at_risk = if args.force {
-        Vec::new()
-    } else {
-        worktree.at_risk()?
-    };
-    let first = on_worktree(call, &worktree)?;
-    let path = args.path.as_str();
     if args.force {
+        let on = on_worktree(call, &worktree)?;
         worktree.remove(true)?;
-        return close_spaces(call, &worktree, &first);
+        return close_spaces(call, &worktree, &on);
     }
-    if let Some(refusal) = first.refusal(at_risk) {
-        return Err(refusal.with("path", path));
-    }
-    if first.closes.is_empty() {
-        worktree.remove(false)?;
-        return Ok(removed(&worktree, &[], &strs(&first.left_open)));
-    }
-    if let Some(unremovable) = worktree.unremovable() {
-        return Err(unremovable);
-    }
-    // The app has no close that spares what it has not been shown, and closes a space with its
-    // last terminal: core ends the ones checked, one at a time, and the app drops their panes.
     let mut ended: Vec<String> = Vec::new();
-    let stopped = |mut failure: Failure, ended: &[String]| {
+    end_what_was_checked(call, &worktree, &mut ended).map_err(|mut failure| {
+        let kept = [
+            "worktree_in_use",
+            "agent_working",
+            "agent_blocked",
+            "worktree_dirty",
+        ];
+        if kept.contains(&failure.code.as_str()) || failure.detail.contains_key("reasons") {
+            failure = failure.with("path", args.path.as_str());
+        }
         if ended.is_empty() {
             return failure;
         }
+        let folder = if worktree.path.exists() {
+            "The worktree is still there."
+        } else {
+            "The worktree's folder is gone."
+        };
         failure.message = format!(
-            "{} Already ended: `{}`. The worktree is still there.",
-            failure.message.trim_end().trim_end_matches('.').to_owned() + ".",
+            "{}. Already ended: `{}`. {folder}",
+            failure.message.trim_end().trim_end_matches('.'),
             ended.join("`, `")
         );
         failure.with("ended_terminals", json!(ended))
-    };
-    for terminal in &first.panes {
-        if end_checked(call, terminal).map_err(|failure| stopped(failure, &ended))? {
-            ended.push(terminal.clone());
+    })
+}
+
+/// The app has no close that spares what it was not shown, and closes a space along with its
+/// last terminal, so an unforced removal has core end the terminals of the spaces it closes,
+/// one at a time, each after a fresh look, and has Git delete the folder only after two looks
+/// in a row find nothing left to end and nothing new.
+fn end_what_was_checked(call: &Call, worktree: &Linked, ended: &mut Vec<String>) -> Done {
+    let by = Instant::now() + REMOVAL_TIME;
+    let mut first: Option<OnWorktree> = None;
+    let mut clear_before = false;
+    loop {
+        if Instant::now() >= by {
+            return Err(Failure::new(
+                "removal_timeout",
+                "the removal ran past a minute, with terminals still coming and going on the \
+                 worktree or the app slow to drop them, so it stopped: call again once that \
+                 has settled.",
+            ));
         }
+        let seen = on_worktree(call, worktree)?;
+        // Git last, as near to ending anything as it can be asked.
+        let (now, at_risk) = checked_now(worktree)?;
+        let first = first.get_or_insert_with(|| seen.clone());
+        let mut came = seen.shown.iter();
+        if let Some((space, address, _)) = came.find(|(s, a, _)| !first.shows(s, a)) {
+            return Err(in_use(&format!(
+                "The terminal `{address}` (in space `{space}`)"
+            )));
+        }
+        if let Some(refusal) = seen.refusal(at_risk) {
+            return Err(refusal);
+        }
+        if let Some(unremovable) = now.unremovable() {
+            return Err(unremovable);
+        }
+        if let Some(next) = seen.panes.first() {
+            clear_before = false;
+            if terminal_id(next).is_none() {
+                return Err(Failure::new(
+                    "herdr_unavailable",
+                    format!(
+                        "the app shows `{next}`, a terminal on another machine, in a space here on \
+                         the worktree, so nothing more was ended"
+                    ),
+                ));
+            }
+            if end_checked(call, next)? {
+                ended.push(next.clone());
+            }
+            until_dropped(call, std::slice::from_ref(next))?;
+            continue;
+        }
+        if let Some(open) = seen.closes.first() {
+            return Err(Failure::new(
+                "worktree_in_use",
+                format!(
+                    "The space `{open}` is on the worktree with nothing in it a removal can end \
+                     (a mod's pane, say), so the worktree was kept: close that space, or pass \
+                     `force`."
+                ),
+            ));
+        }
+        // One more look: a terminal that opened while the app and core were being asked.
+        if !clear_before {
+            clear_before = true;
+            continue;
+        }
+        now.remove(false)?;
+        return Ok(removed(&now, &strs(&first.closes), &strs(&seen.left_open)));
     }
-    let second = until_dropped(call, &ended)
-        .and_then(|()| on_worktree(call, &worktree))
-        .map_err(|failure| stopped(failure, &ended))?;
-    let came = second
-        .shown
-        .iter()
-        .find(|(space, address, _)| !first.shows(space, address));
-    if let Some((space, address, _)) = came {
-        let what = format!("The terminal `{address}` (in space `{space}`)");
-        return Err(stopped(in_use(&what), &ended).with("path", path));
-    }
-    if let Some(open) = second.closes.first() {
-        let what =
-            format!("The space `{open}`, still open with something this removal did not check,");
-        return Err(stopped(in_use(&what), &ended).with("path", path));
-    }
-    let (now, at_risk) = checked_now(&worktree).map_err(|failure| stopped(failure, &ended))?;
-    if let Some(refusal) = second.refusal(at_risk) {
-        return Err(stopped(refusal, &ended).with("path", path));
-    }
-    now.remove(false)
-        .map_err(|failure| stopped(failure, &ended))?;
-    Ok(removed(
-        &now,
-        &strs(&first.closes),
-        &strs(&second.left_open),
-    ))
 }
 
 fn strs(ids: &[String]) -> Vec<&str> {
@@ -3102,6 +3221,8 @@ done
 [ -f "$said.err" ] && cat "$said.err" >&2
 if [ -f "$said" ]; then cat "$said"; else printf '{"ok": true}'; fi
 [ -f "$said.then-shown" ] && cp "$said.then-shown" "$dir/herdr-app.ls"
+[ -f "$said.then-unstaged" ] && rm -f "$dir/$(cat "$said.then-unstaged").times"
+[ -f "$said.then-run" ] && . "$said.then-run"
 [ -f "$said.exit" ] && exit "$(cat "$said.exit")"
 exit 0
 "#;
@@ -3359,10 +3480,22 @@ exit 0
             let mut listing: Value = serde_json::from_str(&listed).unwrap();
             let spaces = listing["spaces"].as_array_mut().unwrap();
             spaces.retain(|space| space["id"] != "sp9");
+            self.before_launch();
             let tabs = json!([tab("tb9", "1", false, json!([terminal("t4", status)]))]);
             spaces.push(space("sp9", "fresh", "/nowhere/fresh", tabs));
             self.says("herdr-app ls", &listing);
             listing
+        }
+
+        /// The app lists the space a launch opens only once it has opened it.
+        fn before_launch(&self) {
+            let listed = fs::read_to_string(self.at("herdr-app.ls")).unwrap();
+            let mut listing: Value = serde_json::from_str(&listed).unwrap();
+            let spaces = listing["spaces"].as_array_mut().unwrap();
+            spaces.retain(|space| space["id"] != "sp9");
+            self.says_at_first("herdr-app ls", 1000, &listing);
+            let unstaged = self.at("herdr-app.do.space.new.then-unstaged");
+            fs::write(unstaged, "herdr-app.ls.first").unwrap();
         }
 
         fn has(&self, terminal: &str, labels: &Value) {
@@ -3442,15 +3575,25 @@ exit 0
             let mut listing: Value = serde_json::from_str(&listed).unwrap();
             for terminal in terminals {
                 let spaces = listing["spaces"].as_array_mut().unwrap();
+                // The app drops the pane, then a tab or space that leaves empty, nothing else.
+                let mut emptied = false;
                 for space in spaces.iter_mut() {
                     let tabs = space["tabs"].as_array_mut().unwrap();
-                    for tab in tabs.iter_mut() {
+                    tabs.retain_mut(|tab| {
                         let shown = tab["terminals"].as_array_mut().unwrap();
+                        let had = shown.len();
                         shown.retain(|shown| shown["terminal"] != *terminal);
-                    }
-                    tabs.retain(|tab| !tab["terminals"].as_array().unwrap().is_empty());
+                        let gone = had > 0 && shown.is_empty();
+                        emptied |= gone;
+                        !gone
+                    });
+                    space["emptied"] = json!(emptied && tabs.is_empty());
+                    emptied = false;
                 }
-                spaces.retain(|space| !space["tabs"].as_array().unwrap().is_empty());
+                spaces.retain(|space| space["emptied"] != true);
+                for space in spaces.iter_mut() {
+                    space.as_object_mut().unwrap().remove("emptied");
+                }
                 let killed = json!({"address": terminal, "state": "finished", "labels": {}});
                 self.says(&format!("hc kill {terminal}"), &killed);
                 let after = self.at(&format!("hc.kill.{terminal}.then-shown"));
@@ -4287,9 +4430,14 @@ exit 0
                 "an outcome core has not",
             ),
             (json!({"outcome": "stopped"}), "no key"),
+            (json!({"outcome": "stopped", "key": ""}), "an empty key"),
             (json!([]), "no object"),
+            (json!("garbage"), "no JSON"),
         ] {
-            rig.says("hc interrupt t1", &said);
+            match said.as_str() {
+                Some(raw) => fs::write(rig.at("hc.interrupt.t1"), raw).unwrap(),
+                None => rig.says("hc interrupt t1", &said),
+            }
             core_reports(&rig, "t1", "claude-code", &["working"], "idle");
             let error = rig.failure("herdr_interrupt", json!({"thread": "t1"}));
             assert_eq!(error["code"], "herdr_unavailable", "{why}: {error}");
@@ -4310,6 +4458,11 @@ exit 0
                 "another terminal",
             ),
             (json!({"address": "t1"}), "no labels"),
+            (
+                json!({"address": "t1", "labels": {},
+                       "status": {"state": "bogus", "app": "claude-code"}}),
+                "a state core has not",
+            ),
         ] {
             rig.says("hc get t1", &said);
             core_reports_at_first(&rig, "t1", "claude-code", "working");
@@ -5263,6 +5416,23 @@ exit 0
                 "{why}: {said}"
             );
         }
+
+        let rig = rig();
+        triaged(&rig);
+        rig.has("t5", &json!({}));
+        let at_first: Value =
+            serde_json::from_str(&fs::read_to_string(rig.at("hc.get.t5")).unwrap()).unwrap();
+        rig.says_at_first("hc get t5", 1, &at_first);
+        fs::write(rig.at("hc.get.t5"), "garbage").unwrap();
+        rig.says("herdr-app do tab.settle", &json!({"error": "not now"}));
+        let error = rig.failure("herdr_retire", json!({"action": "settle", "thread": "t5"}));
+        assert_eq!(
+            error["not_restored"],
+            json!([]),
+            "a settle that changed nothing"
+        );
+        let said = error["message"].as_str().unwrap();
+        assert!(said.ends_with("so nothing was put back."), "{said}");
     }
 
     #[test]
@@ -6275,7 +6445,7 @@ exit 0
         launching(&rig);
         let not_up = rig.opens(None);
         rig.opens(Some("idle"));
-        rig.says_at_first("herdr-app ls", 3, &not_up);
+        rig.says_then("herdr-app ls", 2, &not_up);
         rig.ran();
         let launched = rig.ok(
             "herdr_launch",
@@ -6316,7 +6486,7 @@ exit 0
         launching(&rig);
         let at_work = rig.opens(Some("working"));
         rig.opens(Some("idle"));
-        rig.says_at_first("herdr-app ls", 3, &at_work);
+        rig.says_then("herdr-app ls", 2, &at_work);
         rig.ran();
         let launch = json!({"project": "acme-api", "title": "Soon", "message": "fix it"});
         let launched = rig.ok("herdr_launch", launch);
@@ -6408,6 +6578,7 @@ exit 0
             rig.ran();
             let asked = Instant::now();
             let launch = json!({"project": "acme-api", "title": title, "message": "fix it"});
+            rig.before_launch();
             let launched = rig.ok("herdr_launch", launch);
             (launched, asked.elapsed(), rig.ran())
         };
@@ -6465,6 +6636,7 @@ exit 0
         let (launched, took, ran) = {
             rig.ran();
             let asked = Instant::now();
+            rig.before_launch();
             let launched = rig.ok(
                 "herdr_launch",
                 json!({"project": "acme-api", "title": "No message"}),
@@ -6496,6 +6668,7 @@ exit 0
             got
         };
         let launch = |title: &str| {
+            rig.before_launch();
             let asked = Instant::now();
             let launch = json!({"project": "acme-api", "title": title, "message": "fix it"});
             (rig.failure("herdr_launch", launch), asked.elapsed())
@@ -6839,6 +7012,7 @@ exit 0
         );
 
         rig.config("worktree: {base: old, branch_prefix: agent/}\n");
+        rig.before_launch();
         let launched = rig.ok("herdr_launch", json!({"title": "Tidy up", "message": " "}));
         let branch = launched["branch"].as_str().unwrap();
         assert!(branch.starts_with("agent/tidy-up-"), "{branch}");
@@ -6855,6 +7029,7 @@ exit 0
             "agent/tidy-up",
             "the branch, without its random suffix"
         );
+        rig.before_launch();
         rig.ok(
             "herdr_launch",
             json!({"title": "t", "branch": "amb/other", "label": " Login\n fix "}),
@@ -6882,6 +7057,7 @@ exit 0
             "`base` is ignored"
         );
         rig.ran();
+        rig.before_launch();
         let again = rig.ok("herdr_launch", arguments);
         assert_eq!(again["path"], first["path"]);
         assert_eq!(
@@ -6893,6 +7069,7 @@ exit 0
 
         fs::create_dir_all(rig.at("home/.herdr/worktrees/acme-api/taken")).unwrap();
         fs::write(rig.at("home/.herdr/worktrees/acme-api/taken/file"), "").unwrap();
+        rig.before_launch();
         let taken = rig.failure(
             "herdr_launch",
             json!({"project": "sp1", "title": "t", "branch": "taken"}),
@@ -6978,6 +7155,7 @@ exit 0
         let spaces = listing["spaces"].as_array_mut().unwrap();
         spaces.retain(|space| space["id"] != "sp1");
         rig.says("herdr-app ls", &listing);
+        rig.before_launch();
         let launched = rig.ok(
             "herdr_launch",
             json!({"project": "sp2", "title": "t", "branch": "next"}),
@@ -6987,6 +7165,7 @@ exit 0
         assert_eq!(head(&path), ("next".to_owned(), head(&acme).1));
 
         git(&fix, &["branch", "main-worktree/HEAD"]);
+        rig.before_launch();
         let launched = rig.ok(
             "herdr_launch",
             json!({"project": "sp2", "title": "t", "branch": "beside"}),
@@ -6998,6 +7177,7 @@ exit 0
             "a branch named like the repository's own checkout changes nothing"
         );
 
+        rig.before_launch();
         let launched = rig.ok(
             "herdr_launch",
             json!({"project": "sp2", "title": "t", "branch": "after", "base": "HEAD"}),
@@ -7214,6 +7394,7 @@ exit 0
         let unlabelled = json!({"error": {"kind": "not_found", "message": "no terminal t4",
             "hint": ""}});
         rig.fails("hc label t4", 3, &unlabelled.to_string());
+        rig.before_launch();
         rig.ran();
         let error = rig.failure(
             "herdr_launch",
@@ -7238,6 +7419,7 @@ exit 0
         fs::remove_file(rig.at("hc.label.t4.err")).unwrap();
         let gone = json!({"error": {"kind": "exited", "message": "t4 has exited", "hint": ""}});
         rig.fails("hc send t4", 3, &gone.to_string());
+        rig.before_launch();
         let error = rig.failure(
             "herdr_launch",
             json!({"project": "acme-api", "title": "Unsent", "message": "fix it"}),
@@ -7259,6 +7441,7 @@ exit 0
         fs::remove_file(rig.at("hc.send.t4.err")).unwrap();
         let unseen = json!({"started": false, "status": "idle", "turn": 0});
         rig.says("hc send t4", &unseen);
+        rig.before_launch();
         let error = rig.failure(
             "herdr_launch",
             json!({"project": "acme-api", "title": "Stalled", "message": "fix it"}),
@@ -7273,6 +7456,7 @@ exit 0
         let started = json!({"error": {"kind": "status_mismatch",
             "message": "t4 is working, not idle", "hint": "nothing was typed"}});
         rig.fails("hc send t4", 9, &started.to_string());
+        rig.before_launch();
         let launched = rig.ok(
             "herdr_launch",
             json!({"project": "acme-api", "title": "Raced", "message": "fix it"}),
@@ -7510,6 +7694,165 @@ exit 0
             assert_eq!(ended(&rig), ["hc kill t2 --json"], "{why}");
             assert!(fix.is_dir(), "{why}");
         }
+    }
+
+    type Change<'c> = &'c dyn Fn(&mut Value, &mut Value);
+
+    #[test]
+    fn a_removal_looks_again_before_each_terminal_it_ends() {
+        // What has changed by the time core has ended `t2`, the first of the two it checked.
+        let after_t2 = |rig: &Rig, change: &dyn Fn(&mut Value, &mut Value)| {
+            let shown = rig.at("hc.kill.t2.then-shown");
+            let mut listing: Value =
+                serde_json::from_str(&fs::read_to_string(&shown).unwrap()).unwrap();
+            let core = fs::read_to_string(rig.at("hc.--json")).unwrap();
+            let mut core: Value = serde_json::from_str(&core).unwrap();
+            change(&mut listing, &mut core);
+            fs::write(&shown, listing.to_string()).unwrap();
+            fs::write(rig.at("core-after-t2"), core.to_string()).unwrap();
+            let run = "cp \"$dir/core-after-t2\" \"$dir/hc.--json\"\n";
+            fs::write(rig.at("hc.kill.t2.then-run"), run).unwrap();
+        };
+        let sp4 = |listing: &mut Value| -> Value {
+            let spaces = listing["spaces"].as_array_mut().unwrap();
+            let at = spaces
+                .iter()
+                .position(|space| space["id"] == "sp4")
+                .unwrap();
+            spaces.remove(at)
+        };
+        let child = |state: &'static str| {
+            move |core: &mut Value| {
+                let terminals = core["terminals"].as_array_mut().unwrap();
+                terminals.retain(|t| t["address"] != "t7");
+                let t4 = terminals.iter().find(|t| t["address"] == "t4").unwrap();
+                let mut t7 = t4.clone();
+                t7["address"] = json!("t7");
+                t7["status"]["state"] = json!(state);
+                terminals.push(t7);
+            }
+        };
+        let with_child = |rig: &Rig, state: &'static str| {
+            let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+            let mut listing: Value = serde_json::from_str(&listed).unwrap();
+            let mut moved = sp4(&mut listing);
+            moved["tabs"][0]["terminals"][0]["sub_agents"] = json!(["t7"]);
+            listing["spaces"].as_array_mut().unwrap().push(moved);
+            rig.shows(&listing["spaces"]);
+            let core = fs::read_to_string(rig.at("hc.--json")).unwrap();
+            let mut core: Value = serde_json::from_str(&core).unwrap();
+            child(state)(&mut core);
+            rig.says("hc --json", &core);
+        };
+        let move_t4 = |listing: &mut Value, _: &mut Value| {
+            sp4(listing);
+            let terminals = listing["spaces"][0]["tabs"][0]["terminals"].as_array_mut();
+            terminals.unwrap().push(agent("t4", "idle"));
+        };
+        let child_works = |_: &mut Value, core: &mut Value| child("working")(core);
+        let new_child = |listing: &mut Value, core: &mut Value| {
+            let mut moved = sp4(listing);
+            moved["tabs"][0]["terminals"][0]["sub_agents"] = json!(["t7"]);
+            listing["spaces"].as_array_mut().unwrap().push(moved);
+            child("idle")(core);
+        };
+        let cases: [(&str, bool, Change, &str); 3] = [
+            (
+                "moved into a space elsewhere",
+                false,
+                &move_t4,
+                "worktree_in_use",
+            ),
+            (
+                "has a child that started working",
+                true,
+                &child_works,
+                "agent_working",
+            ),
+            ("started a child", false, &new_child, "worktree_in_use"),
+        ];
+        for (why, has_child, change, code) in cases {
+            let rig = rig();
+            let (_, fix) = two_spaces_on_a_worktree(&rig);
+            if has_child {
+                with_child(&rig, "idle");
+            }
+            rig.ends(&["t2", "t4"]);
+            after_t2(&rig, change);
+            let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+            assert_eq!(kept["code"], code, "t4 {why}: {kept}");
+            assert_eq!(kept["ended_terminals"], json!(["t2"]), "t4 {why}");
+            assert_eq!(ended(&rig), ["hc kill t2 --json"], "t4 {why}");
+            assert!(fix.is_dir(), "t4 {why}");
+        }
+    }
+
+    #[test]
+    fn a_removal_stops_at_files_or_a_state_core_does_not_give_before_its_next_end() {
+        let dirty = rig();
+        let (_, fix) = two_spaces_on_a_worktree(&dirty);
+        dirty.ends(&["t2", "t4"]);
+        let run = format!("echo new > '{}'\n", fix.join("new.txt").display());
+        fs::write(dirty.at("hc.kill.t2.then-run"), run).unwrap();
+        let kept = dirty.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(
+            kept["code"], "worktree_dirty",
+            "dirty since the look: {kept}"
+        );
+        assert_eq!(ended(&dirty), ["hc kill t2 --json"]);
+        assert!(fix.join("new.txt").is_file());
+
+        let unsaid = rig();
+        let (_, fix) = two_spaces_on_a_worktree(&unsaid);
+        unsaid.ends(&["t2", "t4"]);
+        unsaid.says("hc get t4", &json!({"address": "t4", "labels": {}}));
+        let kept = unsaid.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(kept["code"], "herdr_unavailable", "no state: {kept}");
+        assert_eq!(kept["ended_terminals"], json!(["t2"]));
+        assert_eq!(ended(&unsaid), ["hc kill t2 --json"]);
+        assert!(fix.is_dir());
+    }
+
+    #[test]
+    fn a_removal_with_nothing_to_end_still_looks_twice_and_keeps_a_space_it_cannot_close() {
+        let rig = rig();
+        let (_, fix) = two_spaces_on_a_worktree(&rig);
+        let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let mut before: Value = serde_json::from_str(&listed).unwrap();
+        let on_it = |space: &Value| space["id"] == "sp2" || space["id"] == "sp4";
+        before["spaces"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|space| !on_it(space));
+        rig.says_at_first("herdr-app ls", 1, &before);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(
+            kept["code"], "worktree_in_use",
+            "opened while asked: {kept}"
+        );
+        assert!(ended(&rig).is_empty());
+        assert!(fix.is_dir());
+
+        let rig = self::rig();
+        let (_, fix) = two_spaces_on_a_worktree(&rig);
+        let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let mut listing: Value = serde_json::from_str(&listed).unwrap();
+        let spaces = listing["spaces"].as_array_mut().unwrap();
+        spaces.retain(|space| space["id"] != "sp2");
+        let sp4 = spaces
+            .iter_mut()
+            .find(|space| space["id"] == "sp4")
+            .unwrap();
+        sp4["tabs"][0]["terminals"] = json!([]);
+        rig.shows(&listing["spaces"]);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(
+            kept["code"], "worktree_in_use",
+            "a mod's pane alone: {kept}"
+        );
+        let said = kept["message"].as_str().unwrap();
+        assert!(said.contains("close that space, or pass `force`"), "{said}");
+        assert!(fix.is_dir());
     }
 
     fn closed(rig: &Rig) -> Vec<String> {
@@ -8514,7 +8857,25 @@ exit 0
             .remove("terminals");
         let mut unaddressed: Value = serde_json::from_str(&shown).unwrap();
         unaddressed["spaces"][0]["tabs"][0]["terminals"][0]["terminal"] = json!("");
+        let mut statusless: Value = serde_json::from_str(&shown).unwrap();
+        statusless["spaces"][0]["tabs"][0]["terminals"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("status");
+        let mut folderless: Value = serde_json::from_str(&shown).unwrap();
+        folderless["spaces"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("folder");
+        let mut positional: Value = serde_json::from_str(&shown).unwrap();
+        positional["spaces"][0]["tabs"][0] = json!(["tb1", "1", false, false, []]);
+        let mut twice: Value = serde_json::from_str(&shown).unwrap();
+        let mut again = twice["spaces"][0].clone();
+        again["folder"] = json!("/elsewhere");
+        twice["spaces"].as_array_mut().unwrap().push(again);
         let launch = json!({"title": "fix it", "project": acme, "branch": "fix-shape"});
+        // Every listing here is the app's whole answer, before a launch or after it.
+        fs::remove_file(rig.at("herdr-app.ls.first.times")).unwrap();
         let checkouts = worktrees(&acme);
         for (listed, why) in [
             (json!({"recent": []}), "no spaces"),
@@ -8526,6 +8887,10 @@ exit 0
             (tabless, "a space with no tabs"),
             (terminalless, "a tab with no terminals"),
             (unaddressed, "a terminal with no address"),
+            (statusless, "a terminal without its status"),
+            (folderless, "a space without its folder"),
+            (positional, "a tab given as a list"),
+            (twice, "one space id for two spaces"),
         ] {
             rig.says("herdr-app ls", &listed);
             for (tool, arguments) in [
@@ -8550,13 +8915,29 @@ exit 0
     fn a_wait_or_send_core_answers_without_what_it_always_says_is_not_taken_as_done() {
         let rig = rig();
         three_agents(&rig);
-        rig.says("hc wait t1", &json!({"reason": "status"}));
-        let error = rig.failure("herdr_wait", json!({"thread": "t1"}));
-        assert_eq!(error["code"], "herdr_unavailable", "no terminal: {error}");
+        for (said, why) in [
+            (json!({"reason": "status", "ended": true}), "no terminal"),
+            (
+                json!({"terminal": "t1", "reason": "status"}),
+                "no word on its end",
+            ),
+            (
+                json!({"terminal": "t1", "reason": "timeout", "ended": true}),
+                "a timeout that ended",
+            ),
+        ] {
+            rig.says("hc wait t1", &said);
+            let error = rig.failure("herdr_wait", json!({"thread": "t1"}));
+            assert_eq!(error["code"], "herdr_unavailable", "{why}: {error}");
+        }
 
         let send = json!({"thread": "t3", "message": "fix it"});
         for (said, why) in [
             (json!({"started": true}), "no turn"),
+            (
+                json!({"started": true, "turn": 2}),
+                "no status, not even null",
+            ),
             (
                 json!({"started": "yes", "turn": 2, "status": "idle"}),
                 "a word for a yes",
@@ -8586,11 +8967,13 @@ exit 0
     fn a_launch_marks_as_its_own_only_the_terminal_core_shows_it_started() {
         let rig = rig();
         let (acme, ..) = launching(&rig);
+        rig.has("t1", &json!({}));
         let mut branch = 0;
         let mut launch = || {
             branch += 1;
             let arguments =
                 json!({"title": "fix it", "project": acme, "branch": format!("fix-{branch}")});
+            rig.before_launch();
             rig.ran();
             let error = rig.failure("herdr_launch", arguments);
             let marked = |ran: &String| ran.starts_with("hc label ");
@@ -8599,6 +8982,10 @@ exit 0
         };
         for (said, why) in [
             (json!({"terminal": "t1"}), "only a terminal"),
+            (
+                json!({"space": "sp1", "tab": "tb1", "terminal": "t1"}),
+                "a space, tab and terminal it had before, labelled as such",
+            ),
             (
                 json!({"space": "", "tab": "tb9", "terminal": "t4"}),
                 "a blank space",
