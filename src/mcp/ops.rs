@@ -741,7 +741,6 @@ impl<K, M: Member> Project<K, M> {
         }
     }
 
-    /// A linked worktree's workspace is named for its branch, not the project.
     pub(super) fn names(&self) -> Vec<&str> {
         let own = self.members.iter().filter(|m| !m.linked());
         std::iter::once(self.name.as_str())
@@ -925,11 +924,15 @@ fn projects_tool(call: &mut Call, arguments: Value) -> Done {
 }
 
 fn capabilities_tool(call: &mut Call, arguments: Value) -> Done {
-    let NoArgs {} = decode(arguments)?;
-    Ok(capabilities(call.config, call.env.config.as_ref()))
+    capabilities(call.config, call.env.config.as_ref(), arguments)
 }
 
-pub(super) fn capabilities(config: &Config, config_file: Option<&PathBuf>) -> Value {
+pub(super) fn capabilities(
+    config: &Config,
+    config_file: Option<&PathBuf>,
+    arguments: Value,
+) -> Done {
+    let NoArgs {} = decode(arguments)?;
     let harnesses: Map<String, Value> = HARNESSES
         .iter()
         .map(|name| {
@@ -948,14 +951,14 @@ pub(super) fn capabilities(config: &Config, config_file: Option<&PathBuf>) -> Va
             (name.clone(), settings)
         })
         .collect();
-    json!({
+    Ok(json!({
         "default_harness": config.default_harness,
         "harnesses": harnesses,
         "projects": overrides,
         "worktree": {"base": config.worktree.base, "branch_prefix": config.worktree.branch_prefix},
         "config_file": config_file,
         "note": "model and effort are passed to the harness as given; null means its own default",
-    })
+    }))
 }
 
 #[derive(Deserialize)]

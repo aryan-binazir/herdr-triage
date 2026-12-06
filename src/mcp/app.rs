@@ -1129,8 +1129,7 @@ fn projects_tool(call: &Call, arguments: Value) -> Done {
 }
 
 fn capabilities_tool(call: &Call, arguments: Value) -> Done {
-    let NoArgs {} = decode(arguments)?;
-    Ok(capabilities(call.config, call.config_file))
+    capabilities(call.config, call.config_file, arguments)
 }
 
 fn launch_project<'l>(
@@ -6436,6 +6435,21 @@ done
                 other.display()
             )
         );
+    }
+
+    #[test]
+    fn a_path_outside_any_checkout_is_still_tried_as_a_name() {
+        let rig = rig();
+        let tabs =
+            |terminal: &str| json!([tab("tb", "1", false, json!([agent(terminal, "idle")]))]);
+        let named = rig.at("no-repo").to_str().unwrap().to_owned();
+        rig.shows(&json!([
+            space("sp1", "notes", rig.dir("one").to_str().unwrap(), tabs("t1")),
+            space("sp2", &named, rig.dir("two").to_str().unwrap(), tabs("t2")),
+        ]));
+        let listed = rig.ok("herdr_threads", json!({"project": named}));
+        assert_eq!(listed["threads"][0]["thread"], "t2");
+        assert_eq!(listed["threads"].as_array().unwrap().len(), 1);
     }
 
     #[test]
