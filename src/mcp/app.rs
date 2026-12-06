@@ -1486,6 +1486,7 @@ fn bring_up(
             (Some(place), Some(message)) if !at_work => {
                 // Only the screen: a read of rows above it can scroll a full-screen program.
                 let shows = match call.hc(&["read", terminal, "--json"]) {
+                    // One core does not plainly answer never settles, so nothing is typed.
                     Ok(read) => screen_read(&read).map(|(text, _)| compact_screen(text)),
                     Err(late) if late.code == "launch_timeout" => {
                         return Err(left_open(late, running(unsent)));
@@ -1642,6 +1643,15 @@ fn send(call: &Call, thread: &Thread, message: &str) -> Result<(), Failure> {
             unread.message
         ))
     })?;
+    let answered = typed["turn"].is_u64()
+        && (typed["status"].is_null() || typed["status"].is_string())
+        && (typed["started"].is_null() || typed["started"].is_boolean());
+    if !answered {
+        return Err(stalled(format!(
+            "`hc send {id}` answered `{typed}`, which is not what core answers, so the message \
+             was typed and may have been taken: read the thread before sending again."
+        )));
+    }
     if typed["status"] == "working" {
         return Err(stalled(format!(
             "{id} had started a turn of its own when the message was typed, so it went into that \
@@ -1657,19 +1667,19 @@ fn send(call: &Call, thread: &Thread, message: &str) -> Result<(), Failure> {
     )))
 }
 
-fn startup_screen(call: &Call, terminal: &str) -> Result<String, Failure> {
+/// The end of what the terminal shows, `None` when core's answer cannot be read.
+fn startup_screen(call: &Call, terminal: &str) -> Result<Option<String>, Failure> {
     let read = match call.hc(&["read", terminal, "--json", "--lines", "20"]) {
         Err(late) if late.code == "launch_timeout" => return Err(late),
         read => read.unwrap_or_default(),
     };
-    let screen = compact_screen(read["text"].as_str().unwrap_or_default());
+    let Some((text, _)) = screen_read(&read) else {
+        return Ok(None);
+    };
+    let screen = compact_screen(text);
     let cut = screen.chars().count().saturating_sub(STARTUP_SCREEN_CHARS);
-    Ok(screen
-        .chars()
-        .skip(cut)
-        .collect::<String>()
-        .trim()
-        .to_owned())
+    let shown = screen.chars().skip(cut).collect::<String>();
+    Ok(Some(shown.trim().to_owned()))
 }
 
 fn never_came_up(call: &Call, terminal: &str) -> (Failure, String) {
@@ -1685,10 +1695,14 @@ fn never_came_up(call: &Call, terminal: &str) -> (Failure, String) {
             late,
             format!("Its agent was started in it as `{terminal}`."),
         ),
-        Ok(shown) if shown.is_empty() => {
+        Ok(None) => (
+            failure,
+            format!("What its terminal `{terminal}` shows could not be read."),
+        ),
+        Ok(Some(shown)) if shown.is_empty() => {
             (failure, format!("Its terminal `{terminal}` shows nothing."))
         }
-        Ok(shown) => (
+        Ok(Some(shown)) => (
             failure,
             format!("Its terminal `{terminal}` shows:\n{shown}"),
         ),
@@ -1704,7 +1718,11 @@ fn ended_at_once(call: &Call, terminal: &str) -> (Failure, String) {
         Ok(shown) => (
             Failure::new(
                 "agent_start_failed",
-                "the agent's command did not come up: `screen` shows what it printed",
+                if shown.is_some() {
+                    "the agent's command did not come up: `screen` shows what it printed"
+                } else {
+                    "the agent's command did not come up, and what it printed could not be read"
+                },
             )
             .with("screen", shown),
             format!("Its terminal `{terminal}` is back at its shell."),
@@ -2016,15 +2034,15 @@ fn wait_tool(call: &mut Call, arguments: Value) -> Done {
         } else {
             call.hc_wait(&asked, left)?
         };
-        let theirs = |waited: &Value| match waited["terminal"].as_str() {
-            Some(named) => id == named || id.ends_with(&format!("/{named}")),
-            None => true,
+        let theirs = |waited: &Value| {
+            let named = waited["terminal"].as_str();
+            named.is_some_and(|named| id == named || id.ends_with(&format!("/{named}")))
         };
         let ran_out = match &waited {
             Some(waited) if !theirs(waited) => {
                 return Err(Failure::new(
                     "herdr_unavailable",
-                    format!("`hc wait {id}` answered for another terminal"),
+                    format!("`hc wait {id}` did not answer for that terminal"),
                 ));
             }
             Some(waited) => match waited["reason"].as_str() {
@@ -4300,10 +4318,12 @@ exit 0
             assert_eq!(ran.len(), 3, "core's answer is the last word: {ran:?}");
             error["message"].as_str().unwrap().to_owned()
         };
+        rig.takes("t3");
+        let said = stalled(None);
+        assert!(said.contains("which is not what core answers"), "{said}");
         for typed in [
             Some(json!({"started": false, "status": "idle", "turn": 2})),
             Some(json!({"started": null, "status": null, "turn": 0})),
-            None,
         ] {
             let said = stalled(typed.clone());
             assert!(
@@ -8143,6 +8163,39 @@ exit 0
             assert_eq!(worktrees(&acme), checkouts, "{why}: no worktree is added");
             assert!(rig.started().is_empty(), "{why}");
         }
+    }
+
+    #[test]
+    fn a_wait_or_send_core_answers_without_what_it_always_says_is_not_taken_as_done() {
+        let rig = rig();
+        three_agents(&rig);
+        rig.says("hc wait t1", &json!({"reason": "status"}));
+        let error = rig.failure("herdr_wait", json!({"thread": "t1"}));
+        assert_eq!(error["code"], "herdr_unavailable", "no terminal: {error}");
+
+        let send = json!({"thread": "t3", "message": "fix it"});
+        for (said, why) in [
+            (json!({"started": true}), "no turn"),
+            (json!({"started": "yes", "turn": 2, "status": "idle"}), "a word for a yes"),
+        ] {
+            rig.says("hc send t3", &said);
+            let error = rig.failure("herdr_send", send.clone());
+            assert_eq!(error["code"], "agent_prompt_stalled", "{why}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_launch_that_cannot_read_its_agents_screen_says_so() {
+        let mut rig = rig();
+        rig.startup = Duration::from_millis(300);
+        let (acme, ..) = launching(&rig);
+        rig.says("hc read t4", &json!({"text": "> "}));
+        rig.opens(None);
+        let quiet = json!({"title": "quiet", "project": acme, "branch": "quiet"});
+        let error = rig.failure("herdr_launch", quiet);
+        assert_eq!(error["code"], "launch_failed", "{error}");
+        let said = error["message"].as_str().unwrap();
+        assert!(said.contains("could not be read"), "{said}");
     }
 
     #[test]
