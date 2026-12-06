@@ -2298,7 +2298,13 @@ fn remove_what_was_checked(
             let left_open: Vec<&str> = seen.left_open.iter().map(String::as_str).collect();
             return Ok(removed(&worktree, &[id], &left_open));
         };
-        in_time(by)?;
+        if Instant::now() >= by {
+            return Err(Failure::new(
+                "removal_timeout",
+                "panes kept opening in its workspace for a minute, so the removal stopped: call \
+                 again once that has settled.",
+            ));
+        }
         match call.request("pane.close", &json!({"pane_id": next}), QUICK) {
             Ok(Ok(_)) => closed.push(next.clone()),
             Ok(Err(gone)) if gone.code == "pane_not_found" => {}

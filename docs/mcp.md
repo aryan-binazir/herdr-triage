@@ -412,7 +412,7 @@ missing that you turned the server off.
   until the workspace has no pane left; then it checks once more and has Git delete the folder
   (`git worktree remove`). An agent whose pane opens partway through is never closed: the next
   look finds it, and the removal stops with `agent_working` or `agent_blocked`, the folder kept.
-  By then some panes may already be closed. The refusal names them in `closed_panes` and says
+  It gives up after a minute of that (`removal_timeout`). By then some panes may already be closed. The refusal names them in `closed_panes` and says
   so, and the workspace stays open on whatever is left. Two things can still slip through,
   because Herdr offers nothing to rule them out:
   - Between a look and the one close that follows it, a matter of milliseconds, the pane about
