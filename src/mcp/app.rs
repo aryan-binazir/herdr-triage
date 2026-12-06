@@ -1378,12 +1378,30 @@ fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done {
     let made = call
         .herdr_app(&["do", "space.new", &space.to_string()])
         .map_err(&left)?;
-    let Some(terminal) = made["terminal"].as_str() else {
+    // The app answers with the space, tab and terminal it made; core labels the terminal with
+    // the first two as it starts it.
+    let named = |key: &str| made[key].as_str().filter(|id| !id.trim().is_empty());
+    let local = named("terminal").filter(|terminal| terminal_id(terminal).is_some());
+    let (Some(space), Some(tab), Some(terminal)) = (named("space"), named("tab"), local) else {
         return Err(left(Failure::new(
             "herdr_unavailable",
-            "the Herdr app opened a space but named no terminal in it",
+            format!(
+                "the Herdr app answered `{made}` to opening a space, which names no new space, \
+                 tab and terminal on this machine, so no agent was marked as yours"
+            ),
         )));
     };
+    let got = call.get(terminal).map_err(&left)?;
+    let labels = &got["labels"];
+    if labels["herdr.space"] != space || labels["herdr.tab"] != tab {
+        return Err(left(Failure::new(
+            "herdr_unavailable",
+            format!(
+                "core does not show `{terminal}` as the terminal the app started in space \
+                 `{space}`, tab `{tab}`, so no agent was marked as yours"
+            ),
+        )));
+    }
     let left_open = |failure: Failure, state: String| {
         let mut failure = left(failure)
             .with("thread", terminal)
@@ -3131,10 +3149,30 @@ exit 0
         }
 
         fn core_has(&self, terminal: &str, labels: &Value, state: &str) {
-            let got = json!({"address": terminal, "cwd": "/src/alpha", "labels": labels,
+            let got = json!({"address": terminal, "cwd": "/src/alpha",
+                "labels": self.started_where(terminal, labels),
                 "state": "live", "status": {"app": "pi", "state": state},
                 "status_ms": STATUS_MS, "turn": 2});
             self.says(&format!("hc get {terminal}"), &got);
+        }
+
+        /// `labels`, with the space and tab core labels a terminal the app started with: those
+        /// the app shows it in.
+        fn started_where(&self, terminal: &str, labels: &Value) -> Value {
+            let listed = fs::read_to_string(self.at("herdr-app.ls")).unwrap_or_default();
+            let listing: Value = serde_json::from_str(&listed).unwrap_or_default();
+            let mut labels = labels.clone();
+            for space in listing["spaces"].as_array().into_iter().flatten() {
+                for tab in space["tabs"].as_array().into_iter().flatten() {
+                    let terminals = tab["terminals"].as_array().into_iter().flatten();
+                    if terminals.into_iter().any(|shown| shown["terminal"] == terminal) {
+                        let labels = labels.as_object_mut().unwrap();
+                        labels.entry("herdr.space").or_insert(space["id"].clone());
+                        labels.entry("herdr.tab").or_insert(tab["id"].clone());
+                    }
+                }
+            }
+            labels
         }
 
         /// Core says the terminal's shell and the program in it are both in `folder`.
@@ -5859,12 +5897,13 @@ exit 0
                 format!("herdr-app do space.new {new_space}")
             ]
         );
-        let by = ran[2]
+        assert_eq!(ran[2], "hc get t4 --json", "core is asked what it started");
+        let by = ran[3]
             .strip_prefix("hc label t4 triage.by=client:tester:")
             .unwrap();
         assert_eq!(by.len(), 8, "{ran:?}");
         assert_eq!(
-            ran[3..],
+            ran[4..],
             [
                 "herdr-app ls",
                 "hc read t4 --json",
@@ -5897,11 +5936,11 @@ exit 0
         let ran = rig.ran();
         assert!(ran[1].starts_with("herdr-app do space.new "), "{ran:?}");
         assert!(
-            ran[2].starts_with("hc label t4 triage.by="),
+            ran[3].starts_with("hc label t4 triage.by="),
             "it is the caller's before it is up: {ran:?}"
         );
         assert_eq!(
-            ran[3..],
+            ran[4..],
             [
                 "herdr-app ls",
                 "hc get t4 --json",
@@ -5934,7 +5973,7 @@ exit 0
             (&json!(true), &json!(true))
         );
         assert_eq!(
-            rig.ran()[3..],
+            rig.ran()[4..],
             [
                 "herdr-app ls",
                 "herdr-app ls",
@@ -6098,7 +6137,8 @@ exit 0
             "text": "error: unknown option '--thinking'\n$ "});
         rig.says("hc read t4", &screen);
         let core = |foreground: Value| {
-            let mut got = json!({"address": "t4", "cwd": "/src/alpha", "labels": {},
+            let mut got = json!({"address": "t4", "cwd": "/src/alpha",
+                "labels": {"herdr.space": "sp9", "herdr.tab": "tb9"},
                 "state": "live", "status": null, "pid": 4100});
             got["foreground"] = foreground;
             rig.says("hc get t4", &got);
@@ -6151,6 +6191,8 @@ exit 0
         }
 
         let shell = json!({"pid": 4100, "name": "zsh", "argv": ["-zsh", "-i"], "cwd": "/"});
+        let started = fs::read_to_string(rig.at("hc.get.t4")).unwrap();
+        rig.says_at_first("hc get t4", 1, &serde_json::from_str(&started).unwrap());
         rig.says(
             "hc get t4",
             &json!({"address": "t9", "pid": 4100, "foreground": shell}),
@@ -6430,6 +6472,7 @@ exit 0
         assert_eq!(
             ran[2..],
             [
+                "hc get t4 --json",
                 "hc label t4 triage.by=terminal:t9",
                 "herdr-app ls",
                 "hc get t4 --json"
@@ -8022,6 +8065,67 @@ exit 0
             }
             assert_eq!(worktrees(&acme), checkouts, "{why}: no worktree is added");
             assert!(rig.started().is_empty(), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_launch_marks_as_its_own_only_the_terminal_core_shows_it_started() {
+        let rig = rig();
+        let (acme, ..) = launching(&rig);
+        let mut branch = 0;
+        let mut launch = || {
+            branch += 1;
+            let arguments =
+                json!({"title": "fix it", "project": acme, "branch": format!("fix-{branch}")});
+            rig.ran();
+            let error = rig.failure("herdr_launch", arguments);
+            let marked = |ran: &String| ran.starts_with("hc label ");
+            assert!(!rig.ran().iter().any(marked), "{error}");
+            error
+        };
+        for (said, why) in [
+            (json!({"terminal": "t1"}), "only a terminal"),
+            (
+                json!({"space": "", "tab": "tb9", "terminal": "t4"}),
+                "a blank space",
+            ),
+            (
+                json!({"space": "sp9", "tab": "tb9", "terminal": "far/t4"}),
+                "another machine's terminal",
+            ),
+            (
+                json!({"space": "sp9", "tab": "tb9", "terminal": "t4x"}),
+                "no terminal core could name",
+            ),
+        ] {
+            rig.says("herdr-app do space.new", &said);
+            let error = launch();
+            assert_eq!(error["code"], "herdr_unavailable", "{why}: {error}");
+            assert_eq!(error["thread"], Value::Null, "{why}: {error}");
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("is still there"), "{why}: {message}");
+        }
+
+        fs::write(rig.at("herdr-app.do.space.new"), NEW_SPACE).unwrap();
+        for (labels, why) in [
+            (
+                json!({"herdr.space": "", "herdr.tab": ""}),
+                "a terminal the app did not label",
+            ),
+            (
+                json!({"herdr.space": "sp1", "herdr.tab": "tb9"}),
+                "a terminal in another space",
+            ),
+            (
+                json!({"herdr.space": "sp9", "herdr.tab": "tb1"}),
+                "a terminal in another tab",
+            ),
+        ] {
+            rig.has("t4", &labels);
+            let error = launch();
+            assert_eq!(error["code"], "herdr_unavailable", "{why}: {error}");
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("`t4`"), "{why}: {message}");
         }
     }
 
