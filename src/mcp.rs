@@ -2748,6 +2748,51 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_that_ends_with_its_directory_unlistable_still_tells_and_is_remembered() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let launches = ledger_at(dir.path(), &clock);
+        fs::write(dir.path().join("launches.json"), "{not json").unwrap();
+        let allow = |mode| fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode));
+        let first = launch_r1(&launches, |asking| {
+            asking("fix-1")?;
+            allow(0o300).unwrap();
+            Ok(json!({"launch": 1}))
+        });
+        allow(0o700).unwrap();
+        let first = first.unwrap();
+        assert!(first["request_ids_forgotten"].is_string(), "{first}");
+        let retried = launch_r1(&launches, |_| Ok(json!({"launch": 2})));
+        assert_eq!(retried, Ok(first));
+    }
+
+    #[test]
+    fn a_launch_interrupted_after_the_record_was_set_aside_says_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let launches = ledger_at(dir.path(), &clock);
+        fs::write(dir.path().join("launches.json"), "{not json").unwrap();
+        let unheard = AtomicBool::new(false);
+        let claimed = launches.ledger.claim(
+            ["herdr", "client:c", "r1"],
+            &json!({"title": "Once", "request_id": "r1"}),
+            Duration::ZERO,
+            &unheard,
+        );
+        let Ok(Claim::First(dropped)) = claimed else {
+            panic!("not the first");
+        };
+        dropped.asking_for_worktree("fix-1").unwrap();
+        drop(dropped);
+
+        let told = launch_r1(&launches, |_| panic!("launched")).unwrap_err();
+        assert_eq!(told.code, "launch_interrupted");
+        assert!(told.detail["request_ids_forgotten"].is_string(), "{told:?}");
+    }
+
+    #[test]
     fn a_record_of_launches_that_cannot_be_read_refuses_the_launch_naming_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(AtomicI64::new(NOW));

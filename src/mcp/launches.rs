@@ -29,6 +29,8 @@ struct Entry {
     at: i64,
     branch: Option<String>,
     result: Option<Kept>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forgotten: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -52,6 +54,7 @@ pub struct Launching<'a> {
     ledger: &'a Ledger,
     key: String,
     arguments: String,
+    forgotten: Option<String>,
     _running: Held,
 }
 
@@ -91,9 +94,7 @@ impl Ledger {
         }
     }
 
-    /// A `request_id` lasts a day, so for a day after the record was set aside a launch that
-    /// looks like the first under its `request_id` may be the retry of one that was forgotten.
-    fn telling_what_was_forgotten(&self, answer: Result<Value, Failure>) -> Result<Value, Failure> {
+    fn forgotten(&self) -> Option<String> {
         let now = (self.now)();
         let set_aside_at = |path: &PathBuf| {
             let name = path.file_name()?.to_str()?.strip_suffix(".json")?;
@@ -107,24 +108,14 @@ impl Ledger {
             .filter_map(|entry| Some(entry.ok()?.path()))
             .filter_map(|path| Some((set_aside_at(&path)?, path)))
             .max();
-        let Some((_, set_aside)) = latest else {
-            return answer;
-        };
-        let told = format!(
+        let (_, set_aside) = latest?;
+        Some(format!(
             "the record of earlier launches could not be read as one and was set aside as {} \
              less than a day ago. A `request_id` used before that may be forgotten: if this is \
              the retry of an earlier launch, that launch may be there as well, so look for it \
              with herdr_threads.",
             set_aside.display()
-        );
-        match answer {
-            Ok(Value::Object(mut launched)) => {
-                launched.insert(FORGOTTEN.into(), told.into());
-                Ok(launched.into())
-            }
-            Ok(other) => Ok(other),
-            Err(failure) => Err(failure.with(FORGOTTEN, told)),
-        }
+        ))
     }
 
     pub fn claim(
@@ -138,6 +129,10 @@ impl Ledger {
         let deadline = Instant::now() + within;
         let key = Value::from(vec![herdr, asker, request_id]).to_string();
         let arguments = digest(arguments);
+        fs::create_dir_all(&self.dir)
+            .map_err(naming("make", &self.dir))
+            .and_then(|()| fs::read_dir(&self.dir).map_err(naming("list", &self.dir)))
+            .map_err(unkept)?;
         loop {
             let claimed = self.change(|entries| {
                 let now = (self.now)();
@@ -154,22 +149,26 @@ impl Ledger {
                 };
                 if let Some(branch) = found.and_then(|entry| entry.branch.as_deref()) {
                     let _ = fs::remove_file(self.running(&key));
+                    let forgotten = found.and_then(|entry| entry.forgotten.clone());
                     let told = found
                         .and_then(reused)
                         .unwrap_or_else(|| interrupted(branch));
-                    return Ok(Some(Claim::Answered(Err(told))));
+                    return Ok(Some(Claim::Answered(told_of(forgotten, Err(told)))));
                 }
+                let forgotten = self.forgotten();
                 let entry = Entry {
                     arguments: arguments.clone(),
                     at: now,
                     branch: None,
                     result: None,
+                    forgotten: forgotten.clone(),
                 };
                 entries.insert(key.clone(), entry);
                 Ok(Some(Claim::First(Launching {
                     ledger: self,
                     key: key.clone(),
                     arguments: arguments.clone(),
+                    forgotten,
                     _running: running,
                 })))
             });
@@ -209,8 +208,6 @@ impl Ledger {
 
     fn change<T>(&self, change: impl FnOnce(&mut Entries) -> T) -> io::Result<T> {
         fs::create_dir_all(&self.dir).map_err(naming("make", &self.dir))?;
-        // What was set aside is found by listing, so a launch is not let through unlisted.
-        fs::read_dir(&self.dir).map_err(naming("list", &self.dir))?;
         let lock = Held(self.open("launches.lock")?);
         let locked = lock.0.lock();
         locked.map_err(naming("lock", &self.dir.join("launches.lock")))?;
@@ -278,12 +275,18 @@ impl Ledger {
 }
 
 impl Launching<'_> {
+    /// What was set aside since this launch began comes first: it is the later of the two.
+    fn forgotten(&self) -> Option<String> {
+        self.ledger.forgotten().or_else(|| self.forgotten.clone())
+    }
+
     fn entry_restored_if_set_aside<'e>(&self, entries: &'e mut Entries) -> &'e mut Entry {
         entries.entry(self.key.clone()).or_insert_with(|| Entry {
             arguments: self.arguments.clone(),
             at: (self.ledger.now)(),
             branch: None,
             result: None,
+            forgotten: self.forgotten(),
         })
     }
 
@@ -298,7 +301,7 @@ impl Launching<'_> {
     pub fn done(self, result: Result<Value, Failure>, remembered: bool) -> Result<Value, Failure> {
         let ledger = self.ledger;
         let told = ledger.change(|entries| {
-            let told = ledger.telling_what_was_forgotten(result.clone());
+            let told = told_of(self.forgotten(), result.clone());
             if remembered {
                 let entry = self.entry_restored_if_set_aside(entries);
                 entry.at = (ledger.now)();
@@ -309,7 +312,23 @@ impl Launching<'_> {
             let _ = fs::remove_file(ledger.running(&self.key));
             told
         });
-        told.unwrap_or_else(|_| ledger.telling_what_was_forgotten(result))
+        told.unwrap_or_else(|_| told_of(self.forgotten(), result))
+    }
+}
+
+/// A `request_id` lasts a day, so for a day after the record was set aside a launch that looks
+/// like the first under its `request_id` may be the retry of one that was forgotten.
+fn told_of(forgotten: Option<String>, answer: Result<Value, Failure>) -> Result<Value, Failure> {
+    let Some(forgotten) = forgotten else {
+        return answer;
+    };
+    match answer {
+        Ok(Value::Object(mut launched)) => {
+            launched.insert(FORGOTTEN.into(), forgotten.into());
+            Ok(launched.into())
+        }
+        Ok(other) => Ok(other),
+        Err(failure) => Err(failure.with(FORGOTTEN, forgotten)),
     }
 }
 
