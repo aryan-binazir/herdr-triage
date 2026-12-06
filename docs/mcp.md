@@ -365,8 +365,8 @@ missing that you turned the server off.
   or rebase merge leaves them unmerged. `force: true` removes it despite those reasons, and
   each refusal says what that costs: the agents in the workspace it closes are ended, and
   modified and untracked files, which are in no commit, are deleted; a named branch is kept
-  with every commit, so `unmerged_commits` alone costs nothing there, while commits on a
-  detached HEAD are left on no branch, where Git can discard them unless a tag holds them. The
+  with every commit, so `unmerged_commits` there loses no commit, while commits only a
+  detached HEAD reaches are left for Git to discard. The
   tools tell agents to put that cost to you and force once you agree; the three refusals
   before them stand even then. Herdr removes a worktree through one workspace and closes that
   one: any other it has on the worktree, and any with a pane in the folder, is left open on a

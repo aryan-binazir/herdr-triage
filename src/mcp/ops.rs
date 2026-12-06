@@ -541,7 +541,7 @@ fn triage_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_remove_worktree",
             title: "Remove a worktree",
-            description: "Close the workspace open on a linked Git worktree and delete the worktree's folder: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. Any other workspace on that worktree, or with a pane in that folder, is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a pane of your workspace is in (`own_workspace`). Refused, with nothing removed, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any of those workspaces, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. `force` removes it anyway: it ends every agent in the workspace it closes, leaves those of a workspace it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It loses no commit of a named branch, which is kept, so `unmerged_commits` alone costs nothing there; commits on a detached HEAD are left on no branch, where Git can discard them unless a tag holds them. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
+            description: "Close the workspace open on a linked Git worktree and delete the worktree's folder: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. Any other workspace on that worktree, or with a pane in that folder, is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a pane of your workspace is in (`own_workspace`). Refused, with nothing removed, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any of those workspaces, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. `force` removes it anyway: it ends every agent in the workspace it closes, leaves those of a workspace it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
             properties: remove_worktree_properties(),
             required: &["path"],
             read_only: false,
@@ -555,7 +555,7 @@ fn triage_tools() -> Vec<Tool> {
 pub(super) fn remove_worktree_properties() -> Value {
     json!({
         "path": {"type": "string", "description": "The worktree's folder, as herdr_launch answers it (`path`, in a failed launch's error too) and herdr_projects lists it."},
-        "force": {"type": "boolean", "description": "Remove it despite the refusal's reasons: ends the agents in what it closes and deletes modified and untracked files. A named branch keeps its commits; a detached HEAD's are left on no branch."},
+        "force": {"type": "boolean", "description": "Remove it despite the refusal's reasons: ends the agents in what it closes and deletes modified and untracked files. A named branch keeps its commits; those only a detached HEAD reaches are left for Git to discard."},
     })
 }
 
@@ -1902,10 +1902,10 @@ pub(super) fn own_worktree() -> Failure {
     )
 }
 
-/// `ends` says whether removing the worktree closes the workspace the agent is in.
-pub(super) fn busy_agent(id: &str, status: &str, ends: bool) -> Option<Failure> {
-    let (code, then, forced) = match (status, ends) {
-        ("working", _) => (
+pub(super) fn busy_agent(id: &str, status: &str, its_workspace_closes: bool) -> Option<Failure> {
+    let ends = its_workspace_closes;
+    let (code, then, forced) = match status {
+        "working" => (
             "agent_working",
             "herdr_wait for its turn to end, or herdr_interrupt it",
             if ends {
@@ -1914,7 +1914,7 @@ pub(super) fn busy_agent(id: &str, status: &str, ends: bool) -> Option<Failure> 
                 "leaves it running, on a folder that is gone"
             },
         ),
-        ("blocked", _) => (
+        "blocked" => (
             "agent_blocked",
             "it waits on the user for an approval or an answer, so tell them",
             if ends {
@@ -2017,8 +2017,16 @@ fn remove_worktree_tool(call: &mut Call, arguments: Value) -> Done {
         let workspace = pane["workspace_id"].as_str().unwrap_or_default();
         workspace == id || others.contains(&workspace)
     };
-    if own.is_some_and(|own| there(&own["pane"]) || inside(&own["pane"])) {
-        return Err(own_worktree());
+    if let Some(own) = &own {
+        let own = &own["pane"];
+        let where_its_terminal_is_now = panes
+            .iter()
+            .filter(|pane| pane["terminal_id"].is_string())
+            .find(|pane| pane["terminal_id"] == own["terminal_id"]);
+        let mut placed = std::iter::once(own).chain(where_its_terminal_is_now.copied());
+        if placed.any(|pane| there(pane) || inside(pane)) {
+            return Err(own_worktree());
+        }
     }
     if !args.force {
         let busy = panes.iter().filter(|pane| there(pane)).filter_map(|pane| {

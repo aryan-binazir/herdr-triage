@@ -361,6 +361,19 @@ impl Call<'_> {
         })
     }
 
+    /// One listing of every terminal: asking core for one at a time marks its news seen.
+    fn core_terminals(&self) -> Result<Vec<Value>, Failure> {
+        let mut listed = self.hc(&["--json"])?;
+        let Value::Array(terminals) = listed["terminals"].take() else {
+            return Err(Failure::new(
+                "herdr_unavailable",
+                "core did not list its terminals, so nothing was removed: an agent could be \
+                 busy there.",
+            ));
+        };
+        Ok(terminals)
+    }
+
     fn thread<'l>(&self, place: Place<'l>) -> Result<Thread<'l>, Failure> {
         let got = self.hc(&["get", &place.terminal.address, "--json"])?;
         let until = got["labels"]["triage.until"].as_str();
@@ -976,7 +989,7 @@ fn triage_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_remove_worktree",
             title: "Remove a worktree",
-            description: "Delete a linked Git worktree's folder and close every space open on it: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. A space elsewhere with a terminal in that folder is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a terminal of your space is in (`own_workspace`). Refused, with nothing removed, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any space with a terminal in that folder, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. `force` removes it anyway: it ends every agent in the space it closes, leaves those of a space it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It loses no commit of a named branch, which is kept, so `unmerged_commits` alone costs nothing there; commits on a detached HEAD are left on no branch, where Git can discard them unless a tag holds them. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
+            description: "Delete a linked Git worktree's folder and close every space open on it: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. A space elsewhere with a terminal in that folder is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a terminal of your space is in (`own_workspace`). Refused, with nothing removed, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any space with a terminal in that folder, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. `force` removes it anyway: it ends every agent in the space it closes, leaves those of a space it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
             properties: remove_worktree_properties(),
             required: &["path"],
             read_only: false,
@@ -2022,9 +2035,7 @@ fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
     };
     let spaces = listing.spaces.iter().filter(|space| on_it(space));
     let spaces: Vec<&str> = spaces.map(|space| space.id.as_str()).collect();
-    // One listing of every terminal: asking core for one at a time marks its news seen.
-    let core = call.hc(&["--json"])?;
-    let core: Vec<&Value> = core["terminals"].as_array().into_iter().flatten().collect();
+    let core = call.core_terminals()?;
     let mut terminals = Vec::new();
     let mut with_a_terminal_there: Vec<&str> = Vec::new();
     for space in listing
@@ -2034,15 +2045,14 @@ fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
     {
         let shown = space.tabs.iter().flat_map(|tab| &tab.terminals);
         for terminal in shown {
-            let Some(got) = core.iter().find(|got| got["address"] == *terminal.address) else {
-                continue;
-            };
+            let got = core.iter().find(|got| got["address"] == *terminal.address);
+            let got = got.unwrap_or(&Value::Null);
             let id = space.id.as_str();
             let folder_is_elsewhere = !spaces.contains(&id);
             if runs_there(got) && folder_is_elsewhere && !with_a_terminal_there.contains(&id) {
                 with_a_terminal_there.push(id);
             }
-            terminals.push((space, terminal, *got));
+            terminals.push((space, terminal, got));
         }
     }
     let there = |space: &Space| {
@@ -5633,6 +5643,7 @@ exit 0
         spaces.push(space("sp4", "fix-src", inside.to_str().unwrap(), tabs));
         rig.shows(&listing["spaces"]);
         rig.core_has("t2", &json!({}), "idle");
+        rig.core_lists();
         rig.ran();
         (acme, fix)
     }
@@ -5711,6 +5722,14 @@ exit 0
         let at = left.to_str().unwrap();
         git(&acme, &["worktree", "add", "--quiet", "-b", "left", at]);
         rig.shows(&json!([]));
+        rig.says("hc --json", &json!({}));
+        let unlisted = rig.failure("herdr_remove_worktree", json!({"path": left}));
+        assert_eq!(
+            unlisted["code"], "herdr_unavailable",
+            "core listed no terminals"
+        );
+        assert!(left.is_dir());
+        rig.core_lists();
         let removed = rig.ok("herdr_remove_worktree", json!({"path": left}));
         assert_eq!(removed["workspaces"], json!([]));
         assert!(!left.exists());

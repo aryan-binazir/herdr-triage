@@ -179,9 +179,9 @@ impl Linked {
                      them: the branch is kept, with those commits"
                 ),
                 None => format!(
-                    "{ahead} commit(s) at {} are on no branch: `force` leaves no branch pointing \
-                     at them, so unless a tag holds them Git can discard them. A branch put \
-                     there first keeps them",
+                    "{ahead} commit(s) at {} are on no branch: once `force` removes the \
+                     worktree, Git can discard those only its HEAD reaches. A branch put there \
+                     first keeps them",
                     self.head
                 ),
             };

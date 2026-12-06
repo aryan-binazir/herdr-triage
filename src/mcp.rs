@@ -4318,6 +4318,16 @@ mod tests {
             "a pane of another workspace, in its folder"
         );
 
+        let mut moved_in = in_workspace("w5", "w5:p9", "unknown");
+        moved_in["terminal_id"] = json!("t-w3:p1");
+        rig.fake.shells.lock().unwrap().push(moved_in);
+        rig.server.env.caller_pane = Some("w3:p1".into());
+        let moved = rig.failure("herdr_remove_worktree", arguments.clone());
+        assert_eq!(
+            moved["code"], "own_workspace",
+            "its terminal moved into the worktree's workspace after Herdr said where it was"
+        );
+
         rig.refuse("pane.get", "pane_not_found");
         let unplaced = rig.failure("herdr_remove_worktree", arguments);
         assert_eq!(unplaced["code"], "herdr_unavailable");
@@ -4493,8 +4503,7 @@ mod tests {
         );
         assert!(
             said.contains(
-                "`force` leaves no branch pointing at them, so unless a tag holds them Git can \
-                 discard them"
+                "once `force` removes the worktree, Git can discard those only its HEAD reaches"
             ),
             "{said}"
         );
