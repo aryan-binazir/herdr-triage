@@ -271,16 +271,10 @@ impl Herdr {
         // Herdr answers one request per connection, then closes it.
         let until = Instant::now() + timeout;
         let mut stream = connect(&self.path, timeout, stop.as_deref())?;
-        // Connecting and answering share the one allowance.
-        let left = until
+        let left_to_write = until
             .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(1));
-        let patience = match &stop {
-            Some(_) => left.min(STOP_CHECK),
-            None => left,
-        };
-        stream.set_read_timeout(Some(patience))?;
-        stream.set_write_timeout(Some(left))?;
+        stream.set_write_timeout(Some(left_to_write))?;
         // A socket whose Herdr accepts nothing still queues the connection; the request then
         // times out, which macOS reports as EAGAIN, and neither names the socket.
         let unanswered = |error: io::Error| match error.kind() {
@@ -299,7 +293,6 @@ impl Herdr {
         let mut reader = BufReader::new(stream);
         let mut line = Vec::new();
         loop {
-            // Each read is given what is left of the one allowance, not the whole of it again.
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(unanswered(io::ErrorKind::TimedOut.into()));

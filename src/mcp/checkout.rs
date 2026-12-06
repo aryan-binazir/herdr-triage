@@ -24,18 +24,14 @@ pub(super) struct Linked {
     own: PathBuf,
     /// The device and inode of the folder and of `own`: the same paths can be made again.
     made: [(u64, u64); 2],
-    /// When a removal gives up: every check Git runs for it ends by then.
-    by: Option<Instant>,
+    deadline: Option<Instant>,
 }
 
-/// What became of a `git worktree remove` given until a deadline.
 pub(super) enum Removal {
     Done,
-    /// Still running at the deadline, and left to finish: it may already be deleting.
-    Running(Child),
+    LeftRunning(Child),
 }
 
-/// Git's answer when it was stopped at a removal's deadline.
 const RAN_OUT: &str = "\0ran out of time";
 
 pub(super) fn ran_out() -> Failure {
@@ -141,7 +137,6 @@ impl Linked {
         Self::until(path, None)
     }
 
-    /// As `at`, for a removal that gives up `by` then.
     pub fn until(path: &Path, by: Option<Instant>) -> Result<Self, Failure> {
         let unchecked = |why: String| unchecked(path, &why);
         let asked = [
@@ -195,7 +190,7 @@ impl Linked {
             repository,
             own,
             made,
-            by,
+            deadline: by,
         })
     }
 
@@ -246,7 +241,7 @@ impl Linked {
         }
         // `git status` and `git worktree remove` both pass over a changed file carrying either
         // flag: `ls-files -v` tags assume-unchanged in lower case and skip-worktree `S`.
-        let tracked = git_bytes(&self.path, &["ls-files", "-v", "-z"], self.by);
+        let tracked = git_bytes(&self.path, &["ls-files", "-v", "-z"], self.deadline);
         let tracked = tracked.map_err(unchecked)?;
         let unwatched = tracked.split(|byte| *byte == 0).filter(|entry| {
             let (tag, file) = entry.split_at(entry.len().min(2));
@@ -344,7 +339,7 @@ impl Linked {
     }
 
     fn git(&self, args: &[&str]) -> Result<String, String> {
-        git(&self.path, args, self.by)
+        git(&self.path, args, self.deadline)
     }
 
     fn removal(&self, force: bool) -> Command {
@@ -378,8 +373,8 @@ impl Linked {
         Err(self.not_removed(said(ran.status, &ran.stderr).trim()))
     }
 
-    /// Git's unforced delete, waited for until the removal's deadline. Stopped partway, it would
-    /// leave part of the folder deleted, so one still running then is left to finish.
+    /// Stopped partway, Git would leave part of the folder deleted, so one still running at the
+    /// deadline is left to finish.
     pub fn remove_until(&self, by: Instant) -> Result<Removal, Failure> {
         let mut git = self.removal(false);
         git.stdin(Stdio::null())
@@ -411,7 +406,7 @@ impl Linked {
                     }
                     return Err(self.not_removed(said(status, &said_so_far).trim()));
                 }
-                Ok(None) if Instant::now() >= by => return Ok(Removal::Running(running)),
+                Ok(None) if Instant::now() >= by => return Ok(Removal::LeftRunning(running)),
                 Ok(None) => thread::sleep(Duration::from_millis(10)),
                 Err(error) => return Err(self.not_removed(&error.to_string())),
             }

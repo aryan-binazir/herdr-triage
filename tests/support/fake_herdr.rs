@@ -360,7 +360,6 @@ fn agent_api(
 }
 
 fn prompt(agents: &mut [Value], params: &Value) -> Value {
-    // Herdr types only to an agent it has taken in, a few seconds after it starts.
     let found = agents.iter_mut().find(|a| a["pane_id"] == params["target"]);
     if found.as_ref().is_some_and(|a| a["launch_pending"] == true) {
         return json!({"refused": "agent_not_ready"});

@@ -2173,8 +2173,6 @@ fn a_second_server_removing_the_same_worktree_meanwhile_is_refused_and_closes_no
     assert!(!tree.exists());
 }
 
-/// An agent Herdr has not taken in yet, a few seconds into its start: Herdr's `agent.prompt`
-/// refuses it, and only `agent.explain` reads its screen.
 fn just_started(explained_as: &str) -> Value {
     let mut starting = agent("w1:p1", "unknown", 0);
     starting["launch_pending"] = json!(true);
@@ -2184,7 +2182,6 @@ fn just_started(explained_as: &str) -> Value {
 
 #[test]
 fn a_message_to_an_agent_at_a_dialog_herdr_has_not_taken_in_yet_is_refused_as_blocked() {
-    // Herdr's own state for an agent it has taken in can lag its reading of the screen.
     for registered in [None, Some("idle"), Some("working")] {
         let mut at_dialog = just_started("blocked");
         if let Some(status) = registered {
@@ -2209,7 +2206,6 @@ fn a_message_to_an_agent_at_a_dialog_herdr_has_not_taken_in_yet_is_refused_as_bl
 
 #[test]
 fn a_message_to_an_agent_at_its_prompt_before_herdr_takes_it_in_is_typed_once_it_has() {
-    // Herdr can still say `blocked` for a dialog already answered until it takes the agent in.
     for said_before in ["unknown", "blocked"] {
         let mut answered = just_started("idle");
         answered["agent_status"] = json!(said_before);
@@ -2234,8 +2230,7 @@ fn a_message_to_an_agent_at_its_prompt_before_herdr_takes_it_in_is_typed_once_it
     }
 }
 
-/// Git whose `worktree remove` starts only once the file `go` exists, or after 90s.
-const SLOW_GIT: &str = r#"#!/bin/sh
+const GIT_REMOVING_ONCE_GO_EXISTS: &str = r#"#!/bin/sh
 if [ "$3" = worktree ] && [ "$4" = remove ]; then
     waited=0
     while [ ! -e "$(dirname "$0")/go" ] && [ "$waited" -lt 1800 ]; do
@@ -2254,7 +2249,7 @@ fn a_git_still_deleting_when_the_minute_runs_out_is_left_to_finish_and_said_so()
     let (repo, tree) = linked_worktree(&herdr);
     let slow = herdr.dir.path().join("slow-git");
     std::fs::create_dir(&slow).unwrap();
-    std::fs::write(slow.join("git"), SLOW_GIT).unwrap();
+    std::fs::write(slow.join("git"), GIT_REMOVING_ONCE_GO_EXISTS).unwrap();
     std::fs::set_permissions(slow.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
     let found = Command::new("sh").args(["-c", "command -v git"]).output();
     let real = String::from_utf8(found.unwrap().stdout).unwrap();

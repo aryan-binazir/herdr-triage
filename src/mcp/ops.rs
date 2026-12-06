@@ -29,7 +29,6 @@ const UNSURE_AFTER: Duration = Duration::from_secs(10);
 const ENDED_UNSEEN_AFTER: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(200);
 const TURN_START_MS: u64 = 10_000;
-/// Herdr takes a started agent in about 3s after it sees the agent's process.
 const TAKEN_IN_WITHIN: Duration = Duration::from_secs(10);
 pub(super) const WAIT_DEFAULT_MS: u64 = 30_000;
 pub(super) const WAIT_MAX_MS: u64 = 50_000;
@@ -118,7 +117,6 @@ pub struct Call<'a> {
     config: &'a Config,
     pub(super) caller: Option<Caller>,
     pub(super) before_worktree: Option<super::BeforeWorktree<'a>>,
-    /// When the server took the call up, before it reached Herdr.
     taken_up: Instant,
 }
 
@@ -1252,14 +1250,12 @@ fn prompt(
         QUICK.min(left).max(POLL)
     };
     let status = loop {
-        // The screen first and Herdr's state last, as near the typing as it can be. Until Herdr
-        // takes the agent in, a few seconds after it starts, only its reading of the screen
-        // shows a dialog, and its own `blocked` can outlast one already answered.
-        let dialog = at_dialog(call, pane, within());
+        let screen_shows_dialog = at_dialog(call, pane, within());
         let status = call.ask("agent.get", &json!({"target": pane}), within())?;
         let agent = &status["agent"];
         let pending = agent["launch_pending"] == true;
-        if dialog || (agent["agent_status"] == "blocked" && !pending) {
+        let taken_in_and_blocked = agent["agent_status"] == "blocked" && !pending;
+        if screen_shows_dialog || taken_in_and_blocked {
             return Err(Failure::new(
                 "agent_blocked",
                 "it is waiting on an approval or a question, so nothing was typed: herdr_read \
@@ -2184,7 +2180,6 @@ const REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
 struct Removing(fs::File, PathBuf);
 
 impl Removing {
-    /// Taken before the checkout is checked: one Git is still deleting fails that check.
     fn of(env: &Env, path: &Path) -> Result<Self, Failure> {
         let dir = env.state.join("removing");
         fs::create_dir_all(&dir)?;
@@ -2433,11 +2428,10 @@ fn remove_what_was_checked(
                     }
                     _ => kept,
                 })?;
-            if let Removal::Running(mut git) = deleting {
-                // Held until Git is done, so a call meanwhile is told one is in progress.
+            if let Removal::LeftRunning(mut git) = deleting {
                 thread::spawn(move || {
-                    let _removing = removing;
                     let _ = git.wait();
+                    drop(removing);
                 });
                 let left_open = seen.left_open.clone();
                 return Err(unfinished(&now).with("left_open", left_open));
@@ -2484,8 +2478,6 @@ fn remove_what_was_checked(
     }
 }
 
-/// Git still deleting at the deadline: not stopped, as it may have deleted part of the folder
-/// already, and whatever it does next is not seen here.
 fn unfinished(worktree: &Linked) -> Failure {
     Failure::new(
         "removal_unfinished",
@@ -2501,9 +2493,7 @@ fn unfinished(worktree: &Linked) -> Failure {
     )
 }
 
-/// An unforced removal's Herdr requests end by its deadline as a launch's do; past it, what
-/// stopped them is that deadline.
-fn timed_out(failure: Failure) -> Failure {
+fn as_removal_timeout(failure: Failure) -> Failure {
     if failure.code != out_of_time().code {
         return failure;
     }
@@ -2514,8 +2504,6 @@ fn timed_out(failure: Failure) -> Failure {
 
 fn remove_worktree_tool(call: &mut Call, arguments: Value) -> Done {
     let args: RemoveArgs = decode(arguments)?;
-    // The minute an unforced removal is given runs from when the server took the call up,
-    // through every Git check and Herdr request.
     let by = (!args.force).then(|| call.taken_up + REMOVE_TIMEOUT);
     call.herdr.deadline = by;
     let removing = Removing::of(call.env, Path::new(&args.path))?;
@@ -2531,7 +2519,7 @@ fn remove_worktree_tool(call: &mut Call, arguments: Value) -> Done {
     }
     let of = Repository::Containing(&args.path);
     let listed = call.herdr.worktrees(of, QUICK);
-    let listed = listed.map_err(|error| timed_out(call.late(error)))?;
+    let listed = listed.map_err(|error| as_removal_timeout(call.late(error)))?;
     let listed = listed?;
     let open = listed.open_by_workspace_id.into_iter();
     let Some((id, _)) = open
@@ -2556,7 +2544,7 @@ fn remove_worktree_tool(call: &mut Call, arguments: Value) -> Done {
         let mut closed = Vec::new();
         let done = remove_what_was_checked(call, &worktree, &id, &mut closed, (removing, by));
         return done.map_err(|failure| {
-            let mut failure = timed_out(failure);
+            let mut failure = as_removal_timeout(failure);
             if failure.detail.contains_key("reasons") {
                 failure = placed(failure);
             }
