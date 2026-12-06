@@ -102,7 +102,8 @@ the app:
   meanwhile is left running and the worktree kept (`worktree_in_use`); a busy agent, new
   files, a pane the app is parking, and a program an ended terminal started that is still
   running stop it there too, and a pane from another machine stops it before it ends any. What remains: an agent prompted in the instant before it is ended
-  is ended mid-turn, programs it started end with it, a terminal that opens in the folder
+  is ended mid-turn, programs it started that core ends with it go too, one that moves onto
+  the folder after the last look is left there, a terminal that opens in the folder
   after the server's last look and before Git deletes it is left on a folder that is gone,
   and a space with only a mod's pane keeps its worktree. [docs/mcp.md](mcp.md#herdr-app---app)
   has the detail.

@@ -2198,7 +2198,7 @@ fn wait_for_first(call: &Call, named: Vec<String>, until: Instant) -> Done {
 /// Takes core's word for a thread's state into its answer, and says whether its program ended.
 fn core_says(got: &Value, answer: &mut Value, state: &mut String) -> Result<bool, Failure> {
     let seen = known_state(got);
-    if seen.is_none() && !got["status"].is_null() {
+    if seen.is_none() && got.get("status").is_none_or(|status| !status.is_null()) {
         return Err(Failure::new(
             "herdr_unavailable",
             format!(
@@ -2281,7 +2281,7 @@ fn interrupt_tool(call: &Call, arguments: Value) -> Done {
     }
     let mut result = thread.describe();
     let core = &thread.got["status"];
-    if !core.is_null() && known_state(&thread.got).is_none() {
+    if known_state(&thread.got).is_none() && thread.got.get("status").is_none_or(|s| !s.is_null()) {
         return Err(Failure::new(
             "herdr_unavailable",
             format!("core answered `{core}` for the state of {id}, which is not one it gives"),
@@ -2987,7 +2987,11 @@ fn on_worktree(call: &Call, worktree: &Linked) -> Result<OnWorktree, Failure> {
 
 /// Ends one terminal a removal checked, once core says again, as near to ending it as a caller
 /// can ask, that it is at rest; `false` if it had already gone.
-fn end_checked(call: &Call, terminal: &str) -> Result<bool, Failure> {
+fn end_checked(
+    call: &Call,
+    terminal: &str,
+    in_time: &dyn Fn() -> Result<(), Failure>,
+) -> Result<bool, Failure> {
     let got = match call.hc_get_as_nobody(terminal) {
         Ok(got) => got,
         Err(gone) if gone.code == "not_found" => return Ok(false),
@@ -2999,14 +3003,16 @@ fn end_checked(call: &Call, terminal: &str) -> Result<bool, Failure> {
             format!("`hc get {terminal}` answered something else than that terminal"),
         ));
     }
-    // The app clears where a terminal is before it parks it, and drops its pane after.
+    // The app clears where a terminal is before it parks it, and core drops a cleared label.
     let place = |label: &str| got["labels"].get(label).and_then(Value::as_str);
-    if place("herdr.space") == Some("") || place("herdr.tab") == Some("") {
+    let placed = |label: &str| place(label).is_some_and(|at| !at.is_empty());
+    if !placed("herdr.space") || !placed("herdr.tab") {
         return Err(Failure::new(
             "worktree_in_use",
             format!(
-                "The app is parking `{terminal}` out of its pane, so it was not ended and the \
-                 worktree was kept: call again once it is done."
+                "Core does not say which space and tab `{terminal}` is in, as while the app \
+                 parks it out of its pane, so it was not ended and the worktree was kept: call \
+                 again once the app is done, or pass `force`."
             ),
         ));
     }
@@ -3029,6 +3035,7 @@ fn end_checked(call: &Call, terminal: &str) -> Result<bool, Failure> {
     if let Some(refusal) = checkout::refusal(busy) {
         return Err(refusal);
     }
+    in_time()?;
     let unconfirmed = |failure: Failure| failure.with("end_unconfirmed", terminal);
     let killed = match call.hc_as_nobody(&["kill", terminal, "--json"]) {
         Err(gone) if gone.code == "not_found" => return Ok(false),
@@ -3073,45 +3080,65 @@ fn until_dropped(call: &Call, ended: &[String]) -> Result<(), Failure> {
 
 const REMOVAL_TIME: Duration = Duration::from_mins(1);
 
+/// Every terminal core lists as started, at any depth, by one of `roots`.
+fn descendants(core: &[Value], roots: &[String]) -> Vec<String> {
+    let mut found: Vec<String> = roots.to_vec();
+    let mut next = 0;
+    while next < found.len() {
+        let parent = found[next].clone();
+        next += 1;
+        for got in core {
+            let Some(address) = got["address"].as_str() else {
+                continue;
+            };
+            if got["parent"] == parent.as_str() && !found.iter().any(|f| f == address) {
+                found.push(address.to_owned());
+            }
+        }
+    }
+    found.split_off(roots.len())
+}
+
+/// A terminal started by one this removal ended, now or when it was last seen, that core still
+/// lists running on the worktree or does not place.
+fn left_running(
+    core: &[Value],
+    worktree: &Linked,
+    ended: &[String],
+    seen: &[String],
+) -> Option<String> {
+    let roots: Vec<String> = ended.iter().chain(seen).cloned().collect();
+    let under = descendants(core, &roots);
+    let mut watched = seen.iter().chain(&under);
+    let running = |address: &String| {
+        let got = core.iter().find(|got| got["address"] == address.as_str())?;
+        let there = got["state"] != "finished" && runs_in(worktree, address, &[got]) != Some(false);
+        there.then(|| address.clone())
+    };
+    watched.find_map(running)
+}
+
 /// Waits for core to end what the terminals this removal ended had started, as it does in its
 /// own time unless one was started to outlive them; one left running in the worktree, or
 /// that core does not place, keeps it.
-fn until_ended_with(call: &Call, worktree: &Linked, ended: &[String]) -> Result<(), Failure> {
-    let by = Instant::now() + call.app.patience;
+fn until_ended_with(
+    call: &Call,
+    worktree: &Linked,
+    (ended, seen): (&[String], &[String]),
+    patience: Duration,
+) -> Done {
+    let by = Instant::now() + patience;
     loop {
         let core = call.core_terminals()?;
-        let mut gone: Vec<&str> = ended.iter().map(String::as_str).collect();
-        let mut outlived: Vec<&Value> = Vec::new();
-        let mut found = 0;
-        while found < gone.len() {
-            let parent = gone[found];
-            found += 1;
-            for got in &core {
-                let Some(address) = got["address"].as_str() else {
-                    continue;
-                };
-                if got["parent"] == parent && !gone.contains(&address) {
-                    gone.push(address);
-                    if got["state"] != "finished" {
-                        outlived.push(got);
-                    }
-                }
-            }
-        }
-        let there = |got: &&Value| {
-            let address = got["address"].as_str().unwrap_or_default();
-            runs_in(worktree, address, &[got]) != Some(false)
-        };
-        let Some(left) = outlived.into_iter().find(there) else {
-            return Ok(());
+        let Some(left) = left_running(&core, worktree, ended, seen) else {
+            return Ok(Value::Null);
         };
         if Instant::now() >= by {
             return Err(Failure::new(
                 "worktree_in_use",
                 format!(
-                    "`{}`, started by a terminal this removal ended, is still running on the \
-                     worktree, so it was kept: end it, or pass `force`.",
-                    left["address"].as_str().unwrap_or_default()
+                    "`{left}`, started by a terminal this removal ended, is still running on the \
+                     worktree, so it was kept: end it, or pass `force`."
                 ),
             ));
         }
@@ -3178,6 +3205,8 @@ fn end_what_was_checked(call: &Call, worktree: &Linked, ended: &mut Vec<String>)
     };
     let mut first: Option<OnWorktree> = None;
     let mut clear_before = false;
+    // Every terminal seen started under one it was about to end.
+    let mut watched: Vec<String> = Vec::new();
     loop {
         in_time()?;
         let seen = on_worktree(call, worktree)?;
@@ -3210,14 +3239,23 @@ fn end_what_was_checked(call: &Call, worktree: &Linked, ended: &mut Vec<String>)
                 ),
             ));
         }
+        if !ended.is_empty() {
+            until_ended_with(call, &now, (ended, &watched), Duration::ZERO)?;
+        }
         if let Some(next) = seen.panes.first() {
             clear_before = false;
-            in_time()?;
-            if end_checked(call, next)? {
-                ended.push(next.clone());
+            let next = std::slice::from_ref(next);
+            // Core leaves out an ended terminal, so what it had started is known from before.
+            for under in descendants(&call.core_terminals()?, next) {
+                if !watched.contains(&under) {
+                    watched.push(under);
+                }
             }
-            until_dropped(call, std::slice::from_ref(next))?;
-            until_ended_with(call, &now, ended)?;
+            if end_checked(call, &next[0], &in_time)? {
+                ended.push(next[0].clone());
+            }
+            until_dropped(call, next)?;
+            until_ended_with(call, &now, (ended, &watched), call.app.patience)?;
             continue;
         }
         if let Some(open) = seen.closes.first() {
@@ -3655,8 +3693,9 @@ done
 
         /// Core says the terminal's shell and the program in it are both in `folder`.
         fn core_has_at(&self, terminal: &str, state: &str, folder: &Path) {
+            let labels = self.started_where(terminal, &json!({}));
             let got = json!({"address": terminal, "cwd": folder, "foreground": {"cwd": folder},
-                "labels": {}, "state": "live", "status": {"app": "pi", "state": state},
+                "labels": labels, "state": "live", "status": {"app": "pi", "state": state},
                 "status_ms": STATUS_MS, "turn": 2});
             self.says(&format!("hc get {terminal}"), &got);
         }
@@ -4581,6 +4620,19 @@ done
         );
         let pressed = |ran: &String| ran.starts_with("hc interrupt");
         assert!(!rig.ran().iter().any(pressed), "{error}");
+
+        let unsaid = json!({"address": "t1", "labels": {}, "state": "live"});
+        rig.says("hc get t1", &unsaid);
+        rig.ran();
+        let error = rig.failure("herdr_interrupt", json!({"thread": "t1"}));
+        assert_eq!(
+            error["code"], "herdr_unavailable",
+            "no state at all: {error}"
+        );
+        assert!(
+            !rig.ran().iter().any(|ran| ran.starts_with("hc interrupt")),
+            "{error}"
+        );
     }
 
     #[test]
@@ -7914,7 +7966,8 @@ done
         let unsaid = rig();
         let (_, fix) = two_spaces_on_a_worktree(&unsaid);
         unsaid.ends(&["t2", "t4"]);
-        unsaid.says("hc get t4", &json!({"address": "t4", "labels": {}}));
+        let placed = unsaid.started_where("t4", &json!({}));
+        unsaid.says("hc get t4", &json!({"address": "t4", "labels": placed}));
         let kept = unsaid.failure("herdr_remove_worktree", json!({"path": fix}));
         assert_eq!(kept["code"], "herdr_unavailable", "no state: {kept}");
         assert_eq!(kept["ended_terminals"], json!(["t2"]));
@@ -7924,17 +7977,23 @@ done
 
     #[test]
     fn a_removal_ends_nothing_the_app_is_parking_or_shows_from_another_machine() {
-        let rig = rig();
-        let (_, fix) = two_spaces_on_a_worktree(&rig);
-        rig.ends(&["t2", "t4"]);
-        let parked = json!({"address": "t2", "cwd": fix, "foreground": {"cwd": fix},
-            "labels": {"herdr.space": "", "herdr.tab": ""}, "state": "live",
-            "status": {"app": "pi", "state": "idle"}, "turn": 2});
-        rig.says("hc get t2", &parked);
-        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
-        assert_eq!(kept["code"], "worktree_in_use", "being parked: {kept}");
-        assert!(ended(&rig).is_empty());
-        assert!(fix.is_dir());
+        // The app writes the labels empty and core drops a label written empty.
+        for labels in [json!({}), json!({"herdr.space": "", "herdr.tab": ""})] {
+            let rig = rig();
+            let (_, fix) = two_spaces_on_a_worktree(&rig);
+            rig.ends(&["t2", "t4"]);
+            let parked = json!({"address": "t2", "cwd": fix, "foreground": {"cwd": fix},
+                "labels": labels, "state": "live",
+                "status": {"app": "pi", "state": "idle"}, "turn": 2});
+            rig.says("hc get t2", &parked);
+            let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+            assert_eq!(
+                kept["code"], "worktree_in_use",
+                "being parked, {labels}: {kept}"
+            );
+            assert!(ended(&rig).is_empty());
+            assert!(fix.is_dir());
+        }
 
         let rig = self::rig();
         let (_, fix) = two_spaces_on_a_worktree(&rig);
@@ -7992,6 +8051,72 @@ done
                 assert_eq!(removed["removed"], true, "a child core ended with it");
             }
         }
+    }
+
+    /// Core's listing with `changed` applied to its terminals, kept in `name` for a hook to serve.
+    fn core_then(rig: &Rig, name: &str, changed: &dyn Fn(&mut Vec<Value>)) {
+        let core = fs::read_to_string(rig.at("hc.--json")).unwrap();
+        let mut core: Value = serde_json::from_str(&core).unwrap();
+        changed(core["terminals"].as_array_mut().unwrap());
+        fs::write(rig.at(name), core.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_removal_keeps_track_of_what_an_ended_terminal_started_through_every_later_look() {
+        let mut rig = rig();
+        rig.patience = Duration::from_millis(300);
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        rig.ends(&["t2", "t4"]);
+        let under = |address: &str, parent: &str, folder: &Path| {
+            json!({"address": address, "parent": parent, "cwd": folder,
+                "foreground": {"cwd": folder}, "labels": {}, "state": "live",
+                "status": {"app": "pi", "state": "idle"}, "turn": 2})
+        };
+        // Core leaves out a terminal once it has ended, so a grandchild is known from before.
+        core_then(&rig, "hc.--json", &|terminals| {
+            terminals.push(under("t6", "t2", &fix));
+            terminals.push(under("t7", "t6", &fix));
+        });
+        core_then(&rig, "core-after-t2", &|terminals| {
+            terminals.retain(|got| got["address"] != "t2" && got["address"] != "t6");
+        });
+        let run = "cp \"$dir/core-after-t2\" \"$dir/hc.--json\"\n";
+        fs::write(rig.at("hc.kill.t2.then-run"), run).unwrap();
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(
+            kept["code"], "worktree_in_use",
+            "a grandchild left running: {kept}"
+        );
+        assert!(kept["message"].as_str().unwrap().contains("`t7`"), "{kept}");
+        assert!(fix.is_dir());
+
+        // A child elsewhere when the app dropped the last pane, there by the next look.
+        let mut rig = self::rig();
+        rig.patience = Duration::from_millis(300);
+        let (_, fix) = two_spaces_on_a_worktree(&rig);
+        rig.ends(&["t2", "t4"]);
+        core_then(&rig, "core-after-t2", &|terminals| {
+            terminals.push(under("t6", "t2", &acme));
+        });
+        core_then(&rig, "core-moved", &|terminals| {
+            terminals.push(under("t6", "t2", &fix));
+        });
+        let run = "cp \"$dir/core-after-t2\" \"$dir/hc.--json\"\n";
+        fs::write(rig.at("hc.kill.t2.then-run"), run).unwrap();
+        // The first list after the last end is the app dropping its pane; the next is a look.
+        let moves = "n=$(($(cat \"$dir/lists\") + 1)); echo $n > \"$dir/lists\"\n\
+                     [ $n -ge 2 ] && cp \"$dir/core-moved\" \"$dir/hc.--json\"\n";
+        fs::write(rig.at("moves"), moves).unwrap();
+        let run = "echo 0 > \"$dir/lists\"; cp \"$dir/moves\" \"$dir/herdr-app.ls.then-run\"\n";
+        fs::write(rig.at("hc.kill.t4.then-run"), run).unwrap();
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(
+            kept["code"], "worktree_in_use",
+            "a child that came back: {kept}"
+        );
+        assert!(kept["message"].as_str().unwrap().contains("`t6`"), "{kept}");
+        assert_eq!(kept["ended_terminals"], json!(["t2", "t4"]));
+        assert!(fix.is_dir());
     }
 
     #[test]
