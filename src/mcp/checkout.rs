@@ -62,13 +62,16 @@ fn git_command(dir: &Path, args: &[&str]) -> Command {
     let mut git = Command::new("git");
     // Git's refusals are told apart by their wording.
     git.arg("-C").arg(dir).args(args).env("LC_ALL", "C");
-    // A check stopped at a deadline leaves no `index.lock` behind.
-    git.env("GIT_OPTIONAL_LOCKS", "0");
     git
 }
 
 fn git_bytes(dir: &Path, args: &[&str], by: Option<Instant>) -> Result<Vec<u8>, String> {
-    let ran = output(git_command(dir, args), patience(by)).map_err(|error| match error.kind() {
+    let mut git = git_command(dir, args);
+    if by.is_some() {
+        // A check stopped at a deadline leaves no `index.lock` behind.
+        git.env("GIT_OPTIONAL_LOCKS", "0");
+    }
+    let ran = output(git, patience(by)).map_err(|error| match error.kind() {
         io::ErrorKind::TimedOut if by.is_some() => RAN_OUT.to_owned(),
         _ => error.to_string(),
     })?;
@@ -111,6 +114,9 @@ fn checkouts_inside(top: &Path, by: Option<Instant>) -> Result<Vec<String>, Stri
     let mut folders = vec![top.to_owned()];
     let late = || by.is_some_and(|by| Instant::now() >= by);
     while let Some(folder) = folders.pop() {
+        if late() {
+            return Err(RAN_OUT.to_owned());
+        }
         let unread = |error: io::Error| error.to_string();
         for entry in fs::read_dir(&folder).map_err(unread)? {
             if late() {
@@ -385,20 +391,25 @@ impl Linked {
         let mut stderr = running.stderr.take();
         let (tell, heard) = mpsc::channel();
         thread::spawn(move || {
-            let mut said = Vec::new();
-            if let Some(stderr) = &mut stderr {
-                let _ = stderr.read_to_end(&mut said);
+            let mut chunk = [0; 4096];
+            while let Some(Ok(read @ 1..)) = stderr.as_mut().map(|stderr| stderr.read(&mut chunk)) {
+                if tell.send(chunk[..read].to_vec()).is_err() {
+                    break;
+                }
             }
-            let _ = tell.send(said);
         });
         loop {
             match running.try_wait() {
                 Ok(Some(status)) if status.success() => return Ok(Removal::Done),
                 Ok(Some(status)) => {
-                    // Something Git started can hold its stderr open after it exits.
-                    let left = by.saturating_duration_since(Instant::now());
-                    let heard = heard.recv_timeout(left).unwrap_or_default();
-                    return Err(self.not_removed(said(status, &heard).trim()));
+                    // Something Git started can hold its stderr open after it exits: what it
+                    // said by the deadline is what is told.
+                    let mut said_so_far = Vec::new();
+                    let left = || by.saturating_duration_since(Instant::now());
+                    while let Ok(chunk) = heard.recv_timeout(left()) {
+                        said_so_far.extend(chunk);
+                    }
+                    return Err(self.not_removed(said(status, &said_so_far).trim()));
                 }
                 Ok(None) if Instant::now() >= by => return Ok(Removal::Running(running)),
                 Ok(None) => thread::sleep(Duration::from_millis(10)),

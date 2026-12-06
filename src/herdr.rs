@@ -299,6 +299,16 @@ impl Herdr {
         let mut reader = BufReader::new(stream);
         let mut line = Vec::new();
         loop {
+            // Each read is given what is left of the one allowance, not the whole of it again.
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(unanswered(io::ErrorKind::TimedOut.into()));
+            }
+            let patience = match &stop {
+                Some(_) => left.min(STOP_CHECK),
+                None => left,
+            };
+            reader.get_ref().set_read_timeout(Some(patience))?;
             match reader.read_until(b'\n', &mut line) {
                 Ok(0) => {
                     return Err(io::Error::new(

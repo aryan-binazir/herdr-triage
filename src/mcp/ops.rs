@@ -118,6 +118,8 @@ pub struct Call<'a> {
     config: &'a Config,
     pub(super) caller: Option<Caller>,
     pub(super) before_worktree: Option<super::BeforeWorktree<'a>>,
+    /// When the server took the call up, before it reached Herdr.
+    taken_up: Instant,
 }
 
 #[derive(Clone)]
@@ -128,7 +130,8 @@ pub(super) struct Caller {
 
 impl<'a> Call<'a> {
     pub fn open(env: &'a Env, client: &'a str, config: &'a Config) -> Result<Self, Failure> {
-        Self::opened(env, client, config, Herdr::at(&env.socket))
+        let taken_up = Instant::now();
+        Self::opened(env, client, config, (Herdr::at(&env.socket), taken_up))
     }
 
     /// For a wait: reaching Herdr, what it asks Herdr itself and its waiting are given up on
@@ -140,18 +143,19 @@ impl<'a> Call<'a> {
         config: &'a Config,
         stop: &Arc<AtomicBool>,
     ) -> Result<Self, Failure> {
+        let taken_up = Instant::now();
         let herdr = Herdr::at_unless(&env.socket, stop);
         if stop.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        Self::opened(env, client, config, herdr)
+        Self::opened(env, client, config, (herdr, taken_up))
     }
 
     fn opened(
         env: &'a Env,
         client: &'a str,
         config: &'a Config,
-        herdr: io::Result<Herdr>,
+        (herdr, taken_up): (io::Result<Herdr>, Instant),
     ) -> Result<Self, Failure> {
         let herdr = herdr.map_err(|error| {
             let at = env.socket.display();
@@ -168,6 +172,7 @@ impl<'a> Call<'a> {
             session: (env.session)()?.for_tool_caller(env.caller_pane.clone()),
             caller: None,
             before_worktree: None,
+            taken_up,
         })
     }
 
@@ -1241,14 +1246,17 @@ fn prompt(
     let another_senders_turn = QUICK + Duration::from_millis(TURN_START_MS) + MARGIN;
     let until = deadline.min(Instant::now() + another_senders_turn);
     let _typing = Typing::at(call.env, pane, until)?;
-    let taken_in_by = Instant::now() + TAKEN_IN_WITHIN;
-    let mut within = QUICK;
+    let taken_in_by = (Instant::now() + TAKEN_IN_WITHIN).min(deadline);
+    let within = || {
+        let left = taken_in_by.saturating_duration_since(Instant::now());
+        QUICK.min(left).max(POLL)
+    };
     let status = loop {
         // The screen first and Herdr's state last, as near the typing as it can be. Until Herdr
         // takes the agent in, a few seconds after it starts, only its reading of the screen
         // shows a dialog, and its own `blocked` can outlast one already answered.
-        let dialog = at_dialog(call, pane, within);
-        let status = call.ask("agent.get", &json!({"target": pane}), within)?;
+        let dialog = at_dialog(call, pane, within());
+        let status = call.ask("agent.get", &json!({"target": pane}), within())?;
         let agent = &status["agent"];
         let pending = agent["launch_pending"] == true;
         if dialog || (agent["agent_status"] == "blocked" && !pending) {
@@ -1264,14 +1272,11 @@ fn prompt(
                 "it is in the middle of a turn: herdr_wait for it to end, then send.",
             ));
         }
-        let left = taken_in_by
-            .min(deadline)
-            .saturating_duration_since(Instant::now());
+        let left = taken_in_by.saturating_duration_since(Instant::now());
         if !pending || left < POLL {
             break status;
         }
         thread::sleep(POLL);
-        within = QUICK.min(left.saturating_sub(POLL).max(POLL));
     };
     let before = &status["agent"];
     let seq_before = before["state_change_seq"].as_u64();
@@ -2176,7 +2181,7 @@ const REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// One removal of a checkout at a time, across the servers keeping state here: a second would close
 /// panes beside the first and then find the folder gone.
-struct Removing(fs::File);
+struct Removing(fs::File, PathBuf);
 
 impl Removing {
     /// Taken before the checkout is checked: one Git is still deleting fails that check.
@@ -2191,7 +2196,7 @@ impl Removing {
             .write(true)
             .open(dir.join(format!("{:016x}.lock", crate::store::fnv1a(at))))?;
         match lock.try_lock() {
-            Ok(()) => Ok(Self(lock)),
+            Ok(()) => Ok(Self(lock, path)),
             Err(fs::TryLockError::Error(error)) => Err(error.into()),
             Err(fs::TryLockError::WouldBlock) => Err(Failure::new(
                 "worktree_operation_in_progress",
@@ -2509,12 +2514,21 @@ fn timed_out(failure: Failure) -> Failure {
 
 fn remove_worktree_tool(call: &mut Call, arguments: Value) -> Done {
     let args: RemoveArgs = decode(arguments)?;
-    // The minute an unforced removal is given runs from here, through every Git check and
-    // Herdr request.
-    let by = (!args.force).then(|| Instant::now() + REMOVE_TIMEOUT);
+    // The minute an unforced removal is given runs from when the server took the call up,
+    // through every Git check and Herdr request.
+    let by = (!args.force).then(|| call.taken_up + REMOVE_TIMEOUT);
     call.herdr.deadline = by;
     let removing = Removing::of(call.env, Path::new(&args.path))?;
     let worktree = Linked::until(Path::new(&args.path), by)?;
+    if worktree.path != removing.1 {
+        return Err(Failure::new(
+            "worktree_changed",
+            format!(
+                "{} led to another folder while the removal began, so it was left alone.",
+                args.path
+            ),
+        ));
+    }
     let of = Repository::Containing(&args.path);
     let listed = call.herdr.worktrees(of, QUICK);
     let listed = listed.map_err(|error| timed_out(call.late(error)))?;
