@@ -329,7 +329,7 @@ impl Server {
             Run::App(run) => run(&app::Call::open(env, who, &config)?, arguments),
             Run::AppWait(run) => flight.unless_stopped(
                 app::Call::open(env, who, &config)
-                    .and_then(|call| run(&call.stopped_by(&flight.stop), arguments)),
+                    .and_then(|call| run(&mut call.stopped_by(&flight.stop), arguments)),
             ),
             Run::Launch(run) => {
                 let caller = OnceCell::new();

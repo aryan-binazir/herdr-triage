@@ -377,7 +377,7 @@ pub enum Run {
     Wait(fn(&mut Call, Value) -> Done),
     Launch(fn(&mut Call, &LaunchArgs, Duration) -> Done),
     App(fn(&app::Call, Value) -> Done),
-    AppWait(fn(&app::Call, Value) -> Done),
+    AppWait(fn(&mut app::Call, Value) -> Done),
     AppLaunch(fn(&mut app::Call, &LaunchArgs, Duration) -> Done),
 }
 
@@ -967,7 +967,7 @@ enum Up {
     Unsure,
 }
 
-const UNSURE_NEXT: &str = "Herdr calls the agent ready, but its screen did not settle into a prompt, so nothing was \
+pub(super) const UNSURE_NEXT: &str = "Herdr calls the agent ready, but its screen did not settle into a prompt, so nothing was \
      typed: herdr_read shows it. At its prompt, herdr_send gives it work; at a dialog, tell the \
      user.";
 

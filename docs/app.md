@@ -87,7 +87,14 @@ the app:
 - **A blocked agent is not left put away**, in whatever way its tab got there, unless you
   snoozed it as it stood; that one comes back when it asks again. Over MCP, `herdr_retire`'s
   `settle` is refused in the same way, and `herdr_organize`'s `snooze` of an agent beside a
-  blocked one is written but leaves the tab out until nothing holds it there.
+  blocked one is written but leaves the tab out until nothing holds it there. The server
+  takes core's word for the neighbour (`hc --json`), not the app's list, which can still show
+  it at rest.
+- **An agent whose command exits at once** is told apart by the plugin's MCP server within a
+  few seconds (`agent_start_failed`). The app runs an agent in your shell, which stays open
+  after it, and core does not say which process is the shell, so over MCP that launch fails
+  only when the agent has not come up in 40 seconds (`launch_failed`, with what the terminal
+  shows).
 - **The list keeps it true.** Waking a snooze on time, putting a finished snoozed agent away
   again and reading an unread you came back to are the mod's doing,
   every five seconds while a layout with the list is open. Whenever the MCP server lists
