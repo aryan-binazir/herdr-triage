@@ -740,7 +740,7 @@ pub fn pin_icon() -> String {
         .unwrap_or_else(|| DEFAULT_PIN_ICON.to_owned())
 }
 
-fn shell_command(argv: &[String]) -> String {
+pub fn shell_command(argv: &[String]) -> String {
     let quote = |arg: &String| {
         if !arg.is_empty()
             && arg

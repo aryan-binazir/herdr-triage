@@ -294,16 +294,27 @@ missing that you turned the server off.
   is refused rather than guessed. A path into a local Git checkout with no workspace open works
   too: Herdr opens a workspace for the checkout alongside the new worktree's. Other tools take
   only projects already open.
-- **A launch waits for the agent to come up**, usually a few seconds and at most 40. If its
-  command exits instead, for example on a flag it does not know, the error carries what the pane
-  printed.
+- **A launch waits for the agent to come up**, usually a few seconds and at most 40. Herdr can
+  call an agent ready before it has drawn anything, on a busy machine above all, so the launch
+  also waits until the agent has drawn its screen and left it alone for two seconds . An
+  agent Herdr has called ready for ten seconds whose screen never settled that way is reported as
+  launched with the message unsent (`ready: true, sent: false`), and `next` says to read its
+  screen before sending. If its
+  command exits instead, for example on a flag it does not know, the launch fails with
+  `agent_start_failed` within a few seconds and the error carries what the pane printed.
 - **Git's own checks on a repository still apply**: one Git refuses, such as a checkout owned by
   another user, is not launched into. Herdr's refusal is passed on, and the server never asks Herdr
   to trust a repository for you.
 - **An agent that stops at a dialog of its own** before taking input, such as trusting a new
-  directory, is reported as launched but not ready, and the message is not sent. The server never
-  answers an agent that is blocked on an approval or a question, and tells the calling agent to
-  ask you.
+  directory, is reported as launched but not ready (`ready: false, sent: false`), and the message
+  is not sent, also when the dialog comes up only as the message is about to be typed. The server
+  never answers an agent that is blocked on an approval or a question, and tells the calling
+  agent to read the screen and ask you; `herdr_send` gives the agent its message once you have
+  answered. Claude Code's and Codex's trust dialogs are caught this way. A dialog Herdr does not
+  recognize as one looks like a prompt to the server too.
+- **A send Herdr saw no turn start for** fails with `agent_prompt_stalled`, though the message
+  was typed and the agent may have taken it: Herdr can miss a short turn. The error says to read
+  the thread before sending again.
 - **A launch that fails partway** leaves what it opened (the worktree, the workspace) in place and
   names it in the error, branch, path and pane included (only the branch, when Herdr's answer to
   the worktree request never came); nothing is deleted for you, and `herdr_remove_worktree`
@@ -449,7 +460,9 @@ missing that you turned the server off.
   doing is dropped; the agent and its conversation stay. An agent that is not mid-turn is pressed
   nothing. On a blocked Claude Code, Codex or Pi the key dismisses the approval or question
   rather than answering it, which declines it, and the tools tell agents to do that only when
-  you ask. OpenCode and Antigravity document no key that is sure to dismiss theirs, so a blocked
+  you ask. Declining a dialog an agent shows at startup can end the agent, as it does for Claude
+  Code's trust dialog: when the terminal server sees the agent leave within two seconds, its
+  answer says the thread is gone instead of pointing at `herdr_send`. OpenCode and Antigravity document no key that is sure to dismiss theirs, so a blocked
   one is left alone, as is any agent with no documented stop key. The thread the caller runs in
   is refused. If you rebound the key in an agent, this presses the default.
 - A retried launch with the same `request_id` returns the first launch instead of starting a
@@ -492,7 +505,8 @@ and a client outside the app's terminals owns its threads across restarts only w
   from `worktree.base`, or with neither from where the repository's own checkout is, whichever
   of its checkouts the app has open. It then waits up to 40 seconds for the
   agent to come up and types the first message, as `herdr_send` would. An agent that comes up
-  at a dialog is not sent it (`ready: false`), nor is one still in a turn of its own after
+  at a dialog, or that core finds at one as the message is typed, is not sent it
+  (`ready: false`), nor is one still in a turn of its own after
   those 40 seconds (`ready: true, sent: false`); one that never comes up fails the launch
   with what its terminal shows, and the worktree stays. A launch takes at most four minutes, as
   in the terminal: past that it fails with `launch_timeout`, naming the worktree, branch and
