@@ -12,15 +12,14 @@ use serde_json::{Value, json};
 
 use super::Env;
 use super::checkout::{self, Linked, Removal};
-use super::config::{Config, HARNESSES};
+use super::config::Config;
 use super::ops::{
-    Awaited, Done, Failure, GONE, KEY_GAP, LIST_DEFAULT, LaunchArgs, NEVER_STOPPED, NOT_MID_TURN,
-    ReadArgs, RemoveArgs, Run, SENT, Tool, UNSURE_NEXT, WAIT_DEFAULT_MS, WAIT_MAX_MS, WaitArgs,
-    after_interrupt, after_launch, after_wait, busy_agent, cancelled, capabilities, checked_now,
-    decode, for_its_action, in_use, interrupt_keys, moved_to_retire, one_line, out_of_time,
-    own_thread, own_worktree, read_properties, remove_worktree_properties, removed, rfc3339,
-    selection_json, slug, snooze_until, stopped_thread, suffix, transcript_read, typeable,
-    wait_thread, wait_threads, waited_for_several,
+    Awaited, Backend, Done, Failure, GONE, KEY_GAP, LIST_DEFAULT, LaunchArgs, NEVER_STOPPED,
+    NOT_MID_TURN, ReadArgs, RemoveArgs, Run, SENT, Tool, UNSURE_NEXT, WaitArgs, after_interrupt,
+    after_launch, after_wait, busy_agent, cancelled, capabilities, checked_now, decode,
+    for_its_action, in_use, interrupt_keys, moved_to_retire, one_line, out_of_time, own_thread,
+    own_worktree, removed, rfc3339, selection_json, slug, snooze_until, stopped_thread, suffix,
+    tools_of, transcript_read, typeable, waited_for_several,
 };
 use crate::herdr::compact_screen;
 use crate::transcript::{self, Roots, Unavailable};
@@ -1097,158 +1096,55 @@ fn find_project<'l>(
 }
 
 pub fn tools() -> Vec<Tool> {
-    let mut tools = starting_tools();
-    tools.extend(thread_tools());
-    tools.extend(triage_tools());
-    tools
-}
-
-fn starting_tools() -> Vec<Tool> {
-    vec![
-        Tool {
-            name: "herdr_projects",
-            title: "List Herdr projects",
-            description: "The projects open in the Herdr app: one per repository, with its spaces (listed as `workspaces`) and what a launch there starts by default.",
-            properties: json!({}),
-            required: &[],
-            read_only: true,
-            destructive: false,
-            idempotent: false,
-            run: Run::App(projects_tool),
-        },
-        Tool {
-            name: "herdr_capabilities",
-            title: "Show launch settings",
-            description: "The harnesses herdr_launch can start, each one's default model and effort, per-project overrides, and the file the user sets them in.",
-            properties: json!({}),
-            required: &[],
-            read_only: true,
-            destructive: false,
-            idempotent: false,
-            run: Run::App(capabilities_tool),
-        },
-        Tool {
-            name: "herdr_launch",
-            title: "Launch an agent",
-            description: "Start a new agent thread in a new Git worktree of a project open in the Herdr app, or of a local Git checkout given by its path, in a space of its own, and give it its first message. Leave out harness, model and effort to use the user's defaults. Returns its `thread` id. Next: herdr_wait, then herdr_read.",
-            properties: json!({
-                "title": {"type": "string", "description": "A short name for the work. Names the branch unless `branch` is given."},
-                "project": {"type": "string", "description": "A project name from herdr_projects, a space id, the name of a space on the repository's own checkout, or an absolute path inside the repository. Left out: the project you are running in, when you run inside the Herdr app."},
-                "message": {"type": "string", "description": "The agent's first prompt. Left out, it starts idle."},
-                "harness": {"type": "string", "enum": HARNESSES},
-                "model": {"type": "string", "description": "A model name the harness accepts."},
-                "effort": {"type": "string", "description": "The harness's reasoning effort, such as low, medium or high."},
-                "branch": {"type": "string", "description": "The new worktree's branch. An existing one is checked out as it is, ignoring `base`."},
-                "base": {"type": "string", "description": "The ref the new branch starts from, such as origin/main."},
-                "label": {"type": "string", "description": "The new space's name in the app. Left out: the branch's name, without the random suffix of one named after the title."},
-                "request_id": {"type": "string", "description": "Any unique string. Repeat it, with the same arguments, when retrying a launch whose answer you did not get, so it is not started twice. A launch that got as far as its worktree is remembered for a day, across restarts of this server; repeated with other arguments it is refused."},
-            }),
-            required: &["title"],
-            read_only: false,
-            destructive: false,
-            idempotent: false,
-            run: Run::AppLaunch(launch_tool),
-        },
-    ]
-}
-
-fn thread_tools() -> Vec<Tool> {
-    let thread = json!({"type": "string", "description": "A thread id from herdr_threads or herdr_launch: its agent's terminal, such as t7."});
-    vec![
-        Tool {
-            name: "herdr_send",
-            title: "Message an agent",
-            description: "Send a message to a thread's agent, as if typed at its prompt. Any thread can be reached; prefer ones marked `mine`. Refused with `agent_working` mid-turn (herdr_wait first, or herdr_interrupt to stop the turn), and with `agent_blocked` while the agent waits on an approval or a question. Next: herdr_wait.",
-            properties: json!({"thread": thread, "message": {"type": "string"}}),
-            required: &["thread", "message"],
-            read_only: false,
-            destructive: false,
-            idempotent: false,
-            run: Run::App(send_tool),
-        },
-        Tool {
-            name: "herdr_read",
-            title: "Read an agent's screen or transcript",
-            description: "The most recent text on a thread's terminal, newest last, with the thread's state. It is the screen, not a transcript: ask for more `lines` to see further back. To get what the agent said without the terminal around it, pass `source: \"transcript\"`: the user's and the agent's recent messages, newest last, without tool calls, for Claude Code and for Codex run with `--no-daemon` on this machine. Approval and question dialogs and an agent that failed to start show only on the screen. `transcript_unavailable` means read the screen.",
-            properties: read_properties(&thread),
-            required: &["thread"],
-            read_only: true,
-            destructive: false,
-            idempotent: false,
-            run: Run::App(read_tool),
-        },
-        Tool {
-            name: "herdr_wait",
-            title: "Wait for an agent",
-            description: "Wait until a thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn. Takes exactly one of `thread` and `threads`. Pass `threads` to wait on several: it returns when the first stops, with every one at rest by then under `stopped`, each as a wait on it alone answers (one no longer listed says so in its `next`), and the ids still going under `working`.",
-            properties: json!({
-                "thread": wait_thread(&thread),
-                "threads": wait_threads(),
-                "timeout_ms": {"type": "integer", "minimum": 0, "description": format!("Default {WAIT_DEFAULT_MS}; kept between 1 and {WAIT_MAX_MS}. The app then has up to two seconds more to say where the thread is.")},
-            }),
-            required: &[],
-            read_only: true,
-            destructive: false,
-            idempotent: false,
-            run: Run::AppWait(wait_tool),
-        },
-        Tool {
-            name: "herdr_interrupt",
-            title: "Stop an agent's turn",
-            description: "Stop a thread's agent in the middle of its turn, as the user would from its keyboard (Escape), and wait up to ten seconds for it to stop. What the turn was doing is dropped and cannot be resumed; the agent and its conversation stay, so herdr_send can redirect it. An agent that is not mid-turn is pressed no key. On a blocked Claude Code, Codex or Pi it dismisses the approval or question instead of answering it, which declines it: do that only when the user asks. Refused on your own thread, on a blocked OpenCode or Antigravity, and for an agent with no documented stop key. `interrupted` says whether it stopped in time.",
-            properties: json!({"thread": thread}),
-            required: &["thread"],
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            run: Run::App(interrupt_tool),
-        },
-        Tool {
-            name: "herdr_threads",
-            title: "List agent threads",
-            description: "Agent threads in the Herdr app with their triage state, the ones you launched (`mine`) first. Settled threads are left out unless asked for. `turn` counts the agent's turns and `changed_at` is when its status last changed: compare them between calls to see what changed.",
-            properties: json!({
-                "project": {"type": "string", "description": "Only this project's threads."},
-                "mine": {"type": "boolean", "description": "Only threads you launched."},
-                "include_settled": {"type": "boolean"},
-                "limit": {"type": "integer", "minimum": 0, "description": format!("Default {LIST_DEFAULT}; 0 counts as 1.")},
-            }),
-            required: &[],
-            read_only: true,
-            destructive: false,
-            idempotent: false,
-            run: Run::App(threads_tool),
-        },
-    ]
-}
-
-fn triage_tools() -> Vec<Tool> {
-    let thread = json!({"type": "string", "description": "A thread id from herdr_threads or herdr_launch: its agent's terminal, such as t7."});
-    vec![
-        Tool {
-            name: "herdr_organize",
-            title: "Triage a thread",
-            description: "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze: hide it until `until` or for `minutes`, exactly one of the two. wake: end a snooze. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing; a snooze asked for again starts over. Snoozing puts the thread's tab away without closing it: its agent keeps running, and the app brings the tab back when the agent finishes or blocks. Pinning a put-away thread, or marking it unread, brings it back too. Marking a working or blocked agent unread is refused with `agent_working` or `agent_blocked`. Settling is herdr_retire's.",
-            properties: json!({
-                "action": {"type": "string", "enum": Verb::LISTED},
-                "thread": thread.clone(),
-                "until": {"type": "string", "description": "For snooze only: an RFC 3339 time with its offset. Pass this or `minutes`, not both."},
-                "minutes": {"type": "integer", "minimum": 1, "description": "For snooze only: how long from now. Pass this or `until`, not both."},
-                "title": {"type": "string", "description": "For rename only."},
-            }),
-            required: &["action", "thread"],
-            read_only: false,
-            destructive: false,
-            idempotent: false,
-            run: Run::App(organize_tool),
-        },
-        Tool {
+    let thread =
+        "A thread id from herdr_threads or herdr_launch: its agent's terminal, such as t7.";
+    tools_of(Backend {
+        thread,
+        projects: (
+            "The projects open in the Herdr app: one per repository, with its spaces (listed as `workspaces`) and what a launch there starts by default.",
+            Run::App(projects_tool),
+        ),
+        capabilities: Run::App(capabilities_tool),
+        launch: (
+            "Start a new agent thread in a new Git worktree of a project open in the Herdr app, or of a local Git checkout given by its path, in a space of its own, and give it its first message. Leave out harness, model and effort to use the user's defaults. Returns its `thread` id. Next: herdr_wait, then herdr_read.",
+            Run::AppLaunch(launch_tool),
+        ),
+        launch_title: "A short name for the work. Names the branch unless `branch` is given.",
+        launch_project: "A project name from herdr_projects, a space id, the name of a space on the repository's own checkout, or an absolute path inside the repository. Left out: the project you are running in, when you run inside the Herdr app.",
+        launch_label: "The new space's name in the app. Left out: the branch's name, without the random suffix of one named after the title.",
+        send: (
+            "Send a message to a thread's agent, as if typed at its prompt. Any thread can be reached; prefer ones marked `mine`. Refused with `agent_working` mid-turn (herdr_wait first, or herdr_interrupt to stop the turn), and with `agent_blocked` while the agent waits on an approval or a question. Next: herdr_wait.",
+            Run::App(send_tool),
+        ),
+        read: (
+            "The most recent text on a thread's terminal, newest last, with the thread's state. It is the screen, not a transcript: ask for more `lines` to see further back. To get what the agent said without the terminal around it, pass `source: \"transcript\"`: the user's and the agent's recent messages, newest last, without tool calls, for Claude Code and for Codex run with `--no-daemon` on this machine. Approval and question dialogs and an agent that failed to start show only on the screen. `transcript_unavailable` means read the screen.",
+            Run::App(read_tool),
+        ),
+        wait: (
+            "Wait until a thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn. Takes exactly one of `thread` and `threads`. Pass `threads` to wait on several: it returns when the first stops, with every one at rest by then under `stopped`, each as a wait on it alone answers (one no longer listed says so in its `next`), and the ids still going under `working`.",
+            Run::AppWait(wait_tool),
+        ),
+        wait_timeout_after: " The app then has up to two seconds more to say where the thread is.",
+        interrupt: (
+            "Stop a thread's agent in the middle of its turn, as the user would from its keyboard (Escape), and wait up to ten seconds for it to stop. What the turn was doing is dropped and cannot be resumed; the agent and its conversation stay, so herdr_send can redirect it. An agent that is not mid-turn is pressed no key. On a blocked Claude Code, Codex or Pi it dismisses the approval or question instead of answering it, which declines it: do that only when the user asks. Refused on your own thread, on a blocked OpenCode or Antigravity, and for an agent with no documented stop key. `interrupted` says whether it stopped in time.",
+            Run::App(interrupt_tool),
+        ),
+        threads: (
+            "Agent threads in the Herdr app with their triage state, the ones you launched (`mine`) first. Settled threads are left out unless asked for. `turn` counts the agent's turns and `changed_at` is when its status last changed: compare them between calls to see what changed.",
+            Run::App(threads_tool),
+        ),
+        organize: (
+            "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze: hide it until `until` or for `minutes`, exactly one of the two. wake: end a snooze. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing; a snooze asked for again starts over. Snoozing puts the thread's tab away without closing it: its agent keeps running, and the app brings the tab back when the agent finishes or blocks. Pinning a put-away thread, or marking it unread, brings it back too. Marking a working or blocked agent unread is refused with `agent_working` or `agent_blocked`. Settling is herdr_retire's.",
+            Run::App(organize_tool),
+        ),
+        organize_actions: json!(Verb::LISTED),
+        retire: Tool {
             name: "herdr_retire",
             title: "Settle a thread",
             description: "Say you are done with a thread; `settle` is the one action here. It puts the thread's tab away without closing it, unpinned and read: its agent keeps running, and the app brings the tab back when the agent finishes or blocks, as herdr_organize's `unsettle` does at once. Settling a settled thread changes nothing. Refused on a working or blocked agent with `agent_working` or `agent_blocked`.",
             properties: json!({
                 "action": {"type": "string", "enum": [Verb::Settle]},
-                "thread": thread,
+                "thread": {"type": "string", "description": thread},
             }),
             required: &["action", "thread"],
             read_only: false,
@@ -1256,18 +1152,11 @@ fn triage_tools() -> Vec<Tool> {
             idempotent: true,
             run: Run::App(retire_tool),
         },
-        Tool {
-            name: "herdr_remove_worktree",
-            title: "Remove a worktree",
-            description: "Delete a linked Git worktree's folder and close every space open on it: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. A space elsewhere with a terminal in that folder is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a terminal of your space is in (`own_workspace`), and never while the app or core does not say where every terminal the app shows is (`herdr_unavailable`): `force` overrides neither. Refused, with nothing removed, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any space with a terminal in that folder, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. `force` removes it anyway: it ends every agent in the space it closes, leaves those of a space it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`). Without `force`, the terminals in the spaces it closes are ended one at a time, each after a fresh look at the app, core and Git finds nothing new and nothing busy there and core says again that it is at rest, and the folder is deleted only once two looks in a row find nothing left: a terminal that came in meanwhile is left running and the worktree kept (`worktree_in_use`), as it is for a terminal the app is parking, one core no longer puts in its space with its shell or its program in the worktree, one a terminal it ended had started that is still running, and a space it cannot close (a mod's pane alone: close it, or pass `force`). A removal stopped partway names the terminals it had already ended in `ended_terminals`. One whose Git delete is still running when its minute is up answers `removal_unfinished`: Git was left to finish, so look at the folder before acting on it.",
-            properties: remove_worktree_properties(),
-            required: &["path"],
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            run: Run::App(remove_worktree_tool),
-        },
-    ]
+        remove_worktree: (
+            "Delete a linked Git worktree's folder and close every space open on it: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. A space elsewhere with a terminal in that folder is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a terminal of your space is in (`own_workspace`), and never while the app or core does not say where every terminal the app shows is (`herdr_unavailable`): `force` overrides neither. Refused, with nothing removed, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any space with a terminal in that folder, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. `force` removes it anyway: it ends every agent in the space it closes, leaves those of a space it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`). Without `force`, the terminals in the spaces it closes are ended one at a time, each after a fresh look at the app, core and Git finds nothing new and nothing busy there and core says again that it is at rest, and the folder is deleted only once two looks in a row find nothing left: a terminal that came in meanwhile is left running and the worktree kept (`worktree_in_use`), as it is for a terminal the app is parking, one core no longer puts in its space with its shell or its program in the worktree, one a terminal it ended had started that is still running, and a space it cannot close (a mod's pane alone: close it, or pass `force`). A removal stopped partway names the terminals it had already ended in `ended_terminals`. One whose Git delete is still running when its minute is up answers `removal_unfinished`: Git was left to finish, so look at the folder before acting on it.",
+            Run::App(remove_worktree_tool),
+        ),
+    })
 }
 
 #[derive(Deserialize, serde::Serialize, Clone, Copy, PartialEq, Eq)]

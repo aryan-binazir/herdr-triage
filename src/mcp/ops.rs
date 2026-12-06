@@ -391,152 +391,48 @@ pub enum Run {
 }
 
 pub fn tools() -> Vec<Tool> {
-    let mut tools = starting_tools();
-    tools.extend(thread_tools());
-    tools.extend(triage_tools());
-    tools
-}
-
-fn starting_tools() -> Vec<Tool> {
-    vec![
-        Tool {
-            name: "herdr_projects",
-            title: "List Herdr projects",
-            description: "The projects open in Herdr: one per repository, with its workspaces and what a launch there starts by default.",
-            properties: json!({}),
-            required: &[],
-            read_only: true,
-            destructive: false,
-            idempotent: false,
-            run: Run::Plain(projects_tool),
-        },
-        Tool {
-            name: "herdr_capabilities",
-            title: "Show launch settings",
-            description: "The harnesses herdr_launch can start, each one's default model and effort, per-project overrides, and the file the user sets them in.",
-            properties: json!({}),
-            required: &[],
-            read_only: true,
-            destructive: false,
-            idempotent: false,
-            run: Run::Plain(capabilities_tool),
-        },
-        Tool {
-            name: "herdr_launch",
-            title: "Launch an agent",
-            description: "Start a new agent thread in a new Git worktree of a project open in Herdr, or of a local Git checkout given by its path (its own workspace), and give it its first message. Leave out harness, model and effort to use the user's defaults. Returns its `thread` id. Next: herdr_wait, then herdr_read.",
-            properties: json!({
-                "title": {"type": "string", "description": "A short name for the work. Names the thread, and the branch unless `branch` is given."},
-                "project": {"type": "string", "description": "A project name from herdr_projects, a workspace id, the label of a workspace on the repository's own checkout, or an absolute path inside the repository; a Git checkout with no workspace open gets one. Left out: the project you are running in, when you run inside Herdr."},
-                "message": {"type": "string", "description": "The agent's first prompt. Left out, it starts idle."},
-                "harness": {"type": "string", "enum": HARNESSES},
-                "model": {"type": "string", "description": "A model name the harness accepts."},
-                "effort": {"type": "string", "description": "The harness's reasoning effort, such as low, medium or high."},
-                "branch": {"type": "string", "description": "The new worktree's branch. An existing one is checked out as it is, ignoring `base`."},
-                "base": {"type": "string", "description": "The ref the new branch starts from, such as origin/main."},
-                "label": {"type": "string", "description": "The new workspace's name in Herdr. Left out: the branch's name, without the random suffix of one named after the title."},
-                "request_id": {"type": "string", "description": "Any unique string. Repeat it, with the same arguments, when retrying a launch whose answer you did not get, so it is not started twice. A launch that got as far as its worktree is remembered for a day, across restarts of this server; repeated with other arguments it is refused."},
-            }),
-            required: &["title"],
-            read_only: false,
-            destructive: false,
-            idempotent: false,
-            run: Run::Launch(launch_tool),
-        },
-    ]
-}
-
-fn thread_tools() -> Vec<Tool> {
-    let thread = json!({"type": "string", "description": "A thread id from herdr_threads or herdr_launch, or its pane id."});
-    vec![
-        Tool {
-            name: "herdr_send",
-            title: "Message an agent",
-            description: "Send a message to an open thread's agent, as if typed at its prompt. Any thread can be reached; prefer ones marked `mine`. Refused with `agent_working` mid-turn (herdr_wait first, or herdr_interrupt to stop the turn), and with `agent_blocked` while the agent waits on an approval or a question. Next: herdr_wait.",
-            properties: json!({"thread": thread, "message": {"type": "string"}}),
-            required: &["thread", "message"],
-            read_only: false,
-            destructive: false,
-            idempotent: false,
-            run: Run::Plain(send_tool),
-        },
-        Tool {
-            name: "herdr_read",
-            title: "Read an agent's screen or transcript",
-            description: "The most recent text on an open thread's terminal, newest last, with the thread's state. It is the screen, not a transcript: ask for more `lines` to see further back. To get what the agent said without the terminal around it, pass `source: \"transcript\"`: the user's and the agent's recent messages, newest last, without tool calls, and for a closed thread too. Approval and question dialogs and an agent that failed to start show only on the screen. `transcript_unavailable` means read the screen.",
-            properties: read_properties(&thread),
-            required: &["thread"],
-            read_only: true,
-            destructive: false,
-            idempotent: false,
-            run: Run::Plain(read_tool),
-        },
-        Tool {
-            name: "herdr_wait",
-            title: "Wait for an agent",
-            description: "Wait until an open thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn. Takes exactly one of `thread` and `threads`. Pass `threads` to wait on several: it returns when the first stops, with every one at rest by then under `stopped`, each as a wait on it alone answers (one closed or no longer listed says so in its `next`), and the ids still going under `working`.",
-            properties: json!({
-                "thread": wait_thread(&thread),
-                "threads": wait_threads(),
-                "timeout_ms": {"type": "integer", "minimum": 0, "description": format!("Default {WAIT_DEFAULT_MS}; kept between 1 and {WAIT_MAX_MS}.")},
-            }),
-            required: &[],
-            read_only: true,
-            destructive: false,
-            idempotent: false,
-            run: Run::Wait(wait_tool),
-        },
-        Tool {
-            name: "herdr_interrupt",
-            title: "Stop an agent's turn",
-            description: "Stop an open thread's agent in the middle of its turn, as the user would from its keyboard (Escape), and wait up to ten seconds for it to stop. What the turn was doing is dropped and cannot be resumed; the agent and its conversation stay, so herdr_send can redirect it. An agent that is not mid-turn is pressed no key. On a blocked Claude Code, Codex or Pi it dismisses the approval or question instead of answering it, which declines it: do that only when the user asks. An agent may end when a dialog it shows at startup is dismissed: `next` says when it did. Refused on your own thread, on a blocked OpenCode or Antigravity, and for an agent with no documented stop key. `interrupted` says whether it stopped in time.",
-            properties: json!({"thread": thread}),
-            required: &["thread"],
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            run: Run::Plain(interrupt_tool),
-        },
-        Tool {
-            name: "herdr_threads",
-            title: "List agent threads",
-            description: "Agent threads in Herdr with their triage state, the ones you launched (`mine`) first. Settled threads are left out unless asked for. `state_change_seq` is Herdr's counter for the agent's state changes and `changed_at` the time triage last saw it take a new value: compare them between calls to see what changed.",
-            properties: json!({
-                "project": {"type": "string", "description": "Only this project's threads."},
-                "mine": {"type": "boolean", "description": "Only threads you launched."},
-                "include_settled": {"type": "boolean"},
-                "limit": {"type": "integer", "minimum": 0, "description": format!("Default {LIST_DEFAULT}; 0 counts as 1.")},
-            }),
-            required: &[],
-            read_only: true,
-            destructive: false,
-            idempotent: false,
-            run: Run::Plain(threads_tool),
-        },
-    ]
-}
-
-fn triage_tools() -> Vec<Tool> {
-    let thread = json!({"type": "string", "description": "A thread id from herdr_threads or herdr_launch, or its pane id."});
-    vec![
-        Tool {
-            name: "herdr_organize",
-            title: "Triage a thread",
-            description: "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze: hide it until `until` or for `minutes`, exactly one of the two. wake: end a snooze. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing; a snooze asked for again starts over. Snoozing closes the agent's pane when the agent can be reopened later and is neither working nor blocked; closing the last pane of a workspace leaves a blank tab there. Settling, forgetting and undo are herdr_retire's.",
-            properties: json!({
-                "action": {"type": "string", "enum": Verb::LISTED},
-                "thread": thread,
-                "until": {"type": "string", "description": "For snooze only: an RFC 3339 time with its offset. Pass this or `minutes`, not both."},
-                "minutes": {"type": "integer", "minimum": 1, "description": "For snooze only: how long from now. Pass this or `until`, not both."},
-                "title": {"type": "string", "description": "For rename only."},
-            }),
-            required: &["action", "thread"],
-            read_only: false,
-            destructive: false,
-            idempotent: false,
-            run: Run::Plain(organize_tool),
-        },
-        Tool {
+    let thread = "A thread id from herdr_threads or herdr_launch, or its pane id.";
+    tools_of(Backend {
+        thread,
+        projects: (
+            "The projects open in Herdr: one per repository, with its workspaces and what a launch there starts by default.",
+            Run::Plain(projects_tool),
+        ),
+        capabilities: Run::Plain(capabilities_tool),
+        launch: (
+            "Start a new agent thread in a new Git worktree of a project open in Herdr, or of a local Git checkout given by its path (its own workspace), and give it its first message. Leave out harness, model and effort to use the user's defaults. Returns its `thread` id. Next: herdr_wait, then herdr_read.",
+            Run::Launch(launch_tool),
+        ),
+        launch_title: "A short name for the work. Names the thread, and the branch unless `branch` is given.",
+        launch_project: "A project name from herdr_projects, a workspace id, the label of a workspace on the repository's own checkout, or an absolute path inside the repository; a Git checkout with no workspace open gets one. Left out: the project you are running in, when you run inside Herdr.",
+        launch_label: "The new workspace's name in Herdr. Left out: the branch's name, without the random suffix of one named after the title.",
+        send: (
+            "Send a message to an open thread's agent, as if typed at its prompt. Any thread can be reached; prefer ones marked `mine`. Refused with `agent_working` mid-turn (herdr_wait first, or herdr_interrupt to stop the turn), and with `agent_blocked` while the agent waits on an approval or a question. Next: herdr_wait.",
+            Run::Plain(send_tool),
+        ),
+        read: (
+            "The most recent text on an open thread's terminal, newest last, with the thread's state. It is the screen, not a transcript: ask for more `lines` to see further back. To get what the agent said without the terminal around it, pass `source: \"transcript\"`: the user's and the agent's recent messages, newest last, without tool calls, and for a closed thread too. Approval and question dialogs and an agent that failed to start show only on the screen. `transcript_unavailable` means read the screen.",
+            Run::Plain(read_tool),
+        ),
+        wait: (
+            "Wait until an open thread's agent stops working: idle, done, or blocked on the user. Returns at once if it already has. On `timed_out`, call again or end your turn. Takes exactly one of `thread` and `threads`. Pass `threads` to wait on several: it returns when the first stops, with every one at rest by then under `stopped`, each as a wait on it alone answers (one closed or no longer listed says so in its `next`), and the ids still going under `working`.",
+            Run::Wait(wait_tool),
+        ),
+        wait_timeout_after: "",
+        interrupt: (
+            "Stop an open thread's agent in the middle of its turn, as the user would from its keyboard (Escape), and wait up to ten seconds for it to stop. What the turn was doing is dropped and cannot be resumed; the agent and its conversation stay, so herdr_send can redirect it. An agent that is not mid-turn is pressed no key. On a blocked Claude Code, Codex or Pi it dismisses the approval or question instead of answering it, which declines it: do that only when the user asks. An agent may end when a dialog it shows at startup is dismissed: `next` says when it did. Refused on your own thread, on a blocked OpenCode or Antigravity, and for an agent with no documented stop key. `interrupted` says whether it stopped in time.",
+            Run::Plain(interrupt_tool),
+        ),
+        threads: (
+            "Agent threads in Herdr with their triage state, the ones you launched (`mine`) first. Settled threads are left out unless asked for. `state_change_seq` is Herdr's counter for the agent's state changes and `changed_at` the time triage last saw it take a new value: compare them between calls to see what changed.",
+            Run::Plain(threads_tool),
+        ),
+        organize: (
+            "Change a thread's place in the user's triage list. unsettle: bring a settled thread back. snooze: hide it until `until` or for `minutes`, exactly one of the two. wake: end a snooze. reopen: bring a closed thread's agent back with its conversation. pin / unpin. mark_unread / mark_read. rename: set `title` (empty restores the automatic one). An action already in effect changes nothing; a snooze asked for again starts over. Snoozing closes the agent's pane when the agent can be reopened later and is neither working nor blocked; closing the last pane of a workspace leaves a blank tab there. Settling, forgetting and undo are herdr_retire's.",
+            Run::Plain(organize_tool),
+        ),
+        organize_actions: json!(Verb::LISTED),
+        retire: Tool {
             name: "herdr_retire",
             title: "Settle, forget or undo",
             description: "The triage changes that close or drop something, kept apart from herdr_organize so a client can ask the user before each. settle: done with the thread. It closes the agent's pane when the agent can be reopened later (herdr_organize's `unsettle` brings it back with its conversation); closing the last pane of a workspace leaves a blank tab there. Refused on a working or blocked agent; on a settled thread it changes nothing. forget: drop a closed thread from the list for good, only when the user asks. undo: take back the last triage change, whoever made it and on whichever thread; takes only `action`.",
@@ -550,37 +446,200 @@ fn triage_tools() -> Vec<Tool> {
             idempotent: false,
             run: Run::Plain(retire_tool),
         },
+        remove_worktree: (
+            "Close the workspace open on a linked Git worktree and delete the worktree's folder: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. Any other workspace on that worktree, or with a pane in that folder, is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a pane of your workspace is in (`own_workspace`). Refused, with the worktree kept, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any of those workspaces, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. A removal stopped partway names the panes it had already closed in `closed_panes` and says whether the folder is still there. One whose Git delete is still running when its minute is up answers `removal_unfinished`: Git was left to finish, so look at the folder before acting on it. `force` removes it anyway: it ends every agent in the workspace it closes, leaves those of a workspace it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
+            Run::Plain(remove_worktree_tool),
+        ),
+    })
+}
+
+/// What sets the TUI's tools apart from the desktop app's: the handler each runs, the words
+/// that name its backend, and a `herdr_retire` of its own. The rest of the listing is shared.
+pub(super) struct Backend {
+    pub thread: &'static str,
+    pub projects: (&'static str, Run),
+    pub capabilities: Run,
+    pub launch: (&'static str, Run),
+    pub launch_title: &'static str,
+    pub launch_project: &'static str,
+    pub launch_label: &'static str,
+    pub send: (&'static str, Run),
+    pub read: (&'static str, Run),
+    pub wait: (&'static str, Run),
+    pub wait_timeout_after: &'static str,
+    pub interrupt: (&'static str, Run),
+    pub threads: (&'static str, Run),
+    pub organize: (&'static str, Run),
+    pub organize_actions: Value,
+    pub retire: Tool,
+    pub remove_worktree: (&'static str, Run),
+}
+
+pub(super) fn tools_of(backend: Backend) -> Vec<Tool> {
+    let thread = json!({"type": "string", "description": backend.thread});
+    let mut tools = vec![
         Tool {
-            name: "herdr_remove_worktree",
-            title: "Remove a worktree",
-            description: "Close the workspace open on a linked Git worktree and delete the worktree's folder: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. Any other workspace on that worktree, or with a pane in that folder, is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a pane of your workspace is in (`own_workspace`). Refused, with the worktree kept, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any of those workspaces, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. A removal stopped partway names the panes it had already closed in `closed_panes` and says whether the folder is still there. One whose Git delete is still running when its minute is up answers `removal_unfinished`: Git was left to finish, so look at the folder before acting on it. `force` removes it anyway: it ends every agent in the workspace it closes, leaves those of a workspace it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
-            properties: remove_worktree_properties(),
-            required: &["path"],
+            name: "herdr_projects",
+            title: "List Herdr projects",
+            description: backend.projects.0,
+            properties: json!({}),
+            required: &[],
+            read_only: true,
+            destructive: false,
+            idempotent: false,
+            run: backend.projects.1,
+        },
+        Tool {
+            name: "herdr_capabilities",
+            title: "Show launch settings",
+            description: "The harnesses herdr_launch can start, each one's default model and effort, per-project overrides, and the file the user sets them in.",
+            properties: json!({}),
+            required: &[],
+            read_only: true,
+            destructive: false,
+            idempotent: false,
+            run: backend.capabilities,
+        },
+        Tool {
+            name: "herdr_launch",
+            title: "Launch an agent",
+            description: backend.launch.0,
+            properties: json!({
+                "title": {"type": "string", "description": backend.launch_title},
+                "project": {"type": "string", "description": backend.launch_project},
+                "message": {"type": "string", "description": "The agent's first prompt. Left out, it starts idle."},
+                "harness": {"type": "string", "enum": HARNESSES},
+                "model": {"type": "string", "description": "A model name the harness accepts."},
+                "effort": {"type": "string", "description": "The harness's reasoning effort, such as low, medium or high."},
+                "branch": {"type": "string", "description": "The new worktree's branch. An existing one is checked out as it is, ignoring `base`."},
+                "base": {"type": "string", "description": "The ref the new branch starts from, such as origin/main."},
+                "label": {"type": "string", "description": backend.launch_label},
+                "request_id": {"type": "string", "description": "Any unique string. Repeat it, with the same arguments, when retrying a launch whose answer you did not get, so it is not started twice. A launch that got as far as its worktree is remembered for a day, across restarts of this server; repeated with other arguments it is refused."},
+            }),
+            required: &["title"],
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            run: backend.launch.1,
+        },
+    ];
+    tools.extend(thread_tools(&backend, &thread));
+    tools.extend(triage_tools(backend, &thread));
+    tools
+}
+
+fn thread_tools(backend: &Backend, thread: &Value) -> Vec<Tool> {
+    vec![
+        Tool {
+            name: "herdr_send",
+            title: "Message an agent",
+            description: backend.send.0,
+            properties: json!({"thread": thread, "message": {"type": "string"}}),
+            required: &["thread", "message"],
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            run: backend.send.1,
+        },
+        Tool {
+            name: "herdr_read",
+            title: "Read an agent's screen or transcript",
+            description: backend.read.0,
+            properties: json!({
+                "thread": thread,
+                "source": {"type": "string", "enum": ["screen", "transcript"], "description": "`screen` (the default): the terminal's rows as `text`. `transcript`: what the user and the agent last said as `messages`, read from the agent's own session file."},
+                "lines": {"type": "integer", "minimum": 0, "description": format!("Rows of the screen to read; not used for a transcript. Default {READ_DEFAULT_LINES}; kept between 1 and {READ_MAX_LINES}.")},
+                "max_chars": {"type": "integer", "minimum": 0, "description": format!("Keep this much of the end. Default {READ_DEFAULT_CHARS}; kept between 1 and {READ_MAX_CHARS}.")},
+            }),
+            required: &["thread"],
+            read_only: true,
+            destructive: false,
+            idempotent: false,
+            run: backend.read.1,
+        },
+        Tool {
+            name: "herdr_wait",
+            title: "Wait for an agent",
+            description: backend.wait.0,
+            properties: json!({
+                "thread": {"type": "string", "description": format!("{} Pass this or `threads`, not both.", backend.thread)},
+                "threads": {
+                    "type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": WAIT_MAX_THREADS,
+                    "description": "Thread ids to wait on together, in place of `thread`: pass exactly one of the two.",
+                },
+                "timeout_ms": {"type": "integer", "minimum": 0, "description": format!("Default {WAIT_DEFAULT_MS}; kept between 1 and {WAIT_MAX_MS}.{}", backend.wait_timeout_after)},
+            }),
+            required: &[],
+            read_only: true,
+            destructive: false,
+            idempotent: false,
+            run: backend.wait.1,
+        },
+        Tool {
+            name: "herdr_interrupt",
+            title: "Stop an agent's turn",
+            description: backend.interrupt.0,
+            properties: json!({"thread": thread}),
+            required: &["thread"],
             read_only: false,
             destructive: true,
             idempotent: false,
-            run: Run::Plain(remove_worktree_tool),
+            run: backend.interrupt.1,
+        },
+        Tool {
+            name: "herdr_threads",
+            title: "List agent threads",
+            description: backend.threads.0,
+            properties: json!({
+                "project": {"type": "string", "description": "Only this project's threads."},
+                "mine": {"type": "boolean", "description": "Only threads you launched."},
+                "include_settled": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 0, "description": format!("Default {LIST_DEFAULT}; 0 counts as 1.")},
+            }),
+            required: &[],
+            read_only: true,
+            destructive: false,
+            idempotent: false,
+            run: backend.threads.1,
         },
     ]
 }
 
-pub(super) fn remove_worktree_properties() -> Value {
-    json!({
-        "path": {"type": "string", "description": "The worktree's folder, as herdr_launch answers it (`path`, in a failed launch's error too) and herdr_projects lists it."},
-        "force": {"type": "boolean", "description": "Remove it despite the refusal's reasons: ends the agents in what it closes and deletes modified and untracked files. A named branch keeps its commits; those only a detached HEAD reaches are left for Git to discard."},
-    })
-}
-
-pub(super) fn wait_thread(thread: &Value) -> Value {
-    let one = thread["description"].as_str().unwrap_or_default();
-    json!({"type": "string", "description": format!("{one} Pass this or `threads`, not both.")})
-}
-
-pub(super) fn wait_threads() -> Value {
-    json!({
-        "type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": WAIT_MAX_THREADS,
-        "description": "Thread ids to wait on together, in place of `thread`: pass exactly one of the two.",
-    })
+fn triage_tools(backend: Backend, thread: &Value) -> Vec<Tool> {
+    vec![
+        Tool {
+            name: "herdr_organize",
+            title: "Triage a thread",
+            description: backend.organize.0,
+            properties: json!({
+                "action": {"type": "string", "enum": backend.organize_actions},
+                "thread": thread,
+                "until": {"type": "string", "description": "For snooze only: an RFC 3339 time with its offset. Pass this or `minutes`, not both."},
+                "minutes": {"type": "integer", "minimum": 1, "description": "For snooze only: how long from now. Pass this or `until`, not both."},
+                "title": {"type": "string", "description": "For rename only."},
+            }),
+            required: &["action", "thread"],
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            run: backend.organize.1,
+        },
+        backend.retire,
+        Tool {
+            name: "herdr_remove_worktree",
+            title: "Remove a worktree",
+            description: backend.remove_worktree.0,
+            properties: json!({
+                "path": {"type": "string", "description": "The worktree's folder, as herdr_launch answers it (`path`, in a failed launch's error too) and herdr_projects lists it."},
+                "force": {"type": "boolean", "description": "Remove it despite the refusal's reasons: ends the agents in what it closes and deletes modified and untracked files. A named branch keeps its commits; those only a detached HEAD reaches are left for Git to discard."},
+            }),
+            required: &["path"],
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            run: backend.remove_worktree.1,
+        },
+    ]
 }
 
 impl Tool {
@@ -1448,15 +1507,6 @@ impl ReadArgs {
             transcript: matches!(args.source, Source::Transcript),
         })
     }
-}
-
-pub(super) fn read_properties(thread: &Value) -> Value {
-    json!({
-        "thread": thread,
-        "source": {"type": "string", "enum": ["screen", "transcript"], "description": "`screen` (the default): the terminal's rows as `text`. `transcript`: what the user and the agent last said as `messages`, read from the agent's own session file."},
-        "lines": {"type": "integer", "minimum": 0, "description": format!("Rows of the screen to read; not used for a transcript. Default {READ_DEFAULT_LINES}; kept between 1 and {READ_MAX_LINES}.")},
-        "max_chars": {"type": "integer", "minimum": 0, "description": format!("Keep this much of the end. Default {READ_DEFAULT_CHARS}; kept between 1 and {READ_MAX_CHARS}.")},
-    })
 }
 
 pub(super) fn transcript_read(
