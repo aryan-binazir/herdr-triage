@@ -990,6 +990,37 @@ impl LaunchArgs {
         args.label = label.filter(|label| !label.is_empty());
         Ok(args)
     }
+
+    pub(super) fn message(&self) -> Option<&str> {
+        self.message
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+    }
+
+    /// The harness the launch runs, its arguments, the branch's name before its random suffix, and
+    /// the place's label.
+    pub(super) fn plan(
+        &self,
+        config: &Config,
+        project: &[&str],
+    ) -> Result<(Selection, Vec<String>, String, String), Failure> {
+        let (harness, model) = (self.harness.as_deref(), self.model.as_deref());
+        let selection = config.select(project, harness, model, self.effort.as_deref());
+        let command = selection
+            .argv()
+            .map_err(|error| Failure::new("invalid_arguments", error))?;
+        let unsuffixed = format!("{}{}", config.worktree.branch_prefix, slug(&self.title, 40));
+        let named = self.label.as_deref().or(self.branch.as_deref());
+        let label = one_line(named.unwrap_or(&unsuffixed));
+        Ok((selection, command, unsuffixed, label))
+    }
+}
+
+pub(super) fn project_required() -> Failure {
+    Failure::new(
+        "project_required",
+        "pass `project`: herdr_projects lists the open ones",
+    )
 }
 
 struct Opened {
@@ -1007,27 +1038,11 @@ pub fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done
         .project
         .as_deref()
         .or(caller.workspace.as_deref())
-        .ok_or_else(|| {
-            Failure::new(
-                "project_required",
-                "pass `project`: herdr_projects lists the open ones",
-            )
-        })?;
+        .ok_or_else(project_required)?;
     let project = find_project(call, &workspaces, query, true)?;
     in_time(deadline)?;
-    let selection = config.select(
-        &project.names(),
-        args.harness.as_deref(),
-        args.model.as_deref(),
-        args.effort.as_deref(),
-    );
-    let command = selection
-        .argv()
-        .map_err(|error| Failure::new("invalid_arguments", error))?;
+    let (selection, command, unsuffixed, label) = args.plan(config, &project.names())?;
     let suffix = suffix()?;
-    let unsuffixed = format!("{}{}", config.worktree.branch_prefix, slug(&args.title, 40));
-    let named = args.label.as_deref().or(args.branch.as_deref());
-    let label = &one_line(named.unwrap_or(&unsuffixed));
     let branch = args
         .branch
         .clone()
@@ -1043,7 +1058,7 @@ pub fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done
         config,
         &project,
         &branch,
-        label,
+        &label,
         args.base.as_deref(),
         checkout,
     )
@@ -1077,12 +1092,8 @@ pub fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done
             io::ErrorKind::TimedOut => with_place(out_of_time()),
             _ => with_place(error.into()),
         })?;
-    let message = args
-        .message
-        .as_deref()
-        .filter(|text| !text.trim().is_empty());
     let (up, sent) =
-        first_message(call, &opened.pane, message, up, deadline).map_err(with_place)?;
+        first_message(call, &opened.pane, args.message(), up, deadline).map_err(with_place)?;
     let mut result = opened.detail;
     result.insert(
         "thread".into(),
