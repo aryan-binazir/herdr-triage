@@ -161,7 +161,7 @@ pub struct Launching<'a> {
     ledger: &'a Ledger,
     key: String,
     arguments: String,
-    forgotten: RefCell<Option<String>>,
+    set_aside: RefCell<Vec<PathBuf>>,
     _running: Held,
 }
 
@@ -287,14 +287,13 @@ impl Ledger {
                         .unwrap_or_else(|| interrupted(branch));
                     return Ok(Some(Claim::Answered(told_of(forgotten, Err(told)))));
                 }
-                let forgotten = match says_set_aside(set_aside) {
-                    None => {
-                        let lately = self.set_aside_lately().inspect_err(|_| {
-                            let _ = fs::remove_file(self.running(&key));
-                        })?;
-                        says_set_aside(lately.as_slice())
-                    }
-                    by_this_call => by_this_call,
+                let known = if set_aside.is_empty() {
+                    let lately = self.set_aside_lately().inspect_err(|_| {
+                        let _ = fs::remove_file(self.running(&key));
+                    })?;
+                    lately.into_iter().collect()
+                } else {
+                    set_aside.clone()
                 };
                 let unknown = record.entries.remove(&key).map(|begun| begun.unknown);
                 let entry = Entry {
@@ -302,7 +301,7 @@ impl Ledger {
                     at: now,
                     branch: None,
                     result: None,
-                    forgotten: forgotten.clone(),
+                    forgotten: says_set_aside(&known),
                     unknown: unknown.unwrap_or_default(),
                 };
                 record.entries.insert(key.clone(), entry);
@@ -310,7 +309,7 @@ impl Ledger {
                     ledger: self,
                     key: key.clone(),
                     arguments: arguments.clone(),
-                    forgotten: RefCell::new(forgotten),
+                    set_aside: RefCell::new(known),
                     _running: running,
                 })))
             });
@@ -428,10 +427,15 @@ impl Launching<'_> {
             None if record.entries.contains_key(&self.key) => None,
             None => self.ledger.set_aside_lately()?,
         };
-        if let Some(later) = says_set_aside(later.as_slice()) {
-            self.forgotten.replace(Some(later));
+        let mut known = self.set_aside.borrow_mut();
+        if let Some(later) = later.filter(|later| !known.contains(later)) {
+            known.push(later);
         }
         Ok(())
+    }
+
+    fn forgotten(&self) -> Option<String> {
+        says_set_aside(&self.set_aside.borrow())
     }
 
     fn entry_restored_if_set_aside<'e>(&self, record: &'e mut Record) -> &'e mut Entry {
@@ -443,7 +447,7 @@ impl Launching<'_> {
                 at: (self.ledger.now)(),
                 branch: None,
                 result: None,
-                forgotten: self.forgotten.borrow().clone(),
+                forgotten: self.forgotten(),
                 unknown: Unknown::new(),
             })
     }
@@ -463,7 +467,7 @@ impl Launching<'_> {
         let told = ledger.change(|record, just_set_aside| {
             // The launch is over and is answered either way, with what is known by now.
             let _ = self.learn_of_set_aside(record, just_set_aside);
-            let told = told_of(self.forgotten.borrow().clone(), result.clone());
+            let told = told_of(self.forgotten(), result.clone());
             if remembered {
                 let entry = self.entry_restored_if_set_aside(record);
                 entry.at = (ledger.now)();
@@ -474,7 +478,7 @@ impl Launching<'_> {
             let _ = fs::remove_file(ledger.running(&self.key));
             Ok(told)
         });
-        told.unwrap_or_else(|_| told_of(self.forgotten.take(), result))
+        told.unwrap_or_else(|_| told_of(self.forgotten(), result))
     }
 }
 

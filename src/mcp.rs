@@ -2765,9 +2765,13 @@ mod tests {
             while opened() < 2 && asked.elapsed() < Duration::from_secs(2) {
                 thread::sleep(Duration::from_millis(5));
             }
-            let cannot_list = unlistable(dir.path());
+            let cannot_list = panic::catch_unwind(|| unlistable(dir.path()));
             held.unlock().unwrap();
-            (cannot_list, waiting.join().unwrap())
+            let first = waiting.join().unwrap();
+            (
+                cannot_list.unwrap_or_else(|panicked| panic::resume_unwind(panicked)),
+                first,
+            )
         });
         if !cannot_list {
             return;
@@ -3042,6 +3046,32 @@ mod tests {
         assert!(first["request_ids_forgotten"].is_string(), "{first}");
         let retried = launch_r1(&launches, |_| Ok(json!({"launch": 2})));
         assert_eq!(retried, Ok(first));
+    }
+
+    #[test]
+    fn a_launch_names_every_record_it_set_aside_on_its_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let launches = ledger_at(dir.path(), &clock);
+        let kept = dir.path().join("launches.json");
+        fs::write(&kept, "{not json").unwrap();
+        let first = launch_r1(&launches, |asking| {
+            fs::write(&kept, "{not json").unwrap();
+            asking("fix-1")?;
+            fs::write(&kept, "{not json").unwrap();
+            Ok(json!({"launch": 1}))
+        });
+        let first = first.unwrap();
+        let aside = set_aside(dir.path());
+        assert_eq!(aside.len(), 3, "{aside:?}");
+        let told = first["request_ids_forgotten"].as_str().unwrap();
+        for aside in &aside {
+            assert!(told.contains(aside.to_str().unwrap()), "{told}");
+        }
+        assert_eq!(
+            launch_r1(&launches, |_| panic!("launched again")),
+            Ok(first)
+        );
     }
 
     #[test]
