@@ -3302,50 +3302,73 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_herdr_reads_off_the_shells_own_terminal_title_is_not_the_agents_prompt() {
-        let mut rig = rig(vec![], None);
-        rig.fake.on("agent.start", |agents| {
-            agents.last_mut().unwrap()["idle_by_title"] = json!(true);
-        });
-        let mut looks = 0;
-        rig.fake.on("agent.get", move |agents| {
-            looks += 1;
-            if looks == 16 {
-                agents.last_mut().unwrap()["agent_status"] = json!("blocked");
-            }
-        });
-        let launched = rig.ok(
-            "herdr_launch",
-            json!({"project": "acme-api", "title": "Titled", "message": "go"}),
-        );
-        assert_eq!(
-            (&launched["ready"], &launched["sent"]),
-            (&json!(false), &json!(false))
-        );
-        assert!(rig.fake.take("agent.prompt").is_empty());
+    fn an_idle_herdr_reads_off_every_title_the_pane_has_shown_is_not_the_agents_prompt() {
+        for retitled in [None, Some("wrapper 1.2: waiting")] {
+            let mut rig = rig(vec![], None);
+            rig.fake.on("agent.start", |agents| {
+                agents.last_mut().unwrap()["idle_by_title"] = json!(true);
+            });
+            let mut looks = 0;
+            rig.fake.on("agent.get", move |agents| {
+                looks += 1;
+                let agent = agents.last_mut().unwrap();
+                if let Some(title) = retitled.filter(|_| looks == 3) {
+                    agent["terminal_title"] = json!(title);
+                }
+                if looks == 16 {
+                    agent["agent_status"] = json!("blocked");
+                }
+            });
+            let launched = rig.ok(
+                "herdr_launch",
+                json!({"project": "acme-api", "title": "Titled", "message": "go"}),
+            );
+            assert_eq!(
+                (&launched["ready"], &launched["sent"]),
+                (&json!(false), &json!(false)),
+                "{retitled:?}"
+            );
+            assert!(rig.fake.take("agent.prompt").is_empty());
+        }
     }
 
     #[test]
-    fn an_agent_that_named_its_terminal_is_at_the_prompt_herdr_reads_off_the_title() {
-        let mut rig = rig(vec![], None);
-        rig.fake.on("agent.start", |agents| {
-            agents.last_mut().unwrap()["idle_by_title"] = json!(true);
-        });
-        let mut looks = 0;
-        rig.fake.on("agent.get", move |agents| {
-            looks += 1;
-            if looks == 3 {
-                agents.last_mut().unwrap()["terminal_title"] = json!("acme-api");
-            }
-        });
-        let launched = rig.ok(
-            "herdr_launch",
-            json!({"project": "acme-api", "title": "Titled", "message": "go"}),
-        );
-        assert_eq!(
-            (&launched["ready"], &launched["sent"]),
-            (&json!(true), &json!(true))
-        );
+    fn an_idle_herdr_reads_off_the_title_once_it_read_the_agent_otherwise_is_its_prompt() {
+        for (first_read, title) in [("working", "acme-api"), ("guessed", "✳ Claude Code")] {
+            let mut rig = rig(vec![], None);
+            rig.fake.on("agent.start", move |agents| {
+                let agent = agents.last_mut().unwrap();
+                agent["idle_by_title"] = json!(true);
+                if first_read == "guessed" {
+                    agent["idle_by_title"] = json!(false);
+                    agent["guessed_idle"] = json!(true);
+                }
+            });
+            let mut looks = 0;
+            rig.fake.on("agent.get", move |agents| {
+                looks += 1;
+                let agent = agents.last_mut().unwrap();
+                if looks == 3 && first_read == "working" {
+                    agent["idle_by_title"] = json!(false);
+                    agent["explained_as"] = json!("working");
+                }
+                if looks == 5 {
+                    agent["terminal_title"] = json!(title);
+                    agent["idle_by_title"] = json!(true);
+                    agent["guessed_idle"] = json!(false);
+                    agent.as_object_mut().unwrap().remove("explained_as");
+                }
+            });
+            let launched = rig.ok(
+                "herdr_launch",
+                json!({"project": "acme-api", "title": "Titled", "message": "go"}),
+            );
+            assert_eq!(
+                (&launched["ready"], &launched["sent"]),
+                (&json!(true), &json!(true)),
+                "{first_read}"
+            );
+        }
     }
 
     #[test]
@@ -4062,6 +4085,7 @@ mod tests {
     }
 
     const SESSION: &str = "5e55104d-0000-4000-8000-000000000001";
+    const OTHER_SESSION: &str = "5e55104d-0000-4000-8000-000000000002";
 
     fn reporting(pane: &str, status: &str, agent: &str, source: &str) -> Value {
         let mut reporting = fake_herdr::agent(pane, status, 3);
@@ -4072,16 +4096,20 @@ mod tests {
     }
 
     fn claude_said(rig: &Rig, said: &[(&str, &str)]) {
+        claude_said_in(&rig.server.env.transcripts.claude, SESSION, said);
+    }
+
+    fn claude_said_in(claude: &std::path::Path, session: &str, said: &[(&str, &str)]) {
         let lines: Vec<String> = said
             .iter()
             .map(|(role, text)| {
                 let message = json!({"role": role, "content": text});
-                json!({"type": role, "sessionId": SESSION, "message": message}).to_string()
+                json!({"type": role, "sessionId": session, "message": message}).to_string()
             })
             .collect();
-        let project = rig.server.env.transcripts.claude.join("projects/-src-acme");
+        let project = claude.join("projects/-src-acme");
         fs::create_dir_all(&project).unwrap();
-        fs::write(project.join(format!("{SESSION}.jsonl")), lines.join("\n")).unwrap();
+        fs::write(project.join(format!("{session}.jsonl")), lines.join("\n")).unwrap();
     }
 
     fn claude_session_file(rig: &Rig) -> std::path::PathBuf {
@@ -4165,8 +4193,60 @@ mod tests {
             agents[0]["agent_session"] =
                 reporting("w1:p1", "idle", "claude", "herdr:claude")["agent_session"].clone();
         });
-        let error = unreported.failure("herdr_send", sent);
+        let error = unreported.failure("herdr_send", sent.clone());
         assert_eq!(error["code"], "agent_prompt_stalled");
+
+        let mut unreadable = stalling(vec![reporting("w1:p1", "idle", "claude", "herdr:claude")]);
+        let claude = unreadable.server.env.transcripts.claude.clone();
+        unreadable.fake.on("agent.prompt", move |_| {
+            claude_said_in(&claude, SESSION, &[("user", "go"), ("assistant", "Went.")]);
+        });
+        let error = unreadable.failure("herdr_send", sent.clone());
+        assert_eq!(error["code"], "agent_prompt_stalled");
+
+        let mut switched = stalling(vec![reporting("w1:p1", "idle", "claude", "herdr:claude")]);
+        claude_said(&switched, &[("user", "hello"), ("assistant", "Hi.")]);
+        let claude = switched.server.env.transcripts.claude.clone();
+        claude_said_in(
+            &claude,
+            OTHER_SESSION,
+            &[("user", "go"), ("assistant", "Went.")],
+        );
+        switched.fake.on("agent.prompt", |agents| {
+            agents[0]["agent_session"]["value"] = json!(OTHER_SESSION);
+        });
+        let error = switched.failure("herdr_send", sent);
+        assert_eq!(error["code"], "agent_prompt_stalled");
+    }
+
+    #[test]
+    fn a_launch_whose_agent_reports_its_session_only_after_typing_is_judged_by_that_session() {
+        let fresh: &[(&str, &str)] = &[("user", "go"), ("assistant", "Went.")];
+        let resumed: &[(&str, &str)] = &[
+            ("user", "go"),
+            ("assistant", "Went."),
+            ("user", "go"),
+            ("assistant", "Went again."),
+        ];
+        for (said, sent) in [(fresh, true), (resumed, false)] {
+            let mut rig = stalling(vec![]);
+            let claude = rig.server.env.transcripts.claude.clone();
+            rig.fake.on("agent.prompt", move |agents| {
+                let agent = agents.last_mut().unwrap();
+                agent["agent"] = json!("claude");
+                agent["agent_session"] = json!({"source": "herdr:claude", "agent": "claude",
+                                               "kind": "id", "value": SESSION});
+                claude_said_in(&claude, SESSION, said);
+            });
+            let asked = json!({"project": "acme-api", "title": "Quick turn", "message": "go"});
+            if sent {
+                let launched = rig.ok("herdr_launch", asked);
+                assert_eq!(launched["sent"], true);
+            } else {
+                let error = rig.failure("herdr_launch", asked);
+                assert_eq!(error["code"], "agent_prompt_stalled");
+            }
+        }
     }
 
     #[test]

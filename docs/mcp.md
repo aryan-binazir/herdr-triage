@@ -310,7 +310,9 @@ missing that you turned the server off.
   sent: false`), nothing typed, and `next` says to read its screen before sending. That is also
   the answer for an agent Herdr can only ever guess at: pi or Antigravity without their Herdr
   integration (`herdr integration status`), and Codex set not to title its terminal, since the
-  title is where Herdr finds Codex idle and the shell's own title does not count. If its
+  title is where Herdr finds Codex idle. Herdr's rule for Codex takes any title, the shell's or a
+  launcher's too, so an idle read off the title counts only once Herdr has read the agent some
+  other way first: guessing, or working from the spinner Codex titles its start with. If its
   command exits instead, for example on a flag it does not know, the launch fails with
   `agent_start_failed` within a few seconds and the error carries what the pane printed.
 - **Git's own checks on a repository still apply**: one Git refuses, such as a checkout owned by
@@ -329,7 +331,9 @@ missing that you turned the server off.
 - **A send Herdr saw no turn start for** is still a message sent when the turn shows elsewhere:
   Herdr watches by looking every so often and can miss a turn that ends within a second. The
   server then checks whether Herdr has since recorded a finished turn, and whether the agent's
-  own session file holds the message as one more thing the user said. With neither, the send
+  own session file holds the message as one more thing the user said: the same session, read
+  before and after, or for a launch's first message, a session the new agent reported only after
+  the message was typed and that holds nothing else the user said. With neither, the send
   fails with `agent_prompt_stalled`, though the message was typed and the agent may have taken
   it; the error says to read the thread before sending again.
 - **A launch that fails partway** leaves what it opened (the worktree, the workspace) in place and
