@@ -3015,6 +3015,40 @@ mod tests {
     }
 
     #[test]
+    fn the_shells_echo_of_a_command_with_quoted_arguments_is_not_the_agents_screen() {
+        let mut rig = rig(vec![], None);
+        rig.config("harnesses:\n  claude:\n    args: [\"--add-dir\", \"/tmp/another project\"]\n");
+        let screen = rig.fake.screen.clone();
+        rig.fake.on("agent.start", move |_| {
+            let typed = "claude --add-dir '/tmp/another project'";
+            *screen.lock().unwrap() = format!("{typed}\n\nacme main $ {typed}\n");
+        });
+        let launched = rig.ok(
+            "herdr_launch",
+            json!({"project": "acme-api", "title": "Quoted", "message": "go",
+                   "harness": "claude"}),
+        );
+        assert_eq!(
+            (&launched["ready"], &launched["sent"]),
+            (&json!(true), &json!(false))
+        );
+        assert!(rig.fake.take("agent.prompt").is_empty());
+    }
+
+    #[test]
+    fn an_agent_whose_pane_moved_as_its_dialog_was_dismissed_is_answered_where_it_is() {
+        let mut rig = rig(vec![resumable("w1:p1", "blocked", 3)], None);
+        rig.fake.on("agent.wait", |agents| {
+            agents[0]["pane_id"] = json!("w2:p4");
+            agents[0]["agent_status"] = json!("idle");
+        });
+        let stopped = rig.ok("herdr_interrupt", json!({"thread": "w1:p1"}));
+        assert_eq!(stopped["open"], true);
+        assert_eq!(stopped["pane_id"], "w2:p4");
+        assert!(!stopped["next"].as_str().unwrap().contains("ended"));
+    }
+
+    #[test]
     fn an_agent_whose_prompt_is_up_by_the_first_look_is_ready() {
         let mut rig = rig(vec![], None);
         let screen = rig.fake.screen.clone();

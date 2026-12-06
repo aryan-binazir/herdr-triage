@@ -16,7 +16,7 @@ use super::checkout::{self, Linked};
 use super::config::{Config, HARNESSES, Selection};
 use crate::herdr::{self, Herdr, Reach, Refused, Repository, Workspace};
 use crate::picker::Item;
-use crate::session::{Outcome, Session};
+use crate::session::{Outcome, Session, shell_command};
 use crate::transcript::{self, Transcript};
 use crate::triage::{Action, Display, Park, Status, Want};
 
@@ -1041,10 +1041,8 @@ fn start_agent(call: &mut Call, start: &Value, deadline: Instant) -> Result<Up, 
     let words = [&start["kind"]]
         .into_iter()
         .chain(start["args"].as_array().into_iter().flatten());
-    let command = words
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let words: Vec<String> = words.filter_map(Value::as_str).map(str::to_owned).collect();
+    let command = shell_command(&words);
     let before = loop {
         let before = pane_text(call, pane_id, "visible", left(by)).unwrap_or_default();
         match call.request("agent.start", start, QUICK)? {
@@ -1771,34 +1769,35 @@ fn interrupt_tool(call: &mut Call, arguments: Value) -> Done {
     };
     // An agent whose startup dialog is dismissed exits a moment after Herdr shows it at rest.
     let until = Instant::now() + ENDS_WITHIN;
-    let mut ended = false;
-    while interrupted && (blocked || left.is_some()) && !ended {
+    let (mut ended, mut moved) = (false, false);
+    while interrupted && (blocked || left.is_some()) && !ended && !moved {
         let within = QUICK.min(until.saturating_duration_since(Instant::now()));
         let gone = match call.request("agent.get", &json!({"target": pane}), within.max(POLL))? {
             Ok(found) => found["agent"].is_null(),
             Err(refused) => refused.code == "agent_not_found",
         };
-        ended = gone || at_shell(call, &pane, within.max(POLL));
+        // A pane that moved took its agent along: the terminal is still listed, under another.
+        if gone {
+            let agents = call.herdr.agents().map_err(|error| call.late(error))?;
+            moved = agents.iter().any(|a| a.terminal_id == terminal);
+        }
+        ended = !moved && (gone || at_shell(call, &pane, within.max(POLL)));
         if Instant::now() >= until {
             break;
         }
         thread::sleep(POLL);
     }
-    // A pane that moved took its agent along: the terminal is still listed, under another pane.
-    let moved = left.is_some() && {
-        let agents = call.herdr.agents().map_err(|error| call.late(error))?;
-        agents.iter().any(|a| a.terminal_id == terminal)
-    };
-    if let Some(refused) = left.filter(|_| moved || !ended) {
+    if let Some(refused) = left.filter(|_| !ended) {
         return Err(refused.into());
     }
     let now = call.threads()?;
-    let (mut result, at_rest) = match now.pane(&pane) {
-        Ok((item, _)) => {
+    let key = format!("terminal:{terminal}");
+    let (mut result, at_rest) = match now.items.iter().find(|i| i.row.first_key() == key) {
+        Some(item) => {
             let blocked = item.row.display == Display::Blocked;
             (now.describe(item), after_interrupt(interrupted, blocked))
         }
-        Err(_) => (json!({"thread": threads.id(item), "open": false}), GONE),
+        None => (json!({"thread": threads.id(item), "open": false}), GONE),
     };
     result["interrupted"] = interrupted.into();
     result["next"] = if ended { ENDED } else { at_rest }.into();
