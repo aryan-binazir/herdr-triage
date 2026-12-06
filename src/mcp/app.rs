@@ -310,6 +310,19 @@ impl Call<'_> {
         hc_answer(args, &output)
     }
 
+    /// What core says of one terminal, asked as nobody: looked at by the terminal that started
+    /// it, a terminal's news counts as seen.
+    fn hc_get_as_nobody(&self, terminal: &str) -> Done {
+        let args = ["get", terminal, "--json"];
+        let within = self.left(self.app.patience)?;
+        let mut command = Command::new(&self.app.hc);
+        command.args(args).env_remove("HC_TERMINAL_ID");
+        let output = output_unless(command, within, self.stop)
+            .map_err(|error| not_run(&self.app.hc, &args, within, &error))?;
+        hc_ended_well(&args, &output)?;
+        hc_answer(&args, &output)
+    }
+
     fn hc_wait(&self, args: &[&str], patience: Duration) -> Result<Option<Value>, Failure> {
         let within = self.left(patience)?;
         match run(&self.app.hc, args, within, self.stop) {
@@ -417,7 +430,35 @@ impl Call<'_> {
     }
 
     fn listing(&self) -> Result<Listing, Failure> {
+        self.listed(self.herdr_app(&["ls"])?)
+    }
+
+    /// The app's list with every space's tabs and every tab's terminals in it: one it leaves
+    /// out is not known to be empty.
+    fn whole_listing(&self) -> Result<Listing, Failure> {
         let listed = self.herdr_app(&["ls"])?;
+        let lists = |of: &Value, each: &dyn Fn(&Value) -> bool| {
+            of.as_array().is_some_and(|all| all.iter().all(each))
+        };
+        let whole = lists(&listed["spaces"], &|space| {
+            lists(&space["tabs"], &|tab| {
+                lists(&tab["terminals"], &|terminal| {
+                    let address = |started: &Value| started.as_str().is_some_and(is_address);
+                    lists(&terminal["sub_agents"], &address)
+                })
+            })
+        });
+        if !whole {
+            return Err(Failure::new(
+                "herdr_unavailable",
+                "`herdr-app ls` did not list every space's tabs and terminals, and the terminals \
+                 those started, so nothing was removed: one of them could be in that folder.",
+            ));
+        }
+        self.listed(listed)
+    }
+
+    fn listed(&self, listed: Value) -> Result<Listing, Failure> {
         let listing: Result<Listing, _> = serde_json::from_value(listed);
         let listing = listing.map_err(|error| {
             Failure::new(
@@ -578,6 +619,9 @@ struct Terminal {
     pane: Option<String>,
     status: Option<String>,
     app: Option<String>,
+    /// The terminals this one started, which may have no pane of their own.
+    #[serde(default)]
+    sub_agents: Value,
 }
 
 #[derive(Clone, Copy)]
@@ -1128,7 +1172,7 @@ fn triage_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_remove_worktree",
             title: "Remove a worktree",
-            description: "Delete a linked Git worktree's folder and close every space open on it: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. A space elsewhere with a terminal in that folder is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a terminal of your space is in (`own_workspace`). Refused, with nothing removed, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any space with a terminal in that folder, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. `force` removes it anyway: it ends every agent in the space it closes, leaves those of a space it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
+            description: "Delete a linked Git worktree's folder and close every space open on it: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. A space elsewhere with a terminal in that folder is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a terminal of your space is in (`own_workspace`), and never while the app or core does not say where every terminal the app shows is (`herdr_unavailable`): `force` overrides neither. Refused, with nothing removed, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any space with a terminal in that folder, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. `force` removes it anyway: it ends every agent in the space it closes, leaves those of a space it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
             properties: remove_worktree_properties(),
             required: &["path"],
             read_only: false,
@@ -2472,14 +2516,164 @@ fn triage(call: &Call, args: &Organize) -> Done {
     Ok(json!({"done": true, "thread": thread, "notes": []}))
 }
 
-fn unplaced(terminal: &str) -> Failure {
+fn unplaced(terminal: &str, why: &str) -> Failure {
     Failure::new(
         "herdr_unavailable",
         format!(
-            "core's listing does not say where the terminal `{terminal}` the app shows is, so \
+            "core does not say where the terminal `{terminal}` the app shows is ({why}), so \
              nothing was removed: it could be in that folder. Try again, or once it is closed."
         ),
     )
+}
+
+/// What core's replies about a terminal say together: in the worktree when a folder any of them
+/// names, its shell's or its program's, is one in it. Only a reply that names both as folders
+/// that exist places it at all: `None` rules nothing out.
+fn runs_in(worktree: &Linked, terminal: &str, replies: &[&Value]) -> Option<bool> {
+    let (mut placed, mut inside) = (false, false);
+    for got in replies.iter().filter(|got| got["address"] == terminal) {
+        let folders = [&got["cwd"], &got["foreground"]["cwd"]].map(|folder| {
+            let folder = Path::new(folder.as_str()?);
+            let found = folder
+                .is_absolute()
+                .then(|| fs::canonicalize(folder).ok())?;
+            found.filter(|found| found.is_dir())
+        });
+        let mut found = folders.iter().flatten();
+        inside |= found.any(|folder| folder.starts_with(&worktree.path));
+        placed |= folders.iter().all(Option::is_some);
+    }
+    placed.then_some(inside)
+}
+
+struct Shown<'l> {
+    space: &'l Space,
+    address: &'l str,
+    state: String,
+    runs_there: bool,
+}
+
+/// Every terminal here the app shows, in a pane or as one a shown terminal started however far
+/// down, once for each space it is shown in: where core puts it and what it says it is doing.
+/// Core's listing says of each what `hc get` does; one it does not place is asked for alone,
+/// as nobody.
+fn shown_terminals<'l>(
+    call: &Call,
+    worktree: &Linked,
+    listing: &'l Listing,
+    core: &'l [Value],
+) -> Result<Vec<Shown<'l>>, Failure> {
+    type Entry<'l> = (&'l Space, &'l str, Option<&'l Terminal>);
+    fn add<'l>(shown: &mut Vec<Entry<'l>>, entry: Entry<'l>) {
+        let known = |(space, address, _): &Entry| space.id == entry.0.id && *address == entry.1;
+        if !shown.iter().any(known) {
+            shown.push(entry);
+        }
+    }
+    let mut shown: Vec<Entry> = Vec::new();
+    for space in &listing.spaces {
+        for terminal in space.tabs.iter().flat_map(|tab| &tab.terminals) {
+            add(&mut shown, (space, &terminal.address, Some(terminal)));
+            let started = terminal.sub_agents.as_array().into_iter().flatten();
+            for address in started.filter_map(Value::as_str) {
+                add(&mut shown, (space, address, None));
+            }
+        }
+    }
+    // The app lists only the terminals a shown one started itself: core names the parent of
+    // each, so those further down, here or on another machine, are found there.
+    let mut found = 0;
+    while found < shown.len() {
+        let (space, parent, _) = shown[found];
+        found += 1;
+        for got in core.iter().filter(|got| got["parent"] == parent) {
+            let Some(address) = got["address"].as_str().filter(|a| is_address(a)) else {
+                let why = "core lists a terminal it started with no address";
+                return Err(unplaced(parent, why));
+            };
+            add(&mut shown, (space, address, None));
+        }
+    }
+    // A pane is where its space is; a terminal shown only as started, where its address says.
+    let here = |space: &Space, address: &str, pane: Option<&Terminal>| match pane {
+        Some(_) => space.machine.is_none(),
+        None => !address.contains('/'),
+    };
+    let shown: Vec<_> = (shown.into_iter())
+        .filter(|(space, address, pane)| here(space, address, *pane))
+        .collect();
+    let mut places: Vec<(&str, bool, String)> = Vec::new();
+    for (_, address, _) in &shown {
+        if places.iter().any(|(known, ..)| known == address) {
+            continue;
+        }
+        let mut replies: Vec<&Value> = (core.iter())
+            .filter(|got| got["address"] == *address)
+            .collect();
+        if !replies.iter().any(|got| got["cwd"].is_string()) {
+            return Err(unplaced(address, "its listing leaves it out"));
+        }
+        let asked;
+        if runs_in(worktree, address, &replies).is_none() {
+            let alone = call.hc_get_as_nobody(address);
+            asked = alone.map_err(|failure| unplaced(address, &failure.message))?;
+            replies.push(&asked);
+        }
+        let Some(runs_there) = runs_in(worktree, address, &replies) else {
+            let why = "it names no folder that is there for both its shell and its program";
+            return Err(unplaced(address, why));
+        };
+        let said = |got: &Value| got["status"]["state"].as_str().map(str::to_owned);
+        let said: Vec<String> = replies.iter().filter_map(|got| said(got)).collect();
+        // However many places the app shows it in, a terminal is in one state: the busiest
+        // core or any of them gives it, since a removal is no place to trust a lagging word.
+        let mut states: Vec<&str> = said.iter().map(String::as_str).collect();
+        let local = listing
+            .spaces
+            .iter()
+            .filter(|space| space.machine.is_none());
+        let panes = local.flat_map(|space| space.tabs.iter().flat_map(|tab| &tab.terminals));
+        let panes = panes.filter(|terminal| terminal.address == *address);
+        states.extend(panes.filter_map(|terminal| terminal.status.as_deref()));
+        let busy = |state: &str| matches!(state, "working" | "blocked");
+        let state = match states.iter().find(|state| busy(state)) {
+            Some(busy) => busy,
+            // The app shows a terminal that reports an error as blocked.
+            None if states.contains(&"error") => "blocked",
+            None => "",
+        };
+        places.push((address, runs_there, state.to_owned()));
+    }
+    let shown = shown.into_iter().filter_map(|(space, address, _)| {
+        let (_, runs_there, state) = places.iter().find(|(known, ..)| *known == address)?;
+        Some(Shown {
+            space,
+            address,
+            state: state.clone(),
+            runs_there: *runs_there,
+        })
+    });
+    Ok(shown.collect())
+}
+
+/// `t7`, or `rohan/t7` for one on another machine: core's address for a terminal, by its
+/// rules for ids and names.
+fn is_address(address: &str) -> bool {
+    let id = |id: &str| {
+        let counted = |rest: &str| {
+            rest.bytes()
+                .all(|b| b"0123456789bcdfghjkmnpqrstvwxyz".contains(&b))
+        };
+        id.strip_prefix('t')
+            .is_some_and(|rest| rest.starts_with(|c: char| matches!(c, '1'..='9')) && counted(rest))
+    };
+    let Some((machine, here)) = address.split_once('/') else {
+        return id(address);
+    };
+    let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_.".contains(c);
+    let starts = machine.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let named = starts && machine.len() <= 32 && machine.chars().all(allowed) && !id(machine);
+    named && id(here)
 }
 
 fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
@@ -2490,39 +2684,21 @@ fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
     } else {
         worktree.at_risk()?
     };
-    let listing = call.listing()?;
+    let unknown = |failure: Failure| Failure::new("herdr_unavailable", failure.message);
+    let listing = call.whole_listing().map_err(unknown)?;
     let on_it = |space: &Space| {
         let here = space.folder.as_deref().filter(|_| space.machine.is_none());
         here.is_some_and(|here| worktree.holds(here))
     };
-    let runs_there = |got: &Value| {
-        let folders = [&got["cwd"], &got["foreground"]["cwd"]];
-        let mut folders = folders.into_iter().filter_map(Value::as_str);
-        folders.any(|folder| worktree.holds(folder))
-    };
     let spaces = listing.spaces.iter().filter(|space| on_it(space));
     let spaces: Vec<&str> = spaces.map(|space| space.id.as_str()).collect();
-    let core = call.core_terminals()?;
-    let mut terminals = Vec::new();
+    let core = call.core_terminals().map_err(unknown)?;
+    let terminals = shown_terminals(call, &worktree, &listing, &core)?;
     let mut with_a_terminal_there: Vec<&str> = Vec::new();
-    for space in listing
-        .spaces
-        .iter()
-        .filter(|space| space.machine.is_none())
-    {
-        let shown = space.tabs.iter().flat_map(|tab| &tab.terminals);
-        for terminal in shown {
-            let placed =
-                |got: &&Value| got["address"] == *terminal.address && got["cwd"].is_string();
-            let Some(got) = core.iter().find(placed) else {
-                return Err(unplaced(&terminal.address));
-            };
-            let id = space.id.as_str();
-            let folder_is_elsewhere = !spaces.contains(&id);
-            if runs_there(got) && folder_is_elsewhere && !with_a_terminal_there.contains(&id) {
-                with_a_terminal_there.push(id);
-            }
-            terminals.push((space, terminal, got));
+    for shown in terminals.iter().filter(|shown| shown.runs_there) {
+        let id = shown.space.id.as_str();
+        if !spaces.contains(&id) && !with_a_terminal_there.contains(&id) {
+            with_a_terminal_there.push(id);
         }
     }
     let there = |space: &Space| {
@@ -2530,24 +2706,30 @@ fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
         spaces.contains(&id) || with_a_terminal_there.contains(&id)
     };
     if let Some(own) = call.app.caller_terminal.as_deref() {
-        let Ok(got) = call.hc(&["get", own, "--json"]) else {
-            return Err(Failure::new(
+        let nowhere = || {
+            Failure::new(
                 "herdr_unavailable",
                 "core did not say where you are running, so nothing was removed: the worktree \
                  could have been your own.",
-            ));
+            )
         };
-        if runs_there(&got) || listing.space_of(own).is_some_and(there) {
+        let asked = call.hc_get_as_nobody(own).map_err(|_| nowhere())?;
+        runs_in(&worktree, own, &[&asked]).ok_or_else(nowhere)?;
+        let mut replies: Vec<&Value> = core.iter().filter(|got| got["address"] == own).collect();
+        replies.push(&asked);
+        let runs_there = runs_in(&worktree, own, &replies).ok_or_else(nowhere)?;
+        let mut shown = terminals.iter().filter(|shown| shown.address == own);
+        if runs_there || shown.any(|shown| shown.runs_there || there(shown.space)) {
             return Err(own_worktree());
         }
     }
     if !args.force {
         let on_it = terminals
             .iter()
-            .filter(|(space, _, got)| there(space) || runs_there(got));
-        let busy = on_it.filter_map(|(space, terminal, got)| {
-            let ends = spaces.contains(&space.id.as_str());
-            busy_agent(&terminal.address, status(terminal, got), ends)
+            .filter(|shown| there(shown.space) || shown.runs_there);
+        let busy = on_it.filter_map(|shown| {
+            let ends = spaces.contains(&shown.space.id.as_str());
+            busy_agent(shown.address, &shown.state, ends)
         });
         let reasons: Vec<Failure> = busy.chain(at_risk).collect();
         if let Some(refusal) = checkout::refusal(reasons) {
@@ -2911,6 +3093,14 @@ exit 0
         fn core_has(&self, terminal: &str, labels: &Value, state: &str) {
             let got = json!({"address": terminal, "cwd": "/src/alpha", "labels": labels,
                 "state": "live", "status": {"app": "pi", "state": state},
+                "status_ms": STATUS_MS, "turn": 2});
+            self.says(&format!("hc get {terminal}"), &got);
+        }
+
+        /// Core says the terminal's shell and the program in it are both in `folder`.
+        fn core_has_at(&self, terminal: &str, state: &str, folder: &Path) {
+            let got = json!({"address": terminal, "cwd": folder, "foreground": {"cwd": folder},
+                "labels": {}, "state": "live", "status": {"app": "pi", "state": state},
                 "status_ms": STATUS_MS, "turn": 2});
             self.says(&format!("hc get {terminal}"), &got);
         }
@@ -6759,7 +6949,11 @@ exit 0
         spaces[1]["tabs"][0]["terminals"][0]["status"] = json!("idle");
         spaces.push(space("sp4", "fix-src", inside.to_str().unwrap(), tabs));
         rig.shows(&listing["spaces"]);
-        rig.core_has("t2", &json!({}), "idle");
+        for elsewhere in ["t1", "t9", "t3"] {
+            rig.core_has_at(elsewhere, "idle", &acme);
+        }
+        rig.core_has_at("t2", "idle", &fix);
+        rig.core_has_at("t4", "idle", &inside);
         rig.core_lists();
         rig.ran();
         (acme, fix)
@@ -6867,11 +7061,9 @@ exit 0
     fn a_worktree_core_says_an_agent_is_busy_in_or_git_says_holds_work_is_kept_unless_forced() {
         let rig = rig();
         let (acme, fix) = two_spaces_on_a_worktree(&rig);
-        rig.core_has("t2", &json!({}), "working");
-        rig.core_has("t4", &json!({}), "blocked");
-        let in_its_folder = json!({"address": "t3", "cwd": fix.join("src"), "labels": {},
-            "status": {"app": "pi", "state": "working"}, "status_ms": STATUS_MS, "turn": 2});
-        rig.says("hc get t3", &in_its_folder);
+        rig.core_has_at("t2", "working", &fix);
+        rig.core_has_at("t4", "blocked", &fix.join("src"));
+        rig.core_has_at("t3", "working", &fix.join("src"));
         fs::write(fix.join("notes.txt"), "kept only here").unwrap();
         git(
             &fix,
@@ -6933,9 +7125,8 @@ exit 0
         assert_eq!(unplaced["code"], "herdr_unavailable");
 
         rig.caller_terminal = Some("t3");
-        let in_its_folder = json!({"address": "t3", "cwd": fix.join("src"), "labels": {},
-            "status": {"app": "pi", "state": "idle"}, "status_ms": STATUS_MS, "turn": 2});
-        rig.says("hc get t3", &in_its_folder);
+        rig.core_has_at("t3", "idle", &fix.join("src"));
+        rig.core_lists();
         let inside = rig.failure("herdr_remove_worktree", arguments.clone());
         assert_eq!(
             inside["code"], "own_workspace",
@@ -6945,6 +7136,7 @@ exit 0
             "labels": {}, "status": {"app": "pi", "state": "idle"}, "status_ms": STATUS_MS,
             "turn": 2});
         rig.says("hc get t3", &editing_there);
+        rig.core_lists();
         let inside = rig.failure("herdr_remove_worktree", arguments.clone());
         assert_eq!(
             inside["code"], "own_workspace",
@@ -6959,12 +7151,9 @@ exit 0
     #[test]
     fn a_space_with_a_terminal_in_the_worktree_is_guarded_whole_and_left_open_by_name() {
         let mut rig = rig();
-        let (_, fix) = two_spaces_on_a_worktree(&rig);
-        rig.says(
-            "hc get t9",
-            &json!({"address": "t9", "cwd": fix.join("src")}),
-        );
-        rig.core_has("t1", &json!({}), "working");
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        rig.core_has_at("t9", "idle", &fix.join("src"));
+        rig.core_has_at("t1", "working", &acme);
         rig.core_lists();
 
         let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
@@ -6978,7 +7167,7 @@ exit 0
         let asked_one_by_one = |ran: &String| ran.starts_with("hc get ");
         assert!(
             !rig.ran().iter().any(asked_one_by_one),
-            "asking core for one terminal marks its news seen"
+            "core's listing placed every terminal"
         );
 
         let listed = fs::read_to_string(rig.at("hc.--json")).unwrap();
@@ -7023,6 +7212,582 @@ exit 0
             "{removed}"
         );
         assert_eq!(closed(&rig).len(), 2);
+    }
+
+    /// Replies that do not place `t3`, the last two standing for one that is no JSON and for
+    /// none.
+    fn not_placing_t3(acme: &Path, fix: &Path) -> Vec<(&'static str, Value)> {
+        let gone = acme.join("gone");
+        let a_file = acme.join("a-file");
+        fs::write(&a_file, "").unwrap();
+        let said = |cwd: Value, foreground: Value| {
+            json!({"address": "t3", "cwd": cwd, "foreground": foreground, "labels": {},
+                "state": "live", "status": {"app": "pi", "state": "working"},
+                "status_ms": STATUS_MS, "turn": 2})
+        };
+        let there = json!({"cwd": acme});
+        let mut no_program = said(json!(acme), Value::Null);
+        no_program.as_object_mut().unwrap().remove("foreground");
+        let mut another = said(json!(acme), there.clone());
+        another["address"] = json!("t1");
+        vec![
+            ("a shell in no folder", said(json!(""), there.clone())),
+            (
+                "a shell in a blank folder",
+                said(json!("  "), there.clone()),
+            ),
+            (
+                "a shell in a relative folder",
+                said(json!("elsewhere/fix"), there.clone()),
+            ),
+            (
+                "a shell in a folder that is not there",
+                said(json!(gone), there.clone()),
+            ),
+            (
+                "a shell in a folder that is no text",
+                said(json!(7), there.clone()),
+            ),
+            ("a shell in a null folder", said(Value::Null, there.clone())),
+            ("no program", no_program),
+            (
+                "a shell inside and no program",
+                json!({"address": "t3", "cwd": fix.join("src"), "labels": {},
+                    "status": {"app": "pi", "state": "idle"}}),
+            ),
+            ("a program that is null", said(json!(acme), Value::Null)),
+            ("a program with no folder", said(json!(acme), json!({}))),
+            (
+                "a program in no folder",
+                said(json!(acme), json!({"cwd": ""})),
+            ),
+            (
+                "a program in a null folder",
+                said(json!(acme), json!({"cwd": null})),
+            ),
+            (
+                "a program in a relative folder",
+                said(json!(acme), json!({"cwd": "."})),
+            ),
+            (
+                "a program in a folder that is not there",
+                said(json!(acme), json!({"cwd": gone})),
+            ),
+            (
+                "a program in what is no folder",
+                said(json!(acme), json!({"cwd": a_file})),
+            ),
+            ("another terminal", another),
+            ("no terminal", json!({})),
+            ("a list", json!([])),
+            ("no JSON", Value::Null),
+            ("a failure", Value::Null),
+        ]
+    }
+
+    #[test]
+    fn a_terminal_core_lists_without_placing_it_is_asked_for_alone() {
+        let rig = rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        let whole = fs::read_to_string(rig.at("hc.--json")).unwrap();
+        rig.core_has_at("t3", "working", &fix.join("src"));
+        for (why, reply) in not_placing_t3(&acme, &fix) {
+            let mut listed: Value = serde_json::from_str(&whole).unwrap();
+            assert_eq!(listed["terminals"][3]["address"], "t3");
+            let started_there = json!({"address": "t3", "cwd": acme});
+            listed["terminals"][3] = if reply.is_null() {
+                started_there
+            } else {
+                reply
+            };
+            rig.says("hc --json", &listed);
+            let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+            let not_listed = [
+                "a shell in a folder that is no text",
+                "a shell in a null folder",
+                "another terminal",
+                "no terminal",
+                "a list",
+            ];
+            if not_listed.contains(&why) {
+                assert_eq!(kept["code"], "herdr_unavailable", "listed as {why}");
+            } else {
+                assert_eq!(kept["code"], "agent_working", "listed as {why}: {kept}");
+                let said = kept["message"].as_str().unwrap();
+                assert!(said.contains("The agent `t3` there is working"), "{said}");
+            }
+            assert!(fix.is_dir(), "listed as {why}");
+        }
+    }
+
+    #[test]
+    fn a_worktree_is_kept_while_core_does_not_say_where_a_terminal_the_app_shows_is() {
+        let rig = rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        let listed = fs::read_to_string(rig.at("hc.--json")).unwrap();
+        let mut listed: Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(listed["terminals"][3]["address"], "t3");
+        listed["terminals"][3] = json!({"address": "t3", "cwd": acme});
+        rig.says("hc --json", &listed);
+        for (why, reply) in not_placing_t3(&acme, &fix) {
+            match why {
+                "no JSON" => fs::write(rig.at("hc.get.t3"), "not JSON").unwrap(),
+                "a failure" => rig.fails("hc get t3", 1, "core is busy"),
+                _ => rig.says("hc get t3", &reply),
+            }
+            for force in [false, true] {
+                let arguments = json!({"path": fix, "force": force});
+                let kept = rig.failure("herdr_remove_worktree", arguments);
+                assert_eq!(kept["code"], "herdr_unavailable", "{why}: {kept}");
+                let said = kept["message"].as_str().unwrap();
+                assert!(said.contains("`t3`"), "{why}: {said}");
+                assert!(fix.is_dir(), "{why}");
+            }
+        }
+        assert!(closed(&rig).is_empty());
+    }
+
+    #[test]
+    fn a_terminal_one_the_app_shows_started_is_placed_as_those_it_shows_are() {
+        let mut rig = rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let mut listing: Value = serde_json::from_str(&listed).unwrap();
+        let shows = |started: Value, listing: &mut Value| {
+            listing["spaces"][2]["tabs"][0]["terminals"][0]["sub_agents"] = started;
+            rig.says("herdr-app ls", listing);
+        };
+        for no_list in [json!("t5"), json!([7]), json!({"t5": true})] {
+            shows(no_list.clone(), &mut listing);
+            for force in [false, true] {
+                let arguments = json!({"path": fix, "force": force});
+                let kept = rig.failure("herdr_remove_worktree", arguments);
+                assert_eq!(kept["code"], "herdr_unavailable", "{no_list}");
+            }
+        }
+        shows(json!(["t5"]), &mut listing);
+        let unlisted = rig.failure("herdr_remove_worktree", json!({"path": fix, "force": true}));
+        assert_eq!(unlisted["code"], "herdr_unavailable");
+        assert!(unlisted["message"].as_str().unwrap().contains("`t5`"));
+
+        let lists = |rig: &Rig, started: &Path| {
+            rig.core_has_at("t5", "working", started);
+            let got = fs::read_to_string(rig.at("hc.get.t5")).unwrap();
+            let got: Value = serde_json::from_str(&got).unwrap();
+            rig.core_lists();
+            let listed = fs::read_to_string(rig.at("hc.--json")).unwrap();
+            let mut listed: Value = serde_json::from_str(&listed).unwrap();
+            listed["terminals"].as_array_mut().unwrap().push(got);
+            rig.says("hc --json", &listed);
+        };
+        lists(&rig, &fix.join("src"));
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(kept["code"], "agent_working");
+        let said = kept["message"].as_str().unwrap();
+        assert!(said.contains("The agent `t5` there is working"), "{said}");
+        assert!(fix.is_dir());
+
+        rig.core_has_at("t3", "idle", &fix.join("src"));
+        lists(&rig, &acme);
+        rig.caller_terminal = Some("t5");
+        let own = rig.failure("herdr_remove_worktree", json!({"path": fix, "force": true}));
+        assert_eq!(
+            own["code"], "own_workspace",
+            "started by a terminal that is in the worktree"
+        );
+        rig.caller_terminal = None;
+
+        rig.core_has_at("t3", "idle", &acme);
+        lists(&rig, &acme);
+        let removed = rig.ok("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(removed["left_open"], json!([]));
+    }
+
+    #[test]
+    fn a_worktree_is_kept_when_the_apps_list_leaves_out_its_spaces_tabs_or_terminals() {
+        let rig = rig();
+        let (_, fix) = two_spaces_on_a_worktree(&rig);
+        let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let whole: Value = serde_json::from_str(&listed).unwrap();
+        let mut no_tabs = whole.clone();
+        no_tabs["spaces"][1].as_object_mut().unwrap().remove("tabs");
+        let mut no_terminals = whole.clone();
+        let tab = no_terminals["spaces"][1]["tabs"][0].as_object_mut();
+        tab.unwrap().remove("terminals");
+        let mut null_terminals = whole.clone();
+        null_terminals["spaces"][1]["tabs"][0]["terminals"] = Value::Null;
+        let mut no_started = whole.clone();
+        let pane = no_started["spaces"][1]["tabs"][0]["terminals"][0].as_object_mut();
+        pane.unwrap().remove("sub_agents");
+        let mut null_started = whole.clone();
+        null_started["spaces"][1]["tabs"][0]["terminals"][0]["sub_agents"] = Value::Null;
+        let no_address = |address: &str| {
+            let mut listing = whole.clone();
+            listing["spaces"][1]["tabs"][0]["terminals"][0]["sub_agents"] = json!([address]);
+            listing
+        };
+        for not_its_spaces in [
+            json!({}),
+            json!([]),
+            json!({"spaces": null}),
+            json!({"spaces": {}}),
+            json!({"spaces": [7]}),
+            no_tabs,
+            no_terminals,
+            null_terminals,
+            no_started,
+            null_started,
+            no_address("/"),
+            no_address("bad!/t7"),
+            no_address("far/t1a"),
+            no_address("t7/t8"),
+        ] {
+            rig.says("herdr-app ls", &not_its_spaces);
+            for force in [false, true] {
+                let arguments = json!({"path": fix, "force": force});
+                let kept = rig.failure("herdr_remove_worktree", arguments);
+                assert_eq!(kept["code"], "herdr_unavailable", "{not_its_spaces}");
+                assert!(fix.is_dir(), "{not_its_spaces}");
+            }
+        }
+        rig.says("herdr-app ls", &whole);
+        let removed = rig.ok("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(removed["removed"], true);
+    }
+
+    #[test]
+    fn a_worktree_is_kept_while_core_does_not_say_where_the_caller_is() {
+        let mut rig = rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        rig.caller_terminal = Some("t77");
+        let arguments = json!({"path": fix, "force": true});
+        let in_its_shell = json!({"address": "t77", "cwd": acme});
+        for nowhere in [
+            "not JSON".to_owned(),
+            "{}".to_owned(),
+            "[]".to_owned(),
+            in_its_shell.to_string(),
+        ] {
+            fs::write(rig.at("hc.get.t77"), &nowhere).unwrap();
+            for force in [false, true] {
+                let arguments = json!({"path": fix, "force": force});
+                let kept = rig.failure("herdr_remove_worktree", arguments);
+                assert_eq!(kept["code"], "herdr_unavailable", "{nowhere}");
+                let said = kept["message"].as_str().unwrap();
+                assert!(said.contains("where you are running"), "{nowhere}: {said}");
+                assert!(fix.is_dir(), "{nowhere}");
+            }
+        }
+        rig.core_has_at("t77", "working", &acme);
+        let removed = rig.ok("herdr_remove_worktree", arguments);
+        assert_eq!(removed["removed"], true);
+    }
+
+    /// Core's listing as `core_lists` writes it, with `rows` put in place of, or after, those
+    /// for the same terminals.
+    fn core_lists_also(rig: &Rig, rows: &[Value]) {
+        rig.core_lists();
+        let listed = fs::read_to_string(rig.at("hc.--json")).unwrap();
+        let mut listed: Value = serde_json::from_str(&listed).unwrap();
+        let terminals = listed["terminals"].as_array_mut().unwrap();
+        terminals.retain(|row| !rows.iter().any(|new| new["address"] == row["address"]));
+        terminals.extend(rows.iter().cloned());
+        rig.says("hc --json", &listed);
+    }
+
+    fn row(address: &str, state: &str, cwd: &Path, program_in: Option<&Path>) -> Value {
+        let mut row = json!({"address": address, "cwd": cwd, "labels": {}, "state": "live",
+            "status": {"app": "pi", "state": state}, "status_ms": STATUS_MS, "turn": 2});
+        if let Some(folder) = program_in {
+            row["foreground"] = json!({"cwd": folder});
+        }
+        row
+    }
+
+    fn started_by(rig: &Rig, space: usize, started: &Value) {
+        let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let mut listing: Value = serde_json::from_str(&listed).unwrap();
+        listing["spaces"][space]["tabs"][0]["terminals"][0]["sub_agents"] = started.clone();
+        rig.says("herdr-app ls", &listing);
+    }
+
+    #[test]
+    fn what_either_of_cores_replies_says_of_a_terminal_counts() {
+        let rig = rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        let inside = fix.join("src");
+
+        core_lists_also(&rig, &[row("t3", "working", &acme, None)]);
+        let no_status = json!({"address": "t3", "cwd": acme, "foreground": {"cwd": inside}});
+        rig.says("hc get t3", &no_status);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(
+            kept["code"], "agent_working",
+            "the listing's busy state: {kept}"
+        );
+
+        core_lists_also(&rig, &[row("t3", "working", &inside, None)]);
+        rig.says("hc get t3", &row("t3", "idle", &acme, Some(&acme)));
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(
+            kept["code"], "agent_working",
+            "the listing's folder: {kept}"
+        );
+
+        let twice = [
+            row("t3", "working", &acme, Some(&acme)),
+            row("t3", "working", &acme, Some(&inside)),
+        ];
+        core_lists_also(&rig, &twice);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(kept["code"], "agent_working", "a second row: {kept}");
+        assert!(fix.is_dir());
+    }
+
+    #[test]
+    fn the_caller_is_asked_for_alone_though_cores_listing_places_it() {
+        let mut rig = rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        rig.caller_terminal = Some("t3");
+        core_lists_also(&rig, &[row("t3", "idle", &acme, Some(&acme))]);
+        rig.says("hc get t3", &row("t3", "idle", &acme, Some(&fix)));
+        let own = rig.failure("herdr_remove_worktree", json!({"path": fix, "force": true}));
+        assert_eq!(own["code"], "own_workspace");
+        assert!(fix.is_dir());
+    }
+
+    #[test]
+    fn a_terminal_shown_in_two_spaces_is_guarded_by_each() {
+        let rig = rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let mut listing: Value = serde_json::from_str(&listed).unwrap();
+        let tab = json!(tab("tb5", "2", false, json!([agent("t4", "blocked")])));
+        listing["spaces"][2]["tabs"]
+            .as_array_mut()
+            .unwrap()
+            .push(tab);
+        rig.says("herdr-app ls", &listing);
+        core_lists_also(&rig, &[row("t4", "blocked", &acme, Some(&acme))]);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(kept["code"], "agent_blocked", "{kept}");
+        assert!(fix.is_dir());
+    }
+
+    #[test]
+    fn a_terminal_started_further_down_or_on_another_machine_is_placed_by_its_own_address() {
+        let rig = rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        let inside = fix.join("src");
+
+        started_by(&rig, 2, &json!(["t5"]));
+        let mut child = row("t5", "idle", &acme, Some(&acme));
+        child["parent"] = json!("t3");
+        let mut grandchild = row("t6", "working", &inside, Some(&inside));
+        grandchild["parent"] = json!("t5");
+        core_lists_also(&rig, &[child.clone(), grandchild]);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(kept["code"], "agent_working", "{kept}");
+        let said = kept["message"].as_str().unwrap();
+        assert!(said.contains("The agent `t6` there is working"), "{said}");
+
+        let mut erred = row("t6", "error", &inside, Some(&inside));
+        erred["parent"] = json!("t5");
+        core_lists_also(&rig, &[child.clone(), erred]);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(kept["code"], "agent_blocked", "shown as blocked: {kept}");
+
+        let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let mut listing: Value = serde_json::from_str(&listed).unwrap();
+        listing["spaces"][2]["machine"] = json!("far");
+        listing["spaces"][2]["tabs"][0]["terminals"][0]["terminal"] = json!("far/t3");
+        rig.says("herdr-app ls", &listing);
+        core_lists_also(&rig, &[row("t5", "working", &inside, Some(&inside))]);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(
+            kept["code"], "agent_working",
+            "a terminal here under one far off"
+        );
+
+        started_by(&rig, 0, &json!(["far/t8"]));
+        listing["spaces"][2]["tabs"][0]["terminals"][0]["sub_agents"] = json!([]);
+        let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let mut here: Value = serde_json::from_str(&listed).unwrap();
+        here["spaces"][2] = listing["spaces"][2].clone();
+        rig.says("herdr-app ls", &here);
+        core_lists_also(&rig, &[]);
+        rig.ran();
+        let removed = rig.ok("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(removed["removed"], true);
+        let far = |ran: &String| ran.contains("far/");
+        assert!(
+            !rig.ran().iter().any(far),
+            "nothing is asked of another machine"
+        );
+    }
+
+    #[test]
+    fn a_pane_keeps_its_own_state_where_the_app_also_shows_it_as_started() {
+        let rig = rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        started_by(&rig, 0, &json!(["t4"]));
+        let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let mut listing: Value = serde_json::from_str(&listed).unwrap();
+        listing["spaces"][3]["tabs"][0]["terminals"][0]["status"] = json!("blocked");
+        rig.says("herdr-app ls", &listing);
+        let no_status = json!({"address": "t4", "cwd": acme, "foreground": {"cwd": acme}});
+        core_lists_also(&rig, &[no_status]);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(kept["code"], "agent_blocked", "{kept}");
+        assert!(fix.is_dir());
+    }
+
+    #[test]
+    fn terminals_started_further_down_are_found_through_another_machine_and_every_space() {
+        let rig = rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        let inside = fix.join("src");
+        started_by(&rig, 2, &json!(["far/t2"]));
+        let far = json!({"address": "far/t2", "parent": "t3"});
+        let mut below = row("t7", "working", &inside, Some(&inside));
+        below["parent"] = json!("far/t2");
+        core_lists_also(&rig, &[far, below]);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(kept["code"], "agent_working", "{kept}");
+        let said = kept["message"].as_str().unwrap();
+        assert!(said.contains("The agent `t7` there is working"), "{said}");
+
+        started_by(&rig, 2, &json!([]));
+        let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let mut listing: Value = serde_json::from_str(&listed).unwrap();
+        let tab = json!(tab("tb5", "2", false, json!([agent("t3", "idle")])));
+        listing["spaces"][3]["tabs"]
+            .as_array_mut()
+            .unwrap()
+            .push(tab);
+        rig.says("herdr-app ls", &listing);
+        let mut started = row("t5", "working", &acme, Some(&acme));
+        started["parent"] = json!("t3");
+        core_lists_also(&rig, &[started]);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(kept["code"], "agent_working", "in its second space: {kept}");
+        let said = kept["message"].as_str().unwrap();
+        assert!(said.contains("The agent `t5` there is working"), "{said}");
+
+        for address in [
+            Value::Null,
+            json!("/"),
+            json!("far/"),
+            json!("bad!/t7"),
+            json!("far/t1a"),
+        ] {
+            let row = json!({"address": address, "parent": "t3", "cwd": acme});
+            core_lists_also(&rig, &[row]);
+            let kept = rig.failure("herdr_remove_worktree", json!({"path": fix, "force": true}));
+            assert_eq!(kept["code"], "herdr_unavailable", "{address}: {kept}");
+        }
+        core_lists_also(&rig, &[json!({"parent": "t3", "cwd": acme})]);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix, "force": true}));
+        assert_eq!(
+            kept["code"], "herdr_unavailable",
+            "a row with no address: {kept}"
+        );
+        assert!(fix.is_dir());
+    }
+
+    #[test]
+    fn a_terminal_is_as_busy_as_any_place_the_app_shows_it_says() {
+        let rig = rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        let no_status =
+            |address: &str| json!({"address": address, "cwd": acme, "foreground": {"cwd": acme}});
+        let listed = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let whole: Value = serde_json::from_str(&listed).unwrap();
+
+        let mut listing = whole.clone();
+        listing["spaces"][2]["tabs"][0]["terminals"][0]["status"] = json!("blocked");
+        listing["spaces"][1]["tabs"][0]["terminals"][0]["sub_agents"] = json!(["t3"]);
+        rig.says("herdr-app ls", &listing);
+        core_lists_also(&rig, &[no_status("t3")]);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(kept["code"], "agent_blocked", "a pane elsewhere: {kept}");
+
+        let mut listing = whole.clone();
+        let tab = &mut listing["spaces"][1]["tabs"][0]["terminals"];
+        tab[0]["sub_agents"] = json!(["t5"]);
+        tab.as_array_mut().unwrap().push(agent("t5", "blocked"));
+        rig.says("herdr-app ls", &listing);
+        core_lists_also(&rig, &[no_status("t5")]);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(
+            kept["code"], "agent_blocked",
+            "listed as started first: {kept}"
+        );
+
+        let mut listing = whole.clone();
+        listing["spaces"][2]["tabs"][0]["terminals"][0]["status"] = json!("blocked");
+        rig.says("herdr-app ls", &listing);
+        let idle = json!({"address": "t3", "cwd": acme, "status": {"app": "pi", "state": "idle"}});
+        core_lists_also(&rig, &[idle]);
+        let inside = fix.join("src");
+        let placed = json!({"address": "t3", "cwd": inside, "foreground": {"cwd": inside}});
+        rig.says("hc get t3", &placed);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(
+            kept["code"], "agent_blocked",
+            "core said idle before: {kept}"
+        );
+        assert!(fix.is_dir());
+    }
+
+    #[test]
+    fn a_reply_core_gives_for_another_terminal_places_neither() {
+        let rig = rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        let started = |address: &str| json!({"address": address, "cwd": acme});
+        core_lists_also(&rig, &[started("t1"), started("t3")]);
+        rig.says("hc get t1", &row("t3", "idle", &acme, Some(&acme)));
+        rig.says("hc get t3", &row("t1", "idle", &acme, Some(&acme)));
+        for force in [false, true] {
+            let arguments = json!({"path": fix, "force": force});
+            let kept = rig.failure("herdr_remove_worktree", arguments);
+            assert_eq!(kept["code"], "herdr_unavailable", "{kept}");
+            assert!(fix.is_dir());
+        }
+    }
+
+    #[test]
+    fn a_caller_the_app_does_not_show_is_placed_by_every_reply_core_gives() {
+        let mut rig = rig();
+        let (acme, fix) = two_spaces_on_a_worktree(&rig);
+        rig.caller_terminal = Some("t77");
+        core_lists_also(&rig, &[row("t77", "idle", &fix, Some(&fix))]);
+        rig.says("hc get t77", &row("t77", "idle", &acme, Some(&acme)));
+        let own = rig.failure("herdr_remove_worktree", json!({"path": fix, "force": true}));
+        assert_eq!(own["code"], "own_workspace", "{own}");
+        assert!(fix.is_dir());
+    }
+
+    #[test]
+    fn a_list_the_app_or_core_refuses_is_herdr_unavailable() {
+        let rig = rig();
+        let (_, fix) = two_spaces_on_a_worktree(&rig);
+        fs::write(rig.at("herdr-app.ls"), r#"{"error": "busy"}"#).unwrap();
+        rig.fails("herdr-app ls", 1, "");
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix, "force": true}));
+        assert_eq!(kept["code"], "herdr_unavailable", "{kept}");
+        assert!(fix.is_dir());
+    }
+
+    #[test]
+    fn a_list_core_refuses_is_herdr_unavailable() {
+        let rig = rig();
+        let (_, fix) = two_spaces_on_a_worktree(&rig);
+        let refused = r#"{"error": {"kind": "not_found", "message": "no session"}}"#;
+        rig.fails("hc --json", 1, refused);
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix, "force": true}));
+        assert_eq!(kept["code"], "herdr_unavailable", "{kept}");
+        assert!(fix.is_dir());
     }
 
     #[test]

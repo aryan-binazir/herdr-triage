@@ -600,9 +600,19 @@ and a client outside the app's terminals owns its threads across restarts only w
   open. A space whose folder is elsewhere counts as on it while one of its terminals is in
   that folder: its agents and a caller in it are guarded the same, and it is left open and
   named in `left_open`. Whether an agent is working or blocked, and where a terminal is, is
-  core's word, read from one listing of its terminals (`hc --json`) and matched to those the
-  app shows on this machine; nothing is removed when that listing is missing or does not place a
-  terminal the app shows (`herdr_unavailable`). The agents in those spaces end with them, and the app keeps no closed threads, so
+  core's word on each terminal here that the app shows, those they started (`sub_agents`, and
+  those further down by core's `parent`, through another machine too) included: the folder
+  its shell started in (`cwd`) and the one its program is in now (`foreground.cwd`). Core
+  places a terminal once one of its replies names both as folders that exist; it is then in
+  the worktree when any folder core names for it is. That is read from one listing of core's terminals
+  (`hc --json`); a terminal the listing does not place, and the caller always, is asked for
+  alone (`hc get`, run without `HC_TERMINAL_ID`, so that the caller is not taken for a parent
+  that has seen its child's news). Nothing is removed, with `force` or without
+  (`herdr_unavailable`), unless that places every such terminal and the caller: not when the
+  app's list leaves out a space's tabs, a tab's terminals or a terminal's `sub_agents`, core's
+  listing is missing or leaves out a terminal the app shows, or no reply names two such
+  folders, as for a terminal whose program has ended and which is still shown.
+  The agents in those spaces end with them, and the app keeps no closed threads, so
   they leave the list. A space the app will not close after its folder is gone is named in a
   `space_still_open` error and under `left_open`, for you to close.
 - A message sent from inside a Herdr terminal arrives marked with the sender

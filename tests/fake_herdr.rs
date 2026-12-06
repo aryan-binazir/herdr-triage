@@ -1895,3 +1895,110 @@ mod on_a_terminal {
         assert!(on_a_terminal.left("ctrl-c was typed").success());
     }
 }
+
+/// Stands in for `hc` and `herdr-app`: answers from the file named for what it was asked, and
+/// writes down who core would take the asker for.
+const APP_PROGRAM: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+name=$(basename "$0")
+echo "$name $* from ${HC_TERMINAL_ID-nobody}" >> "$dir/asked"
+cat "$dir/$name.$1${2:+.$2}"
+"#;
+
+#[test]
+fn the_app_server_places_terminals_for_a_removal_without_telling_core_who_asks() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().canonicalize().unwrap();
+    std::fs::write(at.join("script"), APP_PROGRAM).unwrap();
+    for name in ["hc", "herdr-app"] {
+        // Copied by another process: a program this one still holds open cannot be run.
+        let copied = Command::new("install")
+            .args(["-m", "755"])
+            .arg(at.join("script"))
+            .arg(at.join(name))
+            .status();
+        assert!(copied.unwrap().success());
+    }
+    let (repo, worktree) = (at.join("repo"), at.join("fix"));
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let ran = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{ran:?}");
+    };
+    git(&["init", "--quiet", "--initial-branch=main"]);
+    git(&["commit", "--quiet", "--allow-empty", "-m", "first"]);
+    git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "-b",
+        "fix",
+        worktree.to_str().unwrap(),
+    ]);
+    let says = |asked: &str, reply: Value| std::fs::write(at.join(asked), reply.to_string());
+    let terminals = json!([{"terminal": "t1", "status": "idle", "sub_agents": []},
+                           {"terminal": "t2", "sub_agents": []}]);
+    let tabs = json!([{"id": "tb1", "terminals": terminals}]);
+    let spaces = json!([{"id": "sp1", "folder": repo, "machine": null, "tabs": tabs}]);
+    says("herdr-app.ls", json!({"spaces": spaces})).unwrap();
+    let placed =
+        |address: &str| json!({"address": address, "cwd": repo, "foreground": {"cwd": repo}});
+    let started = |address: &str| json!({"address": address, "cwd": repo});
+    says(
+        "hc.--json",
+        json!({"terminals": [started("t1"), started("t2")]}),
+    )
+    .unwrap();
+    says("hc.get.t1", placed("t1")).unwrap();
+    says("hc.get.t2", placed("t2")).unwrap();
+
+    let mut server = Command::new(env!("CARGO_BIN_EXE_herdr-triage"))
+        .args(["mcp", "--app"])
+        .env("HERDR_TRIAGE_HC", at.join("hc"))
+        .env("HERDR_TRIAGE_APP", at.join("herdr-app"))
+        .env("HERDR_APP_HOME", &at)
+        .env("HERDR_PLUGIN_STATE_DIR", at.join("state"))
+        .env("XDG_CONFIG_HOME", at.join("xdg"))
+        .env("HC_TERMINAL_ID", "t1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "herdr_remove_worktree",
+                                 "arguments": {"path": worktree}}});
+    writeln!(server.stdin.take().unwrap(), "{call}").unwrap();
+    let output = server.wait_with_output().unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        reply["result"]["structuredContent"]["removed"], true,
+        "{reply}"
+    );
+    assert!(!worktree.exists());
+
+    let asked = std::fs::read_to_string(at.join("asked")).unwrap();
+    let placing: Vec<&str> = asked
+        .lines()
+        .filter(|ran| ran.starts_with("hc get "))
+        .collect();
+    assert_eq!(
+        placing,
+        [
+            "hc get t1 --json from nobody",
+            "hc get t2 --json from nobody",
+            "hc get t1 --json from nobody",
+        ],
+        "a terminal's news counts as seen once the terminal that started it looks at it"
+    );
+}
