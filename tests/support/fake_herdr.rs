@@ -105,6 +105,10 @@ impl FakeHerdr {
                     "pane.close" => close_pane(&agents, &shells, &workspaces, params),
                     "worktree.remove" => remove_worktree(&agents, &workspaces, params),
                     "pane.list" => pane_list(&agents.lock().unwrap(), &shells.lock().unwrap()),
+                    "session.snapshot" => json!({"type": "session_snapshot", "snapshot": {
+                        "workspaces": *workspaces.lock().unwrap(),
+                        "panes": pane_list(&agents.lock().unwrap(), &shells.lock().unwrap())["panes"],
+                    }}),
                     "notification.show" => notification(*shown.lock().unwrap()),
                     "agent.view.set" => json!({"type": "agent_view", "active": true}),
                     method => agent_api(
@@ -337,6 +341,7 @@ fn agent_api(
             json!({"type": "pane_info", "pane": {
                 "pane_id": pane, "workspace_id": workspace, "terminal_id": terminal,
                 "cwd": found.map(|a| a["cwd"].clone()),
+                "agent_status": found.map(|a| a["agent_status"].clone()),
             }})
         }
         "agent.explain" => {

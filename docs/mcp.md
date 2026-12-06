@@ -407,28 +407,49 @@ missing that you turned the server off.
   one with no session leaves the list with its pane.
 - **A removal that is not forced closes only what it has just checked.** Herdr's own removal
   closes the whole workspace in one step, whatever opened in it a moment before, and has no way
-  to say "only if nothing changed". So the server does not use it unless forced. It lists the
-  panes, runs every check above, closes one pane of the workspace by its id, and starts over,
-  until the workspace has no pane left; then it checks once more and has Git delete the folder
-  (`git worktree remove`). An agent whose pane opens partway through is never closed: the next
-  look finds it, and the removal stops with `agent_working` or `agent_blocked`, the folder kept.
-  It gives up after a minute of that (`removal_timeout`). By then some panes may already be closed. The refusal names them in `closed_panes` and says
-  so, and the workspace stays open on whatever is left. Two things can still slip through,
-  because Herdr offers nothing to rule them out:
-  - Between a look and the one close that follows it, a matter of milliseconds, the pane about
-    to be closed can change. If its agent, idle when checked, is given a prompt in that instant,
-    it is closed mid-turn; and a pane moved to another workspace in that instant is still closed.
-    At most one pane per look is exposed this way, and never a pane that was not checked.
-  - Between the last look and Git deleting the folder, a pane elsewhere can move into the
-    folder, or a workspace can be opened on it. Nothing of that is closed: it is left running
-    on a folder that is gone. A file written then makes Git refuse (`worktree_dirty`), which
-    leaves the folder in place with its workspace already closed; open it in Herdr again to
-    retry.
+  to say "only if nothing changed". So the server does not use it unless forced. It repeats one
+  round: check the checkout with Git, take one listing of Herdr's workspaces and panes, run
+  every check above, then ask Herdr again about a single pane of the workspace and close that
+  pane by its id. When the workspace has no pane left it checks with Git once more and has Git
+  delete the folder (`git worktree remove`). What changes partway through is met by the next
+  round:
+  - An agent whose pane opens there, or that starts working or waiting, is not closed: the
+    removal stops with `agent_working` or `agent_blocked`. An idle pane that opens there is
+    closed like the others.
+  - A workspace that comes onto the worktree stops it (`worktree_in_use`), as does the folder
+    turning out to be a different checkout from the one it began with (`worktree_changed`), a
+    file written there (`worktree_dirty`), or more than a minute going by (`removal_timeout`).
+  - A pane moved to another workspace is left where it is.
 
-  Only one removal of a worktree runs at a time: a second call for the same folder meanwhile is
-  refused with `worktree_operation_in_progress` and closes nothing. `force: true` still asks
-  Herdr to remove it in one step, which closes the workspace with every pane in it at that
-  moment.
+  A removal stopped partway has kept the folder but may have closed panes already. The error
+  names them in `closed_panes` and says whether the folder is still there, and the workspace
+  stays open on whatever is left; if its last pane was closed, open the worktree in Herdr again
+  before retrying. A worktree Git would refuse whatever its files, one that is locked or holds
+  submodules, is refused before any pane is closed (`worktree_remove_failed`), and so is a
+  workspace Herdr did not open as that worktree's (`not_linked_worktree`).
+
+  Three things can still slip through, because Herdr offers nothing to rule them out:
+  - Between asking Herdr about a pane and Herdr closing it, one request apart, the pane can
+    change. If its agent, idle when asked, is given a prompt just then, it is closed mid-turn. A
+    pane moved to another workspace just then is closed where it landed, and if that made it
+    the last pane of the project's main workspace, Herdr closes that workspace with its
+    worktree workspaces. One pane per round is exposed this way, never one that was not
+    checked. A message sent through this server is not part of this: sending and closing take
+    turns.
+  - Between the last listing and Git deleting the folder, a pane elsewhere can move into the
+    folder, or a workspace can be opened on it. Nothing of that is closed: it is left running
+    on a folder that is gone. A file written after the last Git check is caught only if Git's
+    own check, as it deletes, sees it: Git passes over files marked assume-unchanged or
+    skip-worktree and files it ignores.
+  - Herdr keeps its own guard against two worktree operations on one checkout at once
+    (`worktree_operation_in_progress`). A removal that is not forced no longer goes through
+    it. Calls to this tool guard each other instead, with the same error and nothing closed,
+    across every server on the machine; a worktree Herdr itself is creating, restoring or
+    removing at that moment is not covered, and the removal then fails at Git.
+
+  Deleting through Git also means Herdr sends no `worktree.removed` event for it. `force: true`
+  is unchanged: it asks Herdr to remove the worktree in one step, which closes the workspace
+  with every pane in it at that moment.
 - **Reading** returns the terminal's recent rows, not a transcript; an agent showing a full-screen
   dialog is read as it shows now. That stays the default, because approval and question dialogs,
   an agent that failed to start and an agent with no session show only there.

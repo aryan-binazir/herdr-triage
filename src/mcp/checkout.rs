@@ -16,6 +16,8 @@ pub(super) struct Linked {
     pub branch: Option<String>,
     pub head: String,
     repository: PathBuf,
+    /// Where the repository keeps this worktree's own records.
+    own: PathBuf,
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -25,7 +27,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 
 fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let mut git = Command::new("git");
-    git.arg("-C").arg(dir).args(args);
+    // Git's refusals are told apart by their wording.
+    git.arg("-C").arg(dir).args(args).env("LC_ALL", "C");
     let ran = output(git, PATIENCE).map_err(|error| error.to_string())?;
     if ran.status.success() {
         return Ok(ran.stdout);
@@ -116,7 +119,28 @@ impl Linked {
             branch,
             head,
             repository,
+            own,
         })
+    }
+
+    /// Whether `later`, read at the same path, is this checkout still and not one put in its
+    /// place.
+    pub fn is(&self, later: &Self) -> bool {
+        (&self.path, &self.repository, &self.own) == (&later.path, &later.repository, &later.own)
+    }
+
+    /// What Git refuses to remove whatever the files there are, found before anything is closed.
+    pub fn unremovable(&self) -> Option<Failure> {
+        let why = if self.own.join("locked").exists() {
+            "it is locked (`git worktree lock`): `git worktree unlock` it first"
+        } else if fs::read_dir(self.own.join("modules")).is_ok_and(|mut held| held.next().is_some())
+        {
+            "it holds submodules, and Git removes no worktree that does"
+        } else {
+            return None;
+        };
+        let said = format!("Git will not remove {}: {why}.", self.path.display());
+        Some(Failure::new("worktree_remove_failed", said))
     }
 
     pub fn holds(&self, folder: &str) -> bool {
