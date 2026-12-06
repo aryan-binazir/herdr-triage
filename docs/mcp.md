@@ -442,17 +442,20 @@ missing that you turned the server off.
     A message sent through this server is not part of this: sending and closing take turns.
   - Between the last listing and Git deleting the folder, a pane elsewhere can move into the
     folder, or a workspace can be opened on it. Nothing of that is closed: it is left running
-    on a folder that is gone. A file written after the last Git check is caught only if Git's
+    on a folder that is gone. A checkout removed and made again at the same path in that moment,
+    after the last check of which checkout it is, is deleted in its place. A file written after the last Git check is caught only if Git's
     own check, as it deletes, sees it: Git passes over files marked assume-unchanged or
     skip-worktree and files it ignores.
   - Herdr keeps its own guard against two worktree operations on one checkout at once
     (`worktree_operation_in_progress`). A removal that is not forced no longer goes through
     it. Calls to this tool guard each other instead, with the same error and nothing closed,
-    across every server on the machine. Herdr's own operations are not covered: one started
+    across every server that keeps its state in the same folder (every server of one user's
+    plugin, normally). Herdr's own operations are not covered: one started
     through Herdr on the same worktree meanwhile (`herdr worktree remove`, or the app's own
     menu) runs alongside: neither waits for the other, and either can close panes or delete
     the folder while the other is still checking. This call stops at its next look once the
-    folder or the workspace is gone (`not_linked_worktree` or `workspace_not_open`).
+    folder is gone (`not_linked_worktree`); if only the workspace has closed, it finds no pane
+    left and goes on to have Git delete the folder, after the same last checks.
 
   Deleting through Git also means Herdr sends no `worktree.removed` event for it. `force: true`
   is unchanged: it asks Herdr to remove the worktree in one step, which closes the workspace

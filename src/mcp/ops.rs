@@ -544,7 +544,7 @@ fn triage_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_remove_worktree",
             title: "Remove a worktree",
-            description: "Close the workspace open on a linked Git worktree and delete the worktree's folder: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. Any other workspace on that worktree, or with a pane in that folder, is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a pane of your workspace is in (`own_workspace`). Refused, with nothing removed, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any of those workspaces, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. A removal stopped partway names the panes it had already closed in `closed_panes` and says whether the folder is still there. `force` removes it anyway: it ends every agent in the workspace it closes, leaves those of a workspace it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
+            description: "Close the workspace open on a linked Git worktree and delete the worktree's folder: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. Any other workspace on that worktree, or with a pane in that folder, is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a pane of your workspace is in (`own_workspace`). Refused, with the worktree kept, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any of those workspaces, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. A removal stopped partway names the panes it had already closed in `closed_panes` and says whether the folder is still there. `force` removes it anyway: it ends every agent in the workspace it closes, leaves those of a workspace it leaves open running on a folder that is gone, and deletes the modified and untracked files, which are in no commit. It keeps a named branch with every commit, so `unmerged_commits` there loses no commit; commits only a detached HEAD reaches are left for Git to discard. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
             properties: remove_worktree_properties(),
             required: &["path"],
             read_only: false,
@@ -2227,7 +2227,7 @@ fn on_worktree(
     else {
         return Err(Failure::new(
             "herdr_unavailable",
-            "Herdr did not list its workspaces and panes, so nothing was removed.",
+            "Herdr did not list its workspaces and panes, so the worktree was not removed.",
         ));
     };
     let bound = workspaces.iter().filter(|workspace| {
@@ -2424,7 +2424,8 @@ fn remove_what_was_checked(
             return Err(refusal);
         }
         in_time()?;
-        match call.request("pane.close", &json!({"pane_id": next}), QUICK) {
+        let within = by.saturating_duration_since(Instant::now()).min(QUICK);
+        match call.request("pane.close", &json!({"pane_id": next}), within) {
             Ok(Ok(_)) => closed.push(next.clone()),
             Ok(Err(gone)) if gone.code == "pane_not_found" => {}
             Ok(Err(refused)) => return Err(refused.into()),
