@@ -511,19 +511,19 @@ and a client outside the app's terminals owns its threads across restarts only w
   from `worktree.base`, or with neither from where the repository's own checkout is, whichever
   of its checkouts the app has open. It then waits up to 40 seconds for the
   agent to come up and types the first message, as `herdr_send` would. Core can call an agent
-  idle before a dialog of its own is drawn, so the message is typed only once the agent's
-  screen shows something and has stayed as it is for two seconds; an agent at rest for ten
-  seconds whose screen never settled that way is left unsent (`ready: true, sent: false`), and
+  idle before a dialog of its own is drawn, so the message is typed only once two looks
+  at the agent's screen, two seconds apart or more, show the same thing and not nothing; an
+  agent at rest for ten seconds whose screen never settled that way is left unsent (`ready: true, sent: false`), and
   `next` says to read its screen first. A launch with no message does not wait for the screen.
   An agent that comes up
   at a dialog, or that core finds at one as the message is typed, is not sent it
   (`ready: false`), nor is one still in a turn of its own after
   those 40 seconds (`ready: true, sent: false`); one that never comes up fails the launch
-  with what its terminal shows, and the worktree stays. That covers an agent whose command
-  exits at once: the app runs it in your shell, which stays open, and core does not say which
-  process is that shell, so the server cannot tell an agent that ended from one still starting.
-  It is `launch_failed` after the 40 seconds here, where the plugin answers
-  `agent_start_failed` within a few. A launch takes at most four minutes, as
+  with what its terminal shows, and the worktree stays. An agent whose command
+  exits at once leaves its terminal at your shell, which the app keeps open: when core shows
+  that shell in the foreground running no command, the launch fails at once with
+  `agent_start_failed` and what the terminal shows. A shell core does not let the server
+  recognise leaves it to the 40 seconds and `launch_failed`. A launch takes at most four minutes, as
   in the terminal: past that it fails with `launch_timeout`, naming the worktree, branch and
   thread it made (`agent_prompt_stalled` when the first message was being typed, which may have
   gone in). A client started outside a Herdr terminal
@@ -537,11 +537,12 @@ and a client outside the app's terminals owns its threads across restarts only w
   `agent_blocked`, where the plugin's is `refused`. One action that looks in effect and is
   not: pinning a pinned thread that is put away brings it back. A wake, pin or mark-unread ends the
   snooze before its tab comes back, so the list does not put the tab away again in between.
-  A rename to the name the tab has, or of a numbered tab back to its number, asks the app for
-  nothing. A settle clears the thread's snooze and unread mark and unpins it before its tab is
-  put away; when a step fails, what was done is put back, last change first, and the error says
-  so. If putting it back fails too, the error names what stands and lists it under
-  `not_restored` (`labels`, `pin`).
+  A rename to the title the thread already shows asks the app for nothing. A settle clears the
+  thread's snooze, unread mark and pin in one write of its labels before its tab is put away;
+  when the app then refuses, the labels are written back and the error says so. If writing
+  them back fails, the server reads the thread again and the error names each label that
+  stands as the settle wrote it, listed under `not_restored`; when it cannot read it either,
+  the error says those labels may stand.
 - A settle or snooze that would put a tab away first asks core, in one listing of its terminals
   (`hc --json`), whether another terminal in that tab is at a dialog, whatever the app's list
   shows. Without that listing a tab with more than one terminal is not put away
@@ -553,12 +554,16 @@ and a client outside the app's terminals owns its threads across restarts only w
   shows at rest whose state core does not give is not sent to, settled or marked unread
   (`herdr_unavailable`): that is never done on the list's word alone.
 - A reply from `hc` or `herdr-app` that is not what was asked for is an error, never an answer:
-  output that is not JSON, a `hc get` that is no terminal, a `hc read` with no text
-  (`herdr_unavailable`), or a refusal the app prints while exiting 0 (`app_refused`). A command
-  that makes nothing may print nothing.
+  output that is not JSON, a `hc get` that is not the terminal asked about, a `hc read` with no
+  text or no word on whether it is complete, a `hc wait` that gives no reason, an app command
+  that answers with anything but an object that does not say `"ok": false`
+  (`herdr_unavailable`), or a refusal the app prints while exiting 0 (`app_refused`). When core
+  types a message and its answer cannot be read, the error is `agent_prompt_stalled`: read the
+  thread before sending again.
 - `herdr_wait` answers by its own timeout: core's wait is cut off when the time is up, and the
   app then has two seconds to say what state the thread is in. Past that the wait fails with
-  `herdr_unavailable` instead of waiting on a program that does not answer.
+  `herdr_unavailable` instead of waiting on a program that does not answer. A thread core
+  still calls working when the time is up is `timed_out: true`, whatever the app's list shows.
 - `herdr_wait` with `threads` lists the app's spaces four times a second, once however many
   threads are named, and reads only the ones the list shows stopped: one core says is mid-turn
   is still working. A terminal that went away meanwhile

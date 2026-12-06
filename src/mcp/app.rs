@@ -56,6 +56,8 @@ pub struct Desktop {
     pub wait_grace: Duration,
     /// How long a launched agent's screen has to stay as it is before its first message is typed.
     pub still: Duration,
+    /// How long a launched agent can be at rest with no such screen before it is left unsent.
+    pub unsure: Duration,
 }
 
 impl Desktop {
@@ -80,6 +82,7 @@ impl Desktop {
             interrupt: Duration::from_secs(10),
             wait_grace: Duration::from_secs(2),
             still: Duration::from_secs(2),
+            unsure: Duration::from_secs(10),
         }
     }
 }
@@ -195,27 +198,24 @@ fn output_unless(
     })
 }
 
-fn run(
-    program: &Path,
-    args: &[&str],
-    patience: Duration,
-    stop: &AtomicBool,
-) -> Result<Output, Failure> {
+fn run(program: &Path, args: &[&str], patience: Duration, stop: &AtomicBool) -> io::Result<Output> {
     let mut command = Command::new(program);
     command.args(args);
-    output_unless(command, patience, stop).map_err(|error| {
-        let program = program.display();
-        let said = match error.kind() {
-            io::ErrorKind::Interrupted => return cancelled(),
-            io::ErrorKind::TimedOut => format!(
-                "`{program} {}` did not answer in {}s",
-                args.first().copied().unwrap_or_default(),
-                patience.as_secs_f32()
-            ),
-            _ => format!("can't run `{program}`: {error}"),
-        };
-        Failure::new("herdr_unavailable", said)
-    })
+    output_unless(command, patience, stop)
+}
+
+fn not_run(program: &Path, args: &[&str], patience: Duration, error: &io::Error) -> Failure {
+    let program = program.display();
+    let said = match error.kind() {
+        io::ErrorKind::Interrupted => return cancelled(),
+        io::ErrorKind::TimedOut => format!(
+            "`{program} {}` did not answer in {}s",
+            args.first().copied().unwrap_or_default(),
+            patience.as_secs_f32()
+        ),
+        _ => format!("can't run `{program}`: {error}"),
+    };
+    Failure::new("herdr_unavailable", said)
 }
 
 /// What a program that ended well printed: nothing, or JSON. Anything else is no answer.
@@ -230,6 +230,36 @@ fn answer(program: &str, args: &[&str], output: &Output) -> Done {
             format!("`{program} {asked}` answered something that is not JSON"),
         )
     })
+}
+
+fn hc_ended_well(args: &[&str], output: &Output) -> Result<(), Failure> {
+    let refused: Value = serde_json::from_slice(&output.stderr).unwrap_or_default();
+    let error = &refused["error"];
+    if let Some(kind) = error["kind"].as_str() {
+        let message = error["message"].as_str().unwrap_or(kind);
+        let said = match error["hint"].as_str() {
+            Some(hint) if !hint.is_empty() => format!("{message}: {hint}"),
+            _ => message.to_owned(),
+        };
+        return Err(Failure::new(kind, said));
+    }
+    if output.status.success() {
+        return Ok(());
+    }
+    let complaint = complaint(output);
+    Err(Failure::new(
+        "herdr_unavailable",
+        format!("`hc {}` failed: {complaint}", args.join(" ")),
+    ))
+}
+
+/// Only what was asked for as JSON is read as it.
+fn hc_answer(args: &[&str], output: &Output) -> Done {
+    if args.contains(&"--json") {
+        answer("hc", args, output)
+    } else {
+        Ok(Value::Null)
+    }
 }
 
 fn complaint(output: &Output) -> String {
@@ -262,7 +292,8 @@ impl Call<'_> {
 
     fn run(&self, program: &Path, args: &[&str], patience: Duration) -> Result<Output, Failure> {
         let within = self.left(patience)?;
-        run(program, args, within, self.stop).map_err(|failure| {
+        run(program, args, within, self.stop).map_err(|error| {
+            let failure = not_run(program, args, within, &error);
             if self.waiting || within == patience || self.left(patience).is_ok() {
                 return failure;
             }
@@ -281,34 +312,35 @@ impl Call<'_> {
 
     fn hc_within(&self, args: &[&str], patience: Duration) -> Done {
         let output = self.run(&self.app.hc, args, patience)?;
-        let refused: Value = serde_json::from_slice(&output.stderr).unwrap_or_default();
-        let error = &refused["error"];
-        if let Some(kind) = error["kind"].as_str() {
-            let message = error["message"].as_str().unwrap_or(kind);
-            let said = match error["hint"].as_str() {
-                Some(hint) if !hint.is_empty() => format!("{message}: {hint}"),
-                _ => message.to_owned(),
-            };
-            return Err(Failure::new(kind, said));
+        hc_ended_well(args, &output)?;
+        hc_answer(args, &output)
+    }
+
+    /// Core's wait, or nothing when it had not answered by the time it was given.
+    fn hc_wait(&self, args: &[&str], patience: Duration) -> Result<Option<Value>, Failure> {
+        let within = self.left(patience)?;
+        match run(&self.app.hc, args, within, self.stop) {
+            Ok(output) => {
+                hc_ended_well(args, &output)?;
+                hc_answer(args, &output).map(Some)
+            }
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
+            Err(error) => Err(not_run(&self.app.hc, args, within, &error)),
         }
-        if !output.status.success() {
-            let complaint = complaint(&output);
-            return Err(Failure::new(
-                "herdr_unavailable",
-                format!("`hc {}` failed: {complaint}", args.join(" ")),
-            ));
-        }
-        // Only what was asked for as JSON is read as it.
-        if !args.contains(&"--json") {
-            return Ok(Value::Null);
-        }
-        answer("hc", args, &output)
     }
 
     fn herdr_app(&self, args: &[&str]) -> Done {
         let output = self.run(&self.app.herdr_app, args, self.app.patience)?;
         let said = if output.status.success() {
             let said = answer("herdr-app", args, &output)?;
+            // The app's CLI prints `null` for a reply of the window's it could not read.
+            if !said.is_object() || said["ok"] == false {
+                let asked = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+                return Err(Failure::new(
+                    "herdr_unavailable",
+                    format!("`herdr-app {asked}` answered `{said}`, which says nothing was done"),
+                ));
+            }
             if said.get("error").is_none() {
                 return Ok(said);
             }
@@ -410,10 +442,12 @@ impl Call<'_> {
     fn thread<'l>(&self, place: Place<'l>) -> Result<Thread<'l>, Failure> {
         let id = &place.terminal.address;
         let got = self.hc(&["get", id, "--json"])?;
-        if !got.is_object() {
+        // Another machine's terminal is asked for as `machine/t7` and answers as `t7`.
+        let named = got["address"].as_str();
+        if !named.is_some_and(|named| id == named || id.ends_with(&format!("/{named}"))) {
             return Err(Failure::new(
                 "herdr_unavailable",
-                format!("`hc get {id}` answered something else than a terminal"),
+                format!("`hc get {id}` answered something else than that terminal"),
             ));
         }
         Ok(self.thread_as(place, got))
@@ -469,8 +503,12 @@ impl Call<'_> {
                 tab,
                 terminal: other,
             };
-            let listed = core.iter_mut().find(|got| got["address"] == *other.address);
-            let other = match listed {
+            // A row that gives an agent no state says nothing of it: core is asked about that one.
+            let told = |got: &&mut Value| {
+                got["address"] == *other.address
+                    && (other.status.is_none() || got["status"]["state"].is_string())
+            };
+            let other = match core.iter_mut().find(told) {
                 Some(got) => self.thread_as(place, got.take()),
                 None => match self.thread(place) {
                     Ok(other) => other,
@@ -610,7 +648,7 @@ impl Thread<'_> {
     /// on the app's word alone.
     fn core_state(&self) -> Result<&str, Failure> {
         match self.got["status"]["state"].as_str() {
-            Some(state @ ("idle" | "done" | "working" | "blocked")) => Ok(state),
+            Some(state @ ("idle" | "done" | "working" | "blocked" | "error")) => Ok(state),
             _ => Err(Failure::new(
                 "herdr_unavailable",
                 format!(
@@ -699,13 +737,15 @@ impl Thread<'_> {
         }
     }
 
-    fn describe(&self) -> Value {
-        let Place {
-            space,
-            tab,
-            terminal,
-        } = self.place;
+    /// A tab with no name of its own shows its number, and its thread its space's name.
+    fn title(&self) -> &str {
+        let Place { space, tab, .. } = self.place;
         let numbered = tab.name.chars().all(|c| c.is_ascii_digit());
+        if numbered { &space.name } else { &tab.name }
+    }
+
+    fn describe(&self) -> Value {
+        let terminal = self.place.terminal;
         let parked = match self.snoozed_until {
             Some(_) => Some("snoozed"),
             None if self.settled() => Some("settled"),
@@ -713,7 +753,7 @@ impl Thread<'_> {
         };
         json!({
             "thread": terminal.address,
-            "title": if numbered { &space.name } else { &tab.name },
+            "title": self.title(),
             "agent": terminal.app,
             "state": if self.unread() { "unread" } else { self.status() },
             "parked": parked,
@@ -1293,9 +1333,6 @@ fn launch_tool(call: &mut Call, args: &LaunchArgs, budget: Duration) -> Done {
 
 const STARTUP_POLL: Duration = Duration::from_millis(250);
 const STARTUP_SCREEN_CHARS: usize = 600;
-/// An agent at rest whose screen has not settled in this many times `Desktop::still` is left
-/// to its caller, unsent.
-const UNSURE_AFTER_STILLS: u32 = 5;
 
 fn bring_up(
     call: &Call,
@@ -1307,8 +1344,8 @@ fn bring_up(
     let unsent = ", but was not given its message: herdr_send it";
     let started = Instant::now();
     // Core can call an agent idle before a dialog of its own is drawn, so a first message waits
-    // for a screen that shows something and has stopped changing.
-    let (mut screen, mut changed, mut at_rest_since) = (None, started, None);
+    // until two looks at the screen, `still` apart, show the same thing.
+    let (mut screen, mut shown_since, mut at_rest_since) = (None, started, None);
     let unsure = Ok((true, false, UNSURE_NEXT));
     let at_work = loop {
         let listing = call.listing().map_err(|failure| {
@@ -1318,6 +1355,7 @@ fn bring_up(
         let up = listing.agent(terminal).ok();
         let status = up.and_then(|place| place.terminal.status.as_deref());
         let mut at_work = status == Some("working");
+        let mut at_rest = false;
         match (up, message) {
             (Some(_), _) if status == Some("blocked") => {
                 return Ok((false, false, after_launch(false, false)));
@@ -1325,7 +1363,8 @@ fn bring_up(
             (Some(_), None) if at_work => return Ok((true, false, WORKS_UNASKED)),
             (Some(_), None) => return Ok((true, false, after_launch(true, false))),
             (Some(place), Some(message)) if !at_work => {
-                let shows = match call.hc(&["read", terminal, "--json", "--lines", "20"]) {
+                // Only the screen: a read of rows above it can scroll a full-screen program.
+                let shows = match call.hc(&["read", terminal, "--json"]) {
                     Ok(read) => read["text"].as_str().map(compact_screen),
                     Err(late) if late.code == "launch_timeout" => {
                         return Err(left_open(late, running(unsent)));
@@ -1333,16 +1372,20 @@ fn bring_up(
                     Err(_) => None,
                 };
                 let shows = shows.filter(|shows| !shows.trim().is_empty());
+                let looked = Instant::now();
+                let still = shows.is_some()
+                    && shows == screen
+                    && looked.duration_since(shown_since) >= call.app.still;
                 if shows.is_none() || shows != screen {
-                    (screen, changed) = (shows, Instant::now());
+                    (screen, shown_since) = (shows, looked);
                 }
                 let thread = call
                     .thread(place)
                     .map_err(|failure| left_open(failure, running(unsent)))?;
                 match thread.status() {
                     "blocked" => return Ok((false, false, after_launch(false, false))),
-                    "working" => (at_work, at_rest_since) = (true, None),
-                    _ if screen.is_some() && changed.elapsed() >= call.app.still => {
+                    "working" => at_work = true,
+                    _ if still => {
                         return match send(call, &thread, message) {
                             Ok(()) => Ok((true, true, after_launch(true, true))),
                             Err(failure) if failure.code == "agent_working" => {
@@ -1358,17 +1401,32 @@ fn bring_up(
                         };
                     }
                     _ => {
-                        let since = *at_rest_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() >= call.app.still * UNSURE_AFTER_STILLS {
+                        at_rest = true;
+                        let since = *at_rest_since.get_or_insert(looked);
+                        if since.elapsed() >= call.app.unsure {
                             return unsure;
                         }
                     }
                 }
             }
+            (None, _) => match call.hc(&["get", terminal, "--json"]) {
+                Ok(got) if back_at_its_shell(&got) => {
+                    let (failure, state) = ended_at_once(call, terminal);
+                    return Err(left_open(failure, state));
+                }
+                Err(late) if late.code == "launch_timeout" => {
+                    let state = format!("Its agent was started in it as `{terminal}`.");
+                    return Err(left_open(late, state));
+                }
+                _ => {}
+            },
             _ => {}
         }
+        if !at_rest {
+            (screen, at_rest_since) = (None, None);
+        }
         if started.elapsed() >= call.app.startup {
-            if at_rest_since.is_some() {
+            if at_rest {
                 return unsure;
             }
             break at_work;
@@ -1412,7 +1470,11 @@ fn send(call: &Call, thread: &Thread, message: &str) -> Result<(), Failure> {
     let typed = [&["send", id, "--json"], checked, &["--", message]].concat();
     let within = call.left(call.app.send)?;
     let asked = Instant::now();
-    let typed = call.hc_within(&typed, within).map_err(|refused| {
+    let ended = call.run(&call.app.hc, &typed, within).and_then(|ended| {
+        hc_ended_well(&typed, &ended)?;
+        Ok(ended)
+    });
+    let ended = ended.map_err(|refused| {
         let said = refused.message.trim_end_matches('.');
         match refused.code.as_str() {
             "blocked" => Failure::new(
@@ -1438,6 +1500,13 @@ fn send(call: &Call, thread: &Thread, message: &str) -> Result<(), Failure> {
             _ => refused,
         }
     })?;
+    let typed = hc_answer(&typed, &ended).map_err(|unread| {
+        stalled(format!(
+            "{}, so the message was typed and may have been taken: read the thread before \
+             sending again.",
+            unread.message
+        ))
+    })?;
     if typed["status"] == "working" {
         return Err(stalled(format!(
             "{id} had started a turn of its own when the message was typed, so it went into that \
@@ -1453,6 +1522,22 @@ fn send(call: &Call, thread: &Thread, message: &str) -> Result<(), Failure> {
     )))
 }
 
+/// The end of what a launched terminal shows, or the launch's own failure when its time is up.
+fn startup_screen(call: &Call, terminal: &str) -> Result<String, Failure> {
+    let read = match call.hc(&["read", terminal, "--json", "--lines", "20"]) {
+        Err(late) if late.code == "launch_timeout" => return Err(late),
+        read => read.unwrap_or_default(),
+    };
+    let screen = compact_screen(read["text"].as_str().unwrap_or_default());
+    let cut = screen.chars().count().saturating_sub(STARTUP_SCREEN_CHARS);
+    Ok(screen
+        .chars()
+        .skip(cut)
+        .collect::<String>()
+        .trim()
+        .to_owned())
+}
+
 fn never_came_up(call: &Call, terminal: &str) -> (Failure, String) {
     let failure = Failure::new(
         "launch_failed",
@@ -1461,23 +1546,65 @@ fn never_came_up(call: &Call, terminal: &str) -> (Failure, String) {
             call.app.startup.as_secs_f32()
         ),
     );
-    let read = match call.hc(&["read", terminal, "--json", "--lines", "20"]) {
-        Err(late) if late.code == "launch_timeout" => {
-            return (
-                late,
-                format!("Its agent was started in it as `{terminal}`."),
-            );
+    match startup_screen(call, terminal) {
+        Err(late) => (
+            late,
+            format!("Its agent was started in it as `{terminal}`."),
+        ),
+        Ok(shown) if shown.is_empty() => {
+            (failure, format!("Its terminal `{terminal}` shows nothing."))
         }
-        read => read.unwrap_or_default(),
+        Ok(shown) => (
+            failure,
+            format!("Its terminal `{terminal}` shows:\n{shown}"),
+        ),
+    }
+}
+
+fn ended_at_once(call: &Call, terminal: &str) -> (Failure, String) {
+    match startup_screen(call, terminal) {
+        Err(late) => (
+            late,
+            format!("Its agent was started in it as `{terminal}`."),
+        ),
+        Ok(shown) => (
+            Failure::new(
+                "agent_start_failed",
+                "the agent's command did not come up: `screen` shows what it printed",
+            )
+            .with("screen", shown),
+            format!("Its terminal `{terminal}` is back at its shell."),
+        ),
+    }
+}
+
+/// The app starts an agent as `<shell> -ic '<command>; exec <shell> -i'`, so the terminal's own
+/// process is a shell running no command only once the agent's has ended.
+fn back_at_its_shell(got: &Value) -> bool {
+    if got["finished_ms"].is_number() {
+        return true;
+    }
+    let foreground = &got["foreground"];
+    let argv: Vec<&str> = match foreground["argv"].as_array() {
+        Some(argv) => argv.iter().filter_map(Value::as_str).collect(),
+        None => return false,
     };
-    let screen = compact_screen(read["text"].as_str().unwrap_or_default());
-    let cut = screen.chars().count().saturating_sub(STARTUP_SCREEN_CHARS);
-    let shown: String = screen.chars().skip(cut).collect();
-    let state = match shown.trim() {
-        "" => format!("Its terminal `{terminal}` shows nothing."),
-        shown => format!("Its terminal `{terminal}` shows:\n{shown}"),
+    let named = foreground["name"].as_str().filter(|name| !name.is_empty());
+    let Some(program) = named.or(argv.first().copied()) else {
+        return false;
     };
-    (failure, state)
+    let name = program.rsplit('/').next().unwrap_or(program);
+    let shell = matches!(
+        name.trim_start_matches('-'),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"
+    );
+    let runs_a_command = argv.iter().skip(1).any(|arg| {
+        !arg.starts_with('-')
+            || arg.starts_with("--command")
+            || (!arg.starts_with("--") && arg.contains('c'))
+    });
+    let its_own = got["pid"].is_u64() && got["pid"] == foreground["pid"];
+    its_own && shell && !runs_a_command
 }
 
 fn directory_name(branch: &str) -> String {
@@ -1706,11 +1833,11 @@ fn read_tool(call: &Call, arguments: Value) -> Done {
         &args.lines.to_string(),
     ])?;
     // Core counts `--lines` above the visible screen: it answers with more rows than asked.
-    let Some(text) = read["text"].as_str() else {
+    let (Some(text), Some(complete)) = (read["text"].as_str(), read["complete"].as_bool()) else {
         return Err(Failure::new(
             "herdr_unavailable",
             format!(
-                "`hc read {}` answered without the screen's text",
+                "`hc read {}` answered without the screen's text or whether that is all of it",
                 args.thread
             ),
         ));
@@ -1723,7 +1850,7 @@ fn read_tool(call: &Call, arguments: Value) -> Done {
     let kept: String = text.chars().skip(cut).collect();
     let mut result = thread.describe();
     result["text"] = kept.into();
-    result["truncated"] = (cut > 0 || read["complete"] == false).into();
+    result["truncated"] = (cut > 0 || !complete).into();
     Ok(result)
 }
 
@@ -1740,27 +1867,41 @@ fn wait_tool(call: &mut Call, arguments: Value) -> Done {
         Awaited::Many(threads) => return wait_for_first(call, threads, until),
     };
     call.listing()?.agent(&id)?;
-    let (timed_out, listing) = loop {
+    let (ran_out, listing) = loop {
         let left = until.saturating_duration_since(Instant::now());
         let seconds = left.as_nanos().div_ceil(1_000_000_000).max(1).to_string();
         let asked = ["wait", &id, "--json", "--timeout", &seconds];
-        let left = left.max(Duration::from_millis(1));
-        // Core counts its timeout in whole seconds and may not answer at all: its wait is cut
-        // off when this one's time is up, and the app's list says whether the turn is over.
-        let waited = match call.hc_within(&asked, left) {
-            Err(late) if late.code == "herdr_unavailable" && Instant::now() >= until => Value::Null,
-            waited => waited?,
+        // Core counts its timeout in whole seconds and may not answer at all, so its wait is
+        // cut off when this one's time is up.
+        let waited = if left.is_zero() {
+            None
+        } else {
+            call.hc_wait(&asked, left)?
+        };
+        let ran_out = match &waited {
+            Some(waited) => match waited["reason"].as_str() {
+                Some(reason) => reason == "timeout",
+                None => {
+                    return Err(Failure::new(
+                        "herdr_unavailable",
+                        format!("`hc wait {id}` answered without saying why it ended"),
+                    ));
+                }
+            },
+            None => false,
         };
         let listing = call.listing()?;
         let mid_turn = listing.agent(&id)?.terminal.status.as_deref() == Some("working");
         // Core ends a wait at once on news it had not shown yet, though the agent is mid-turn.
-        let timed_out = waited["reason"] == "timeout" || (mid_turn && Instant::now() >= until);
-        if timed_out || !mid_turn {
-            break (timed_out, listing);
+        if ran_out || !mid_turn || Instant::now() >= until {
+            break (ran_out, listing);
         }
-        thread::sleep(Duration::from_millis(100));
+        let left = until.saturating_duration_since(Instant::now());
+        thread::sleep(Duration::from_millis(100).min(left));
     };
     let thread = call.find(&listing, &id)?;
+    // The app's list can run behind core, which knows the agent is still mid-turn.
+    let timed_out = ran_out || (thread.status() == "working" && Instant::now() >= until);
     let mut result = thread.describe();
     result["timed_out"] = timed_out.into();
     let (mid_turn, blocked) = match thread.status() {
@@ -2065,69 +2206,76 @@ fn retire_tool(call: &Call, arguments: Value) -> Done {
 }
 
 /// Puts a thread's tab away as settled: read, awake and unpinned. A settle that fails part-way
-/// leaves the thread as it was, last change first, or says what it could not put back.
+/// leaves the thread as it was, or says what it could not put back.
 fn settle(call: &Call, thread: &Thread) -> Done {
     let id = thread.place.terminal.address.as_str();
-    let tab = json!({"id": thread.place.tab.id});
-    let pin = |pinned: bool| call.act("terminal.pin", &json!({"terminal": id, "pinned": pinned}));
+    let tab = &thread.place.tab.id;
     let label = |labels: &[&str]| call.hc(&[&["label", id], labels].concat());
     let (seen, pinned) = (thread.seen(), thread.has("herdr.pinned"));
-    let mut read = vec!["triage.until=", "triage.unread="];
-    read.extend(seen.as_deref());
-    let put_back = |mut failure: Failure, unpinned: bool| {
-        let mut said = vec![failure.message.trim_end_matches('.').to_owned()];
-        let mut not_restored = Vec::new();
-        let pin_back = unpinned.then(|| pin(true));
-        let before = thread.as_before(&read);
-        let before: Vec<&str> = before.iter().map(String::as_str).collect();
-        let labels_back = label(&before);
-        match (&pin_back, &labels_back) {
-            (None | Some(Ok(_)), Ok(_)) => {
-                let what = if unpinned { "labels and pin" } else { "labels" };
-                said.push(format!(
-                    "Its {what} were put back, so the thread is as it was"
-                ));
-            }
-            (Some(Ok(_)), Err(_)) => said.push("Its pin was put back".to_owned()),
-            (Some(Err(_)), Ok(_)) => said.push("Its labels were put back".to_owned()),
-            _ => {}
-        }
-        if let Err(why) = &labels_back {
-            not_restored.push("labels");
-            let (why, written) = (why.message.trim_end_matches('.'), read.join(" "));
-            said.push(format!(
-                "Its labels were not put back ({why}): `{written}` stands as written"
-            ));
-        }
-        if let Some(Err(why)) = &pin_back {
-            not_restored.push("pin");
-            let why = why.message.trim_end_matches('.');
-            said.push(format!(
-                "Its pin was not put back ({why}): it stays unpinned"
-            ));
-        }
-        failure.message = format!("{}.", said.join(". "));
+    // The pin is a label of core's too (the app's `terminal.pin` writes it, and answers before
+    // it has): written with the rest, the thread's marks change and come back as one.
+    let mut written = vec!["triage.until=", "triage.unread="];
+    written.extend(seen.as_deref());
+    written.extend(pinned.then_some("herdr.pinned="));
+    let before = thread.as_before(&written);
+    let put_back = |mut failure: Failure| {
+        let asked: Vec<&str> = before.iter().map(String::as_str).collect();
+        // A write that failed may still have been made: core says what the labels are now.
+        let stands = label(&asked).map(|_| Vec::new()).or_else(|_| {
+            let now = call.thread(thread.place)?;
+            let changed = |(_, was): &(&&str, &String)| {
+                let (name, value) = was.split_once('=').unwrap_or((was.as_str(), ""));
+                now.got["labels"][name].as_str().unwrap_or_default() != value
+            };
+            let stands = written.iter().zip(&before).filter(changed);
+            Ok::<_, Failure>(stands.map(|(wrote, _)| *wrote).collect::<Vec<_>>())
+        });
+        let what = if pinned { "labels and pin" } else { "labels" };
+        let (state, not_restored) = match stands {
+            Ok(stands) if stands.is_empty() => (
+                format!("Its {what} were put back, so the thread is as it was."),
+                stands,
+            ),
+            Ok(stands) => (
+                format!(
+                    "Not all of its {what} could be put back: `{}` stands as written.",
+                    stands.join(" ")
+                ),
+                stands,
+            ),
+            Err(unread) => (
+                format!(
+                    "Its {what} could not be put back or read ({}): `{}` may stand as written.",
+                    unread.message.trim_end_matches('.'),
+                    written.join(" ")
+                ),
+                written.clone(),
+            ),
+        };
+        failure.message = format!("{}. {state}", failure.message.trim_end_matches('.'));
         if not_restored.is_empty() {
-            failure
-        } else {
-            failure.with("not_restored", json!(not_restored))
+            return failure;
         }
+        let names = not_restored
+            .iter()
+            .map(|wrote| wrote.trim_end_matches(|c| c != '=').trim_end_matches('='));
+        failure.with("not_restored", json!(names.collect::<Vec<_>>()))
     };
-    label(&read).map_err(|failure| put_back(failure, false))?;
-    if pinned {
-        pin(false).map_err(|failure| put_back(failure, true))?;
-    }
-    call.act("tab.settle", &tab).map_err(|failure| {
-        let refused = failure.code == "app_refused";
-        let mut failure = put_back(failure, pinned);
-        if !refused {
-            failure.message.push_str(
-                " The app did not say whether the tab was put away: herdr_threads \
-                 shows it.",
-            );
-        }
-        failure
-    })
+    label(&written).map_err(&put_back)?;
+    call.act("tab.settle", &json!({"id": tab}))
+        .or_else(|failure| {
+            // A settle the app did not plainly refuse may have been made: its list says.
+            let away = failure.code != "app_refused"
+                && call.listing().is_ok_and(|now| {
+                    let mut tabs = now.spaces.iter().flat_map(|space| &space.tabs);
+                    tabs.any(|now| now.id == *tab && now.settled)
+                });
+            if away {
+                Ok(Value::Null)
+            } else {
+                Err(put_back(failure))
+            }
+        })
 }
 
 fn triage(call: &Call, args: &Organize) -> Done {
@@ -2159,10 +2307,16 @@ fn triage(call: &Call, args: &Organize) -> Done {
     if let Some(refusal) = thread.refusal(args.action, None) {
         return Err(refusal);
     }
-    if matches!(args.action, Verb::Settle | Verb::MarkUnread) {
+    let lacks = thread.lacks(args.action);
+    if lacks && matches!(args.action, Verb::Settle | Verb::MarkUnread) {
         thread.core_state()?;
     }
-    let held = call.holder(&thread, args.action)?;
+    // An action already in effect asks nothing of the thread's neighbours.
+    let held = if lacks {
+        call.holder(&thread, args.action)?
+    } else {
+        None
+    };
     if let Some(refusal) = thread.refusal(args.action, held) {
         return Err(refusal);
     }
@@ -2170,7 +2324,7 @@ fn triage(call: &Call, args: &Organize) -> Done {
     let pinned = thread.has("herdr.pinned");
     let awake = thread.snoozed_until.map(|_| "triage.until=");
     match args.action {
-        _ if !thread.lacks(args.action) => Ok(Value::Null),
+        _ if !lacks => Ok(Value::Null),
         Verb::Settle => settle(call, &thread),
         Verb::Unsettle => back(),
         Verb::Wake => written_then_back(&["triage.until="]),
@@ -2203,9 +2357,7 @@ fn triage(call: &Call, args: &Organize) -> Done {
         }
         Verb::Rename => {
             let name = args.title.as_deref().map(one_line).unwrap_or_default();
-            let named = &thread.place.tab.name;
-            let numbered = !named.is_empty() && named.chars().all(|c| c.is_ascii_digit());
-            if name == *named || (name.is_empty() && numbered) {
+            if name == thread.title() {
                 Ok(Value::Null)
             } else {
                 call.act("tab.rename", &json!({"id": tab["id"], "name": name}))
@@ -2422,6 +2574,7 @@ exit 0
         interrupt: Duration,
         wait_grace: Duration,
         still: Duration,
+        unsure: Duration,
     }
 
     fn rig() -> Rig {
@@ -2447,6 +2600,7 @@ exit 0
             interrupt: Duration::from_secs(5),
             wait_grace: Duration::from_secs(30),
             still: Duration::ZERO,
+            unsure: Duration::from_secs(30),
         }
     }
 
@@ -2489,6 +2643,7 @@ exit 0
                     interrupt: self.interrupt,
                     wait_grace: self.wait_grace,
                     still: self.still,
+                    unsure: self.unsure,
                 }),
             }
         }
@@ -3273,14 +3428,29 @@ exit 0
         let moved = |ran: &String| ran.starts_with("hc label ") || ran.contains(" do ");
         assert!(!rig.ran().iter().any(moved), "nothing changed");
 
-        rig.says("hc --json", &json!({"terminals": [{"address": "t1"}]}));
-        let error = rig.failure("herdr_retire", settle);
+        for rows in [
+            json!([{"address": "t1"}]),
+            json!([{"address": "t1"}, {"address": "t2"}]),
+        ] {
+            rig.says("hc --json", &json!({"terminals": rows}));
+            let error = rig.failure("herdr_retire", settle.clone());
+            assert_eq!(
+                error["code"], "refused",
+                "an agent core's listing leaves out, or gives no state, is asked about"
+            );
+            let ran = rig.ran();
+            assert!(ran.contains(&"hc get t2 --json".to_owned()), "{ran:?}");
+        }
+
+        rig.says("hc --json", &json!({"sessions": []}));
+        let both = json!([agent("t1", "idle"), agent("t2", "idle")]);
+        let tabs = json!([tab("tb1", "1", true, both)]);
+        rig.shows(&json!([space("sp1", "alpha", "/src/alpha", tabs)]));
         assert_eq!(
-            error["code"], "refused",
-            "a terminal core did not list is asked about"
+            rig.organize("settle", "t1", &json!({})),
+            NOTHING,
+            "a settle already in effect asks nothing about its neighbours"
         );
-        let ran = rig.ran();
-        assert!(ran.contains(&"hc get t2 --json".to_owned()), "{ran:?}");
     }
 
     #[test]
@@ -3805,6 +3975,18 @@ exit 0
             "core's wait is cut off when the time is up, and the thread read as it is"
         );
 
+        let mut stale: Value =
+            serde_json::from_str(&fs::read_to_string(rig.at("herdr-app.ls")).unwrap()).unwrap();
+        stale["spaces"][0]["tabs"][0]["terminals"][0]["status"] = json!("idle");
+        rig.says("herdr-app ls", &stale);
+        let out = timed(&rig, one.clone()).unwrap();
+        assert_eq!(
+            (&out["timed_out"], &out["state"]),
+            (&json!(true), &json!("working")),
+            "core says the turn goes on, whatever the app's list shows"
+        );
+        three_agents(&rig);
+
         rig.wait_grace = Duration::from_millis(300);
         let _ = asleep(&rig, "hc get t1", "20");
         rig.says("hc wait t1", &json!({"reason": "status", "status": "idle"}));
@@ -4026,8 +4208,7 @@ exit 0
         assert_eq!(
             rig.organize("settle", "t5", &json!({})),
             [
-                "hc label t5 triage.until= triage.unread=",
-                r#"herdr-app do terminal.pin {"terminal":"t5","pinned":false}"#,
+                "hc label t5 triage.until= triage.unread= herdr.pinned=",
                 r#"herdr-app do tab.settle {"id":"tb5"}"#,
             ]
         );
@@ -4127,8 +4308,7 @@ exit 0
         assert_eq!(
             rig.organize("settle", "t8", &json!({})),
             [
-                "hc label t8 triage.until= triage.unread=",
-                r#"herdr-app do terminal.pin {"terminal":"t8","pinned":false}"#,
+                "hc label t8 triage.until= triage.unread= herdr.pinned=",
                 r#"herdr-app do tab.settle {"id":"tb8"}"#,
             ],
         );
@@ -4167,13 +4347,11 @@ exit 0
         assert_eq!(
             changes(&rig),
             [
-                "hc label t5 triage.until= triage.unread=".to_owned(),
-                r#"herdr-app do terminal.pin {"terminal":"t5","pinned":false}"#.to_owned(),
+                "hc label t5 triage.until= triage.unread= herdr.pinned=".to_owned(),
                 r#"herdr-app do tab.settle {"id":"tb5"}"#.to_owned(),
-                r#"herdr-app do terminal.pin {"terminal":"t5","pinned":true}"#.to_owned(),
-                format!("hc label t5 triage.until={later} triage.unread=1"),
+                format!("hc label t5 triage.until={later} triage.unread=1 herdr.pinned=1"),
             ],
-            "what it cleared is put back, last change first"
+            "its marks are cleared in one write and put back in one"
         );
 
         rig.has("t1", &json!({"triage.unread": "1"}));
@@ -4192,30 +4370,69 @@ exit 0
         );
 
         let ok = json!({"ok": true});
-        rig.says_at_first("hc label t5", 1, &ok);
-        rig.fails("hc label t5", 1, "core is away");
-        let error = rig.failure("herdr_retire", settle.clone());
+        let cleared = json!({"herdr.pinned": "1", "triage.unread": "1"});
+        let at_first = fs::read_to_string(rig.at("hc.get.t5")).unwrap();
+        let restoring_fails = |now: &Value| {
+            rig.says_at_first("hc label t5", 1, &ok);
+            rig.fails("hc label t5", 1, "core is away");
+            rig.says_at_first("hc get t5", 1, &serde_json::from_str(&at_first).unwrap());
+            rig.core_has("t5", now, "idle");
+            rig.failure("herdr_retire", settle.clone())
+        };
+        let error = restoring_fails(&cleared);
         assert_eq!(error["code"], "app_refused");
-        assert_eq!(error["not_restored"], json!(["labels"]));
+        assert_eq!(error["not_restored"], json!(["triage.until"]));
         assert_eq!(
             error["message"],
-            "not now. Its pin was put back. Its labels were not put back (`hc label t5 \
-             triage.until=1800000060000 triage.unread=1` failed: core is away): `triage.until= \
-             triage.unread=` stands as written."
+            "not now. Not all of its labels and pin could be put back: `triage.until=` stands \
+             as written.",
+            "core is asked what stands: a write that failed may still have been made"
         );
 
-        fs::remove_file(rig.at("hc.label.t5.exit")).unwrap();
-        fs::remove_file(rig.at("hc.label.t5.err")).unwrap();
-        rig.says_at_first("herdr-app do terminal.pin", 1, &ok);
-        rig.fails("herdr-app do terminal.pin", 1, "the app is busy");
-        let error = rig.failure("herdr_retire", settle);
-        assert_eq!(error["not_restored"], json!(["pin"]));
+        let as_it_was = json!({"herdr.pinned": "1", "triage.unread": "1", "triage.until": later});
+        let error = restoring_fails(&as_it_was);
+        assert_eq!(error["not_restored"], Value::Null, "{error}");
         let said = error["message"].as_str().unwrap();
+        assert!(said.ends_with("so the thread is as it was."), "{said}");
+
+        rig.says_at_first("hc label t5", 1, &ok);
+        rig.says_at_first("hc get t5", 1, &serde_json::from_str(&at_first).unwrap());
+        fs::write(rig.at("hc.get.t5"), "garbage").unwrap();
+        let error = rig.failure("herdr_retire", settle.clone());
+        assert_eq!(
+            error["not_restored"],
+            json!(["triage.until", "triage.unread", "herdr.pinned"])
+        );
+        let said = error["message"].as_str().unwrap();
+        assert!(said.contains("could not be put back or read"), "{said}");
         assert!(
-            said.starts_with("not now. Its labels were put back. Its pin was not put back ("),
+            said.ends_with("`triage.until= triage.unread= herdr.pinned=` may stand as written."),
             "{said}"
         );
-        assert!(said.ends_with("): it stays unpinned."), "{said}");
+    }
+
+    #[test]
+    fn a_settle_the_app_made_without_saying_so_is_a_settle() {
+        let rig = rig();
+        triaged(&rig);
+        rig.has("t5", &json!({"herdr.pinned": "1"}));
+        let before = fs::read_to_string(rig.at("herdr-app.ls")).unwrap();
+        let mut after: Value = serde_json::from_str(&before).unwrap();
+        after["spaces"][0]["tabs"][4]["settled"] = json!(true);
+        rig.says_at_first("herdr-app ls", 1, &serde_json::from_str(&before).unwrap());
+        rig.says("herdr-app ls", &after);
+        fs::write(rig.at("herdr-app.do.tab.settle"), "null").unwrap();
+        rig.ran();
+        let done = rig.ok("herdr_retire", json!({"action": "settle", "thread": "t5"}));
+        assert_eq!(done["thread"]["parked"], "settled");
+        assert_eq!(
+            changes(&rig),
+            [
+                "hc label t5 triage.until= triage.unread= herdr.pinned=",
+                r#"herdr-app do tab.settle {"id":"tb5"}"#,
+            ],
+            "the app's list shows the tab put away, so nothing is put back"
+        );
     }
 
     #[test]
@@ -4889,14 +5106,14 @@ exit 0
             "the name it has, once on one line"
         );
         assert_eq!(
-            rig.organize("rename", "t1", &json!({})),
+            rig.organize("rename", "t1", &json!({"title": "alpha"})),
             NOTHING,
-            "a tab that has its number is given none"
+            "a numbered tab's thread has its space's name for a title"
         );
         assert_eq!(
-            rig.organize("rename", "t1", &json!({"title": "alpha"})),
-            [r#"herdr-app do tab.rename {"id":"tb1","name":"alpha"}"#],
-            "a numbered tab shows its space's name, and is not named it yet"
+            rig.organize("rename", "t1", &json!({"title": "1"})),
+            [r#"herdr-app do tab.rename {"id":"tb1","name":"1"}"#],
+            "its number is not the title it has"
         );
     }
 
@@ -5173,7 +5390,10 @@ exit 0
             ran[3..],
             [
                 "herdr-app ls",
-                "hc read t4 --json --lines 20",
+                "hc read t4 --json",
+                "hc get t4 --json",
+                "herdr-app ls",
+                "hc read t4 --json",
                 "hc get t4 --json",
                 "hc send t4 --json --if idle -- fix it"
             ],
@@ -5207,9 +5427,14 @@ exit 0
             ran[3..],
             [
                 "herdr-app ls",
+                "hc get t4 --json",
                 "herdr-app ls",
+                "hc get t4 --json",
                 "herdr-app ls",
-                "hc read t4 --json --lines 20",
+                "hc read t4 --json",
+                "hc get t4 --json",
+                "herdr-app ls",
+                "hc read t4 --json",
                 "hc get t4 --json",
                 "hc send t4 --json --if idle -- - one"
             ],
@@ -5237,7 +5462,10 @@ exit 0
                 "herdr-app ls",
                 "herdr-app ls",
                 "herdr-app ls",
-                "hc read t4 --json --lines 20",
+                "hc read t4 --json",
+                "hc get t4 --json",
+                "herdr-app ls",
+                "hc read t4 --json",
                 "hc get t4 --json",
                 "hc send t4 --json --if idle -- fix it"
             ]
@@ -5307,6 +5535,7 @@ exit 0
         let mut rig = rig();
         launching(&rig);
         rig.still = Duration::from_millis(600);
+        rig.unsure = Duration::from_secs(2);
         let launch = |title: &str| {
             rig.ran();
             let asked = Instant::now();
@@ -5355,7 +5584,7 @@ exit 0
             (&json!(true), &json!(false)),
             "a screen that never rests is typed at by nobody"
         );
-        assert!(took >= rig.still * 5, "{took:?}");
+        assert!(took >= rig.unsure, "{took:?}");
         let next = launched["next"].as_str().unwrap();
         assert!(next.contains("did not settle"), "{next}");
         assert!(!typed(&ran), "{ran:?}");
@@ -5370,10 +5599,68 @@ exit 0
             (launched, asked.elapsed(), rig.ran())
         };
         assert_eq!(launched["ready"], true);
-        assert!(
-            took < rig.still * 5 && reads(&ran) == 0,
-            "{took:?}: {ran:?}"
+        assert!(took < rig.unsure && reads(&ran) == 0, "{took:?}: {ran:?}");
+    }
+
+    #[test]
+    fn an_agent_whose_command_ended_fails_the_launch_as_soon_as_its_terminal_is_back_at_its_shell()
+    {
+        let mut rig = rig();
+        rig.startup = Duration::from_millis(600);
+        let (acme, ..) = launching(&rig);
+        rig.opens(None);
+        let screen = json!({"complete": true, "how": "history",
+            "text": "error: unknown option '--thinking'\n$ "});
+        rig.says("hc read t4", &screen);
+        let core = |foreground: Value| {
+            let mut got = json!({"address": "t4", "cwd": "/src/alpha", "labels": {},
+                "state": "live", "status": null, "pid": 4100});
+            got["foreground"] = foreground;
+            rig.says("hc get t4", &got);
+        };
+        let launch = |title: &str| {
+            let asked = Instant::now();
+            let launch = json!({"project": "acme-api", "title": title, "message": "fix it"});
+            (rig.failure("herdr_launch", launch), asked.elapsed())
+        };
+
+        core(json!({"pid": 4100, "name": "zsh", "argv": ["-zsh", "-i"], "cwd": "/src/alpha"}));
+        let (error, took) = launch("Typo");
+        assert_eq!(error["code"], "agent_start_failed", "{error}");
+        assert_eq!(error["screen"], "error: unknown option '--thinking'\n$");
+        assert_eq!(
+            (&error["thread"], &error["space"], &error["tab"]),
+            (&json!("t4"), &json!("sp9"), &json!("tb9"))
         );
+        let said = error["message"].as_str().unwrap();
+        assert!(
+            said.ends_with("Its terminal `t4` is back at its shell."),
+            "{said}"
+        );
+        assert!(took < rig.startup, "it is not waited for: {took:?}");
+        assert!(!rig.ran().iter().any(|ran| ran.starts_with("hc send ")));
+
+        for (foreground, why) in [
+            (
+                json!({"pid": 4100, "name": "zsh", "cwd": "/",
+                    "argv": ["/bin/zsh", "-ic", "\"$@\"; exec \"$0\" -i", "/bin/zsh", "pi"]}),
+                "the shell has yet to run the command",
+            ),
+            (
+                json!({"pid": 4242, "name": "zsh", "argv": ["zsh", "-i"], "cwd": "/"}),
+                "a shell of the agent's own",
+            ),
+            (
+                json!({"pid": 4100, "name": "pi", "argv": ["pi"], "cwd": "/"}),
+                "a program that is no shell",
+            ),
+            (Value::Null, "core names no program"),
+        ] {
+            core(foreground);
+            let (error, _) = launch("Slow");
+            assert_eq!(error["code"], "launch_failed", "{why}");
+        }
+        assert_eq!(worktrees(&acme), 7);
     }
 
     #[test]
@@ -6451,16 +6738,25 @@ exit 0
     }
 
     #[test]
-    fn a_close_the_app_answers_with_something_else_than_json_is_not_a_space_closed() {
-        let rig = rig();
-        let (_, fix) = two_spaces_on_a_worktree(&rig);
-        fs::write(rig.at("herdr-app.do.space.close"), "closed, probably").unwrap();
-        let open = rig.failure("herdr_remove_worktree", json!({"path": fix}));
-        assert_eq!(open["code"], "space_still_open");
-        assert_eq!(open["workspaces"], json!([]));
-        assert_eq!(open["left_open"], json!(["sp2", "sp4"]));
-        let said = open["message"].as_str().unwrap();
-        assert!(said.contains("not JSON"), "{said}");
+    fn a_close_the_app_does_not_plainly_acknowledge_is_not_a_space_closed() {
+        for (said, why) in [
+            ("closed, probably", "not JSON"),
+            ("", "nothing"),
+            (
+                "null",
+                "what the app's CLI prints for a reply it could not read",
+            ),
+            ("[]", "no object"),
+            (r#"{"ok": false}"#, "not done"),
+        ] {
+            let rig = rig();
+            let (_, fix) = two_spaces_on_a_worktree(&rig);
+            fs::write(rig.at("herdr-app.do.space.close"), said).unwrap();
+            let open = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+            assert_eq!(open["code"], "space_still_open", "{why}");
+            assert_eq!(open["workspaces"], json!([]), "{why}");
+            assert_eq!(open["left_open"], json!(["sp2", "sp4"]), "{why}");
+        }
     }
 
     #[test]
@@ -6473,22 +6769,51 @@ exit 0
             error["message"].as_str().unwrap().to_owned()
         };
         let read = json!({"thread": "t3"});
-        for (said, why) in [("{", "half a reply"), ("{}", "a reply with no text")] {
+        for (said, why) in [
+            ("{", "half a reply"),
+            ("{}", "a reply with no text"),
+            (
+                r#"{"text": "$ "}"#,
+                "a reply that does not say whether that is all",
+            ),
+            (
+                r#"{"text": "$ ", "complete": "false"}"#,
+                "a word for a yes or no",
+            ),
+        ] {
             fs::write(rig.at("hc.read.t3"), said).unwrap();
             unavailable("herdr_read", read.clone(), why);
         }
 
-        rig.takes("t3");
+        fs::write(rig.at("hc.wait.t1"), "{}").unwrap();
+        unavailable(
+            "herdr_wait",
+            json!({"thread": "t1"}),
+            "a wait that does not say why it ended",
+        );
+
         let send = json!({"thread": "t3", "message": "fix it"});
+        fs::write(rig.at("hc.send.t3"), "typed, probably").unwrap();
+        let error = rig.failure("herdr_send", send.clone());
+        assert_eq!(
+            error["code"], "agent_prompt_stalled",
+            "core typed it and then said nothing that can be read: {error}"
+        );
+        rig.takes("t3");
         let settle = json!({"action": "settle", "thread": "t3"});
         let unread = json!({"action": "mark_unread", "thread": "t3"});
         for (said, why) in [
             ("garbage", "no JSON"),
             ("[]", "no terminal"),
-            ("{}", "a terminal in no state"),
+            ("{}", "a terminal with no address"),
+            (r#"{"address": "t3"}"#, "a terminal in no state"),
             (
-                r#"{"status": {"state": "resting"}}"#,
+                r#"{"address": "t3", "status": {"state": "resting"}}"#,
                 "a state core has not",
+            ),
+            (
+                r#"{"address": "t2", "status": {"state": "done"}}"#,
+                "another terminal",
             ),
         ] {
             fs::write(rig.at("hc.get.t3"), said).unwrap();

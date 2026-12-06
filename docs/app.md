@@ -90,11 +90,12 @@ the app:
   blocked one is written but leaves the tab out until nothing holds it there. The server
   takes core's word for the neighbour (`hc --json`), not the app's list, which can still show
   it at rest.
-- **An agent whose command exits at once** is told apart by the plugin's MCP server within a
-  few seconds (`agent_start_failed`). The app runs an agent in your shell, which stays open
-  after it, and core does not say which process is the shell, so over MCP that launch fails
-  only when the agent has not come up in 40 seconds (`launch_failed`, with what the terminal
-  shows).
+- **An agent whose command exits at once** leaves its terminal at your shell, which the app
+  keeps open after it. Over MCP the launch fails with `agent_start_failed` as soon as core
+  shows the terminal's own process in the foreground as a shell (`sh`, `bash`, `zsh`, `dash`,
+  `ksh`, `fish`) that is running no command. With any other shell, or when core names no
+  foreground program, the launch fails only when the agent has not come up in 40 seconds
+  (`launch_failed`). Both carry what the terminal shows.
 - **The list keeps it true.** Waking a snooze on time, putting a finished snoozed agent away
   again and reading an unread you came back to are the mod's doing,
   every five seconds while a layout with the list is open. Whenever the MCP server lists
