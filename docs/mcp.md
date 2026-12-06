@@ -514,7 +514,8 @@ and a client outside the app's terminals owns its threads across restarts only w
   idle before a dialog of its own is drawn, so the message is typed only once two looks
   at the agent's screen, two seconds apart or more, show the same thing and not nothing; an
   agent at rest for ten seconds whose screen never settled that way is left unsent (`ready: true, sent: false`), and
-  `next` says to read its screen first. A launch with no message does not wait for the screen.
+  `next` says to read its screen first. A launch with no message does not wait for the screen; core is asked once whether its
+  agent is there, at a dialog, or back at the shell.
   An agent that comes up
   at a dialog, or that core finds at one as the message is typed, is not sent it
   (`ready: false`), nor is one still in a turn of its own after
@@ -556,12 +557,13 @@ and a client outside the app's terminals owns its threads across restarts only w
   a finished turn from one you have seen, so idle and done are its own. An agent the list
   shows at rest whose state core does not give is not sent to, settled or marked unread
   (`herdr_unavailable`): that is never done on the list's word alone. Core's `error` state,
-  which the app shows as blocked, refuses a send, settle or mark-unread as blocked does, and
-  holds a neighbour's tab out of a settle.
+  which the app shows as blocked, refuses a send, settle or mark-unread and holds a
+  neighbour's tab out of a settle, as blocked does.
 - A reply from `hc` or `herdr-app` that is not what was asked for is an error, never an answer:
   output that is not JSON, a `hc get` that is not the terminal asked about, a `hc read` with no
   text or no word on whether it is complete, a `hc wait` that gives no reason core's wait gives, an app
-  command that answers with nothing, an empty object, or an `ok` that is not `true`
+  command that makes nothing and does not answer `{"ok": true}`, one that makes something and
+  answers with nothing or an empty object
   (`herdr_unavailable`), or a refusal the app prints while exiting 0 (`app_refused`). When core
   types a message and its answer cannot be read, the error is `agent_prompt_stalled`: read the
   thread before sending again.
