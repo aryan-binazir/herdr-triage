@@ -232,7 +232,7 @@ struct Launches {
 
 struct Server {
     env: Env,
-    client: String,
+    client: Option<String>,
     instance: String,
     launches: Launches,
 }
@@ -281,18 +281,21 @@ impl Server {
         };
         Ok(Self {
             env,
-            client: "unknown".into(),
+            client: None,
             instance,
             launches,
         })
     }
 
+    /// A client that gave no name has no name part, which no name it could have given spells.
     fn asker(&self, terminal: Option<&str>, who: &str) -> [String; 2] {
-        let name = who.rsplit_once(':').map_or(who, |(name, _)| name);
-        let asker = match (terminal, self.instance.strip_prefix(GIVEN_ID)) {
-            (Some(terminal), _) => format!("terminal:{terminal}"),
-            (None, Some(id)) => format!("named:{id}:{name}"),
-            (None, None) => format!("client:{name}"),
+        let name = who.rsplit_once(':').map(|(name, _)| name);
+        let asker = match (terminal, self.instance.strip_prefix(GIVEN_ID), name) {
+            (Some(terminal), _, _) => format!("terminal:{terminal}"),
+            (None, Some(id), Some(name)) => format!("named:{id}:{name}"),
+            (None, Some(id), None) => format!("named:{id}"),
+            (None, None, Some(name)) => format!("client:{name}"),
+            (None, None, None) => "client".into(),
         };
         [self.env.herdr_key(), asker]
     }
@@ -370,7 +373,7 @@ impl Server {
     }
 
     /// `client` is the name the client gave itself, kept by whoever reads the requests in order.
-    fn route(&self, client: &mut String, request: &Value) -> Routed {
+    fn route(&self, client: &mut Option<String>, request: &Value) -> Routed {
         let invalid = |id: &Value, message: &str| {
             let error = json!({"code": -32600, "message": message});
             Routed::Reply(Some(reply(id, Err(error))))
@@ -394,7 +397,7 @@ impl Server {
         let result = match method {
             "initialize" => {
                 if let Some(name) = params["clientInfo"]["name"].as_str() {
-                    name.clone_into(client);
+                    *client = Some(name.to_owned());
                 }
                 let asked = params["protocolVersion"].as_str().unwrap_or_default();
                 let protocol = PROTOCOLS.iter().find(|known| **known == asked);
@@ -425,7 +428,10 @@ impl Server {
                         Err(json!({"code": -32602, "message": "`arguments` must be an object"}))
                     }
                     Some(tool) => {
-                        let who = format!("{client}:{}", self.instance);
+                        let who = match client {
+                            Some(name) => format!("{name}:{}", self.instance),
+                            None => self.instance.clone(),
+                        };
                         let run = tool.run;
                         return Routed::Call {
                             id,
@@ -485,16 +491,15 @@ fn launch_once(
     };
     let [herdr, asker] = asker()?;
     let key = [herdr.as_str(), asker.as_str(), id];
-    let claimed = launches
-        .ledger
-        .claim(key, arguments, ops::LAUNCH_BUDGET, unheard)?;
-    let first = match claimed {
-        Claim::Answered(first) => return first,
-        Claim::First(first) => first,
+    let ledger = &launches.ledger;
+    let first = match ledger.claim(key, arguments, ops::LAUNCH_BUDGET, unheard) {
+        Ok(Claim::First(first)) => first,
+        Ok(Claim::Answered(first)) => return ledger.telling_what_was_forgotten(first),
+        Err(unclaimed) => return ledger.telling_what_was_forgotten(Err(unclaimed)),
     };
     if let Some(cancelled) = unheard_of() {
         first.done(None);
-        return Err(cancelled);
+        return ledger.telling_what_was_forgotten(Err(cancelled));
     }
     let result = launch(&args, &|branch| first.asking_for_worktree(branch));
     let worktree_asked_for = result
@@ -502,7 +507,7 @@ fn launch_once(
         .err()
         .is_none_or(|failure| failure.detail.contains_key("branch"));
     first.done(worktree_asked_for.then_some(&result));
-    result
+    ledger.telling_what_was_forgotten(result)
 }
 
 /// A tool that could not do what was asked still answers, with the reason as its content: the
@@ -869,7 +874,7 @@ mod tests {
         Rig {
             fake,
             server: Server {
-                client: "test-client".into(),
+                client: Some("test-client".into()),
                 instance: "i1".into(),
                 ..server
             },
@@ -913,7 +918,7 @@ mod tests {
         fn restart(&mut self, client_id: Option<&str>) {
             let env = env_over(&self.fake, None, &self.clock, client_id);
             self.server = Server {
-                client: "test-client".into(),
+                client: Some("test-client".into()),
                 ..Server::start(env).unwrap()
             };
         }
@@ -2595,7 +2600,7 @@ mod tests {
         let stale = |rig: &Rig| {
             let env = env_over(&rig.fake, Some("w9:p9"), &rig.clock, Some("laptop"));
             Server {
-                client: "test-client".into(),
+                client: Some("test-client".into()),
                 ..Server::start(env).unwrap()
             }
         };
@@ -2649,6 +2654,82 @@ mod tests {
         assert_ne!(through(linked.join("another.sock")).herdr_key(), direct);
     }
 
+    fn set_aside(dir: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains("unparsed"))
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_record_of_launches_that_does_not_parse_is_set_aside_and_the_launch_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let launches = ledger_at(dir.path(), &clock);
+        let nth = |n: u64| move |_: &dyn Fn(&str) -> Result<(), Failure>| Ok(json!({"launch": n}));
+        fs::write(dir.path().join("launches.json"), "{not json").unwrap();
+
+        let first = launch_r1(&launches, nth(1)).unwrap();
+        let aside = set_aside(dir.path());
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(fs::read_to_string(&aside[0]).unwrap(), "{not json");
+        assert_eq!(first["launch"], 1);
+        let told = first["request_ids_forgotten"].as_str().unwrap();
+        assert!(told.contains(aside[0].to_str().unwrap()), "{told}");
+        assert_eq!(launch_r1(&launches, nth(2)), Ok(json!({"launch": 1})));
+
+        fs::write(dir.path().join("launches.json"), "[]").unwrap();
+        let again = launch_r1(&launches, nth(3)).unwrap();
+        assert_eq!(again["launch"], 3);
+        assert_eq!(
+            set_aside(dir.path()).len(),
+            2,
+            "the first one set aside is kept"
+        );
+    }
+
+    #[test]
+    fn a_launch_under_way_when_the_record_is_set_aside_is_still_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let launches = ledger_at(dir.path(), &clock);
+        let kept = dir.path().join("launches.json");
+        let first = launch_r1(&launches, |asking| {
+            fs::write(&kept, "{not json").unwrap();
+            asking("fix-1")?;
+            fs::write(&kept, "{not json").unwrap();
+            Ok(json!({"launch": 1}))
+        });
+        let first = first.unwrap();
+        assert!(first["request_ids_forgotten"].is_string(), "{first}");
+        assert_eq!(set_aside(dir.path()).len(), 2);
+        let retried = launch_r1(&launches, |_| Ok(json!({"launch": 2})));
+        assert_eq!(retried, Ok(json!({"launch": 1})));
+    }
+
+    #[test]
+    fn a_record_of_launches_that_cannot_be_read_refuses_the_launch_naming_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let launches = ledger_at(dir.path(), &clock);
+        let kept = dir.path().join("launches.json");
+        fs::write(&kept, "{}").unwrap();
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let refused = launch_r1(&launches, |_| panic!("launched")).unwrap_err();
+        assert_eq!(refused.code, "state_unavailable");
+        let said = &refused.message;
+        assert!(said.contains(kept.to_str().unwrap()), "{said}");
+        assert!(said.contains("Nothing was launched"), "{said}");
+        assert!(said.contains("without `request_id`"), "{said}");
+        assert_eq!(set_aside(dir.path()), Vec::<PathBuf>::new());
+    }
+
     #[test]
     fn a_remembered_launch_is_forgotten_after_a_day() {
         let dir = tempfile::tempdir().unwrap();
@@ -2698,6 +2779,32 @@ mod tests {
             false,
             "another client that was given the same id"
         );
+    }
+
+    #[test]
+    fn a_client_that_gives_no_name_is_no_client_a_name_could_spell() {
+        let mut rig = rig(vec![], None);
+        let nameless = |rig: &Rig| {
+            Server::start(env_over(&rig.fake, None, &rig.clock, Some("laptop"))).unwrap()
+        };
+        rig.server = nameless(&rig);
+        let launch = json!({"project": "acme-api", "title": "Once", "request_id": "r1"});
+        let first = rig.ok("herdr_launch", launch.clone());
+        let mine = |rig: &mut Rig| {
+            let listed = rig.threads();
+            let row = listed.iter().find(|row| row["thread"] == first["thread"]);
+            row.unwrap()["mine"].clone()
+        };
+        for name in ["unknown", "", "id=laptop", "client", "named:laptop"] {
+            rig.restart(Some("laptop"));
+            rig.request("initialize", json!({"clientInfo": {"name": name}}));
+            assert_eq!(mine(&mut rig), false, "a client named `{name}`");
+            let theirs = rig.ok("herdr_launch", launch.clone());
+            assert_ne!(theirs["thread"], first["thread"], "a client named `{name}`");
+        }
+        rig.server = nameless(&rig);
+        assert_eq!(mine(&mut rig), true);
+        assert_eq!(rig.ok("herdr_launch", launch), first);
     }
 
     #[test]
@@ -2863,7 +2970,7 @@ mod tests {
             "herdr_launch",
             json!({"project": "acme-api", "title": "Mine"}),
         );
-        rig.server.client = "someone-else".into();
+        rig.server.client = Some("someone-else".into());
         rig.ok(
             "herdr_launch",
             json!({"project": "acme-api", "title": "Theirs"}),

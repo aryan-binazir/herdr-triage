@@ -82,7 +82,10 @@ Any client that starts a stdio MCP server works the same way. These environment 
   it runs in. A client outside Herdr has to name a project, and owns what it launches only
   until its server process ends, unless you give it an id:
 - `HERDR_TRIAGE_CLIENT_ID` names a client outside Herdr, so that what it launched is still
-  `mine` after its server restarts. See [A client that reconnects](#a-client-that-reconnects).
+  `mine` after its server restarts. A client on another machine, whose server ends with every
+  dropped connection, needs it: the name a client gives for itself is not enough, and without
+  the id its threads stop being `mine` at the first reconnect. See
+  [A client that reconnects](#a-client-that-reconnects).
 - `HERDR_SOCKET_PATH` picks the Herdr session to drive when you run more than the default one.
   The desktop apps drive the default session; to aim one at another, add the variable to the
   `env` of its `herdr` entry, which the connect action leaves in place.
@@ -126,14 +129,37 @@ things carry over from one server process to the next:
   word that it is one client: every session started from an entry with the same id (two windows
   of one program, say) owns the others' threads, and anything running as you on the machine could
   start a server with it. Give entries that should stay apart different ids; the same id under
-  another program's name is another client. The connect action leaves an `env` it finds in an
+  another program's name is another client, and so is a client that gives no name at all, whatever
+  the others call themselves. The connect action leaves an `env` it finds in an
   entry in place, so an id added to a desktop app's `herdr` entry stays. A client inside Herdr is
   known by its pane and needs none; the id is ignored there.
 
 The reconnecting server has to be started with the same `HERDR_SOCKET_PATH` and state directory
 as the one before it: the triage database, and with it who launched what, goes by the socket
-path as it is written. If the state directory cannot be written when a launch ends, the launch
-is still answered, and its retry is told `launch_interrupted`.
+path as it is written, and a remembered launch belongs to the Herdr at that socket. A server
+started with `--app` goes by the app instead: its remembered launches belong to the app whose
+settings file it reads (`$HERDR_APP_HOME/settings.json`, or `~/.config/herdr-app/settings.json`),
+so starting it with another `HERDR_APP_HOME` makes a retry a new launch, and `HERDR_SOCKET_PATH`
+changes nothing there. Who launched what is written on the app's own terminals. The id works the
+same in both.
+
+The remembered launches are one file, `mcp/launches/launches.json` in the plugin's state
+directory. When it cannot be used, a launch without a `request_id` is not affected, and one
+with a `request_id` goes one of two ways:
+
+- **The file does not parse** (a write cut short, say). It is set aside beside itself as
+  `launches.unparsed-<time>-<n>.json`, nothing is deleted, and remembering starts over. The
+  launch goes ahead, and its answer carries `request_ids_forgotten`, naming the file set aside:
+  every `request_id` used before then is forgotten, so a retry of an earlier launch would
+  launch again. Look for that launch with `herdr_threads` before retrying it.
+- **The file or its directory cannot be read or written** (its permissions, a full disk). The
+  launch is refused with `state_unavailable` and nothing is launched; the message names the
+  file and what was being done to it. Make the directory and its files readable and writable by
+  the user the server runs as, or move the named file out of the way. A client with no way to
+  do that can still launch without a `request_id`, at the cost that a retry launches again.
+
+If the state directory cannot be written when a launch ends, the launch is still answered, and
+its retry is told `launch_interrupted`.
 
 ## Turn it off on a machine
 
@@ -443,7 +469,9 @@ this one another name, as above, to have both; the tools are named the same in e
 and writes the [app's triage state](app.md#how-it-differs-from-the-terminal-plugin), so the list and
 the server agree. Waits, launches, cancellation and progress behave as in the terminal, and so
 do [retried launches and client ids](#a-client-that-reconnects): the remembered launches are in
-the plugin's state directory even here. What changes:
+the plugin's state directory even here, kept per app settings file rather than per Herdr socket,
+and a client outside the app's terminals owns its threads across restarts only with a
+`HERDR_TRIAGE_CLIENT_ID`. What changes:
 
 - A thread's id is its terminal (`t7`).
 - `herdr_launch` makes the worktree itself, under the app's `worktrees.directory`, and opens it

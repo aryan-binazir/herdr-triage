@@ -221,15 +221,19 @@ fn startup_rearms_snooze_timers_even_when_publishing_fails() {
     let output = herdr.command(&["startup"]).output().unwrap();
     assert!(!output.status.success());
     let sleeper = format!("{} wake-at {wake}", env!("CARGO_BIN_EXE_herdr-triage"));
-    let sleepers = Command::new("pgrep")
-        .args(["-x", "-f", &sleeper])
-        .output()
-        .unwrap();
-    let pids = String::from_utf8_lossy(&sleepers.stdout).trim().to_owned();
+    let mut pids = String::new();
+    // A process just started has no command line to match until its program is loaded.
+    until("a wake timer runs for the pending snooze", || {
+        let sleepers = Command::new("pgrep")
+            .args(["-x", "-f", &sleeper])
+            .output()
+            .unwrap();
+        pids = String::from_utf8_lossy(&sleepers.stdout).trim().to_owned();
+        !pids.is_empty()
+    });
     for pid in pids.lines() {
         let _ = Command::new("kill").arg(pid).status();
     }
-    assert_ne!(pids, "", "no wake timer for the pending snooze");
 }
 
 #[test]
@@ -1543,6 +1547,19 @@ fn an_mcp_client_launches_into_a_checkout_no_workspace_has_open() {
     assert_eq!(launched["ready"], true, "{launched}");
 }
 
+/// Waits for what another process is about to do. The limit only stops a hang: a machine with
+/// no processor or disk to spare takes seconds over what is otherwise instant.
+fn until(what: &str, mut met: impl FnMut() -> bool) {
+    let asked = std::time::Instant::now();
+    while !met() {
+        assert!(
+            asked.elapsed() < std::time::Duration::from_secs(60),
+            "waited a minute until {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 struct Client {
     server: std::process::Child,
     say: std::process::ChildStdin,
@@ -1638,11 +1655,7 @@ fn a_server_killed_while_herdr_makes_the_worktree_leaves_word_for_the_retry() {
     let launch = json!({"project": "acme-api", "title": "Once", "request_id": "r1"});
     let mut dropped = Client::start(&herdr, "laptop");
     dropped.ask("herdr_launch", &launch);
-    let asked = std::time::Instant::now();
-    while herdr.holding() == 0 {
-        assert!(asked.elapsed() < std::time::Duration::from_secs(10));
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    until("Herdr is asked for the worktree", || herdr.holding() == 1);
     dropped.kill();
     herdr.release();
 
@@ -1658,17 +1671,27 @@ fn a_server_killed_while_herdr_makes_the_worktree_leaves_word_for_the_retry() {
 #[test]
 fn two_server_processes_sending_together_to_one_agent_do_not_both_type() {
     let herdr = FakeHerdr::start(vec![agent("w1:p1", "idle", 3)]);
-    herdr.hold("agent.get");
     let (mut one, mut other) = (Client::start(&herdr, "one"), Client::start(&herdr, "other"));
+    // Each server's first call makes or opens the triage store, which is not what is timed here.
+    one.tool("herdr_threads", &json!({}));
+    other.tool("herdr_threads", &json!({}));
+    herdr.take("agent.view.set");
+    herdr.hold("agent.get");
     let message = |message: &str| json!({"thread": "w1:p1", "message": message});
     one.ask("herdr_send", &message("first"));
-    let asked = std::time::Instant::now();
-    while herdr.holding() == 0 {
-        assert!(asked.elapsed() < std::time::Duration::from_secs(10));
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    until("the first is asked about the agent", || {
+        herdr.holding() == 1
+    });
     other.ask("herdr_send", &message("second"));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    let listed = |herdr: &FakeHerdr| {
+        let asked = herdr.requests.lock().unwrap();
+        asked
+            .iter()
+            .filter(|r| r["method"] == "agent.view.set")
+            .count()
+    };
+    until("the second has listed the threads", || listed(&herdr) == 2);
+    std::thread::sleep(std::time::Duration::from_millis(100));
     assert_eq!(
         herdr.holding(),
         1,
