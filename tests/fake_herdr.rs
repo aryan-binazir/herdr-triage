@@ -1724,3 +1724,111 @@ fn two_server_processes_sending_together_to_one_agent_do_not_both_type() {
         "the second looked before the first typed"
     );
 }
+
+/// A picker running on a terminal of its own, which is not its controlling terminal: closing it
+/// sends the picker no signal.
+struct OnATerminal {
+    picker: std::process::Child,
+    terminal: std::fs::File,
+}
+
+impl OnATerminal {
+    fn open(herdr: &FakeHerdr) -> Self {
+        use nix::fcntl::OFlag;
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::process::Stdio;
+
+        // Neither end may be inherited by a process another test starts, which would keep the
+        // terminal open after this test closes it.
+        let flags = OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC;
+        let terminal = nix::pty::posix_openpt(flags).unwrap();
+        nix::pty::grantpt(&terminal).unwrap();
+        nix::pty::unlockpt(&terminal).unwrap();
+        let name = nix::pty::ptsname_r(&terminal).unwrap();
+        let pane = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(OFlag::O_NOCTTY.bits())
+            .open(name)
+            .unwrap();
+        let size = rustix::termios::Winsize {
+            ws_row: 40,
+            ws_col: 120,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        rustix::termios::tcsetwinsize(&pane, size).unwrap();
+        let picker = herdr
+            .command(&["picker"])
+            .stdin(Stdio::from(pane.try_clone().unwrap()))
+            .stdout(Stdio::from(pane.try_clone().unwrap()))
+            .stderr(Stdio::from(pane))
+            .spawn()
+            .unwrap();
+        let mut terminal = std::fs::File::from(std::os::fd::OwnedFd::from(terminal));
+        let mut drawn = Vec::new();
+        while !String::from_utf8_lossy(&drawn).contains("to search") {
+            let mut bytes = [0; 4096];
+            let read = terminal.read(&mut bytes).unwrap();
+            assert_ne!(read, 0, "the picker left before drawing");
+            drawn.extend_from_slice(&bytes[..read]);
+        }
+        // Having drawn, it waits for a key a tenth of a second at a time: by now it is waiting.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        Self { picker, terminal }
+    }
+
+    fn signal(&self, signal: nix::sys::signal::Signal) {
+        let picker = nix::unistd::Pid::from_raw(self.picker.id().try_into().unwrap());
+        nix::sys::signal::kill(picker, signal).unwrap();
+    }
+
+    /// The picker's exit status, once it leaves by itself.
+    fn left(mut self, what: &str) -> std::process::ExitStatus {
+        let asked = std::time::Instant::now();
+        loop {
+            if let Some(status) = self.picker.try_wait().unwrap() {
+                return status;
+            }
+            if asked.elapsed() >= std::time::Duration::from_secs(2) {
+                self.picker.kill().unwrap();
+                self.picker.wait().unwrap();
+                panic!("the picker was still running two seconds after {what}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn the_picker_leaves_when_its_terminal_goes_away() {
+    let herdr = FakeHerdr::start(vec![agent("p1", "idle", 1)]);
+    let mut on_a_terminal = OnATerminal::open(&herdr);
+    on_a_terminal.terminal = std::fs::File::open("/dev/null").unwrap();
+
+    assert!(on_a_terminal.left("its terminal went away").success());
+}
+
+#[test]
+fn the_picker_leaves_when_signalled_to() {
+    use nix::sys::signal::Signal;
+
+    let herdr = FakeHerdr::start(vec![agent("p1", "idle", 1)]);
+    for signal in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
+        let on_a_terminal = OnATerminal::open(&herdr);
+        on_a_terminal.signal(signal);
+        assert!(on_a_terminal.left(signal.as_str()).success(), "{signal}");
+    }
+}
+
+#[test]
+fn the_picker_closes_on_a_key_typed_at_its_terminal() {
+    use std::io::Write;
+
+    let herdr = FakeHerdr::start(vec![agent("p1", "idle", 1)]);
+    let mut on_a_terminal = OnATerminal::open(&herdr);
+    on_a_terminal.terminal.write_all(b"\x03").unwrap();
+
+    assert!(on_a_terminal.left("ctrl-c was typed").success());
+}

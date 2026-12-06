@@ -14,15 +14,16 @@ mod wakers;
 #[path = "../tests/support/fake_herdr.rs"]
 mod fake_herdr;
 
-use std::io;
+use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use rustix::event::{PollFd, PollFlags};
 use serde_json::Value;
-use signal_hook::consts::{SIGHUP, SIGTERM};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use herdr::Herdr;
 use screen::{Leave, Screen};
@@ -85,17 +86,28 @@ fn invoked_from(context: &Value) -> Option<&str> {
 fn run_picker() -> io::Result<()> {
     // Herdr hangs up a closing pane before it kills it: finish the action in hand, then leave.
     let hung_up = Arc::new(AtomicBool::new(false));
-    for signal in [SIGHUP, SIGTERM] {
+    for signal in [SIGHUP, SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&hung_up))?;
     }
+    // A terminal can go away with no signal sent, and then reads of it end at once for ever.
+    let on_a_terminal = io::stdin().is_terminal();
+    let stdin = io::stdin();
+    let told_to_leave = || {
+        let mut terminal = [PollFd::new(&stdin, PollFlags::empty())];
+        let gone = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+        hung_up.load(Ordering::Relaxed)
+            || on_a_terminal
+                && matches!(rustix::event::poll(&mut terminal, 0), Ok(1..))
+                && terminal[0].revents().intersects(gone)
+    };
     let session = Session::connect()?;
     let focus = std::env::var(herdr::PICKER_FOCUS).ok();
     let mut screen = Screen::open(session, focus.as_deref())?;
 
-    let mut terminal = ratatui::init();
+    let mut terminal = ratatui::try_init()?;
     let started = Instant::now();
     let outcome = loop {
-        if hung_up.load(Ordering::Relaxed) {
+        if told_to_leave() {
             break Ok(Leave::Close);
         }
         screen.hear_from_preview();
@@ -121,6 +133,15 @@ fn run_picker() -> io::Result<()> {
             Err(error) => break Err(error),
         }
     };
-    ratatui::restore();
-    screen.leave(outcome?)
+    // Neither restoring a terminal that is gone nor failing to draw on it is worth reporting, and
+    // dropping one whose cursor cannot be shown reports that on the terminal, which panics.
+    let _ = ratatui::try_restore();
+    if terminal.show_cursor().is_err() {
+        std::mem::forget(terminal);
+    }
+    let leave = match outcome {
+        Err(_) if told_to_leave() => Leave::Close,
+        outcome => outcome?,
+    };
+    screen.leave(leave)
 }
