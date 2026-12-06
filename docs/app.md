@@ -97,12 +97,18 @@ the app:
   foreground program, the launch fails only when the agent has not come up in 40 seconds
   (`launch_failed`). Both carry what the terminal shows.
 - **Removing a worktree over MCP** without `force` closes its spaces terminal by terminal:
-  before each one, the server looks at the app, core and Git again, then core ends that
-  terminal and the app drops its pane, tab and space after it. A terminal that came in
-  meanwhile is left running and the worktree kept (`worktree_in_use`); a busy agent, new
-  files, a pane the app is parking, and a program an ended terminal started that is still
-  running stop it there too, and a pane from another machine stops it before it ends any. What remains: an agent prompted in the instant before it is ended
-  is ended mid-turn, programs it started that core ends with it go too, one that moves onto
+  before each one, the server looks at the app, core and Git again, then asks core about
+  that terminal once more, and core ends it only while it is still in that space with its
+  shell or its program in the worktree; the app drops its pane, tab and space after it. A
+  terminal that came in meanwhile, one being parked (core gives no space or tab for it), and
+  one that moved to another space or has both folders outside the worktree are left running
+  and the worktree kept (`worktree_in_use`); a busy agent, new files, and a program an ended
+  terminal started that is still running stop it there too, and a pane from another machine
+  stops it before it ends any. All of it ends within a minute of the call
+  (`removal_timeout`, nothing deleted), except Git's delete, which is left to finish
+  (`removal_unfinished`). What remains: an agent prompted, or a terminal moved, in the
+  instant before it is ended is ended mid-turn or where it landed, programs it started that
+  core ends with it go too, one that moves onto
   the folder after the last look is left there, a terminal that opens in the folder
   after the server's last look and before Git deletes it is left on a folder that is gone,
   and a space with only a mod's pane keeps its worktree. [docs/mcp.md](mcp.md#herdr-app---app)
