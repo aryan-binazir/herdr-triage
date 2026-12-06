@@ -11,11 +11,8 @@ use super::ops::Failure;
 
 const PATIENCE: Duration = Duration::from_secs(120);
 
-/// The top folder of a linked Git worktree with no other checkout inside it: the only kind of
-/// folder that is removed.
 pub(super) struct Linked {
     pub path: PathBuf,
-    /// None when its HEAD is detached.
     pub branch: Option<String>,
     pub head: String,
     repository: PathBuf,
@@ -131,8 +128,6 @@ impl Linked {
             .starts_with(&self.path)
     }
 
-    /// Why removing it could lose work: files Git does not hold, or commits no other branch has.
-    /// A check that cannot be made is a failure, never a pass.
     pub fn at_risk(&self) -> Result<Vec<Failure>, Failure> {
         let unchecked = |why: String| {
             let said = format!("could not check {}: {why}", self.path.display());
@@ -194,16 +189,12 @@ impl Linked {
         Ok(reasons)
     }
 
-    /// Neither the branch itself, nor a copy of it that a push left on a remote, nor a symbolic
-    /// ref such as `origin/HEAD` that may point at either, is another branch. A copy is the ref
-    /// of the branch's name under a remote, the one a remote's fetch refspec maps it to, and
-    /// the one it pushes to when that is not also where it pulls from.
     fn commits_no_other_branch_holds(&self) -> Result<String, String> {
-        let mut own = Vec::new();
+        let mut same_branch = Vec::new();
         if let Some(short) = &self.branch {
             let branch = format!("refs/heads/{short}");
             for remote in git(&self.path, &["remote"])?.lines() {
-                own.push(format!("refs/remotes/{remote}/{short}"));
+                same_branch.push(format!("refs/remotes/{remote}/{short}"));
             }
             let settings = git(&self.path, &["config", "--list", "--null"])?;
             for setting in settings.split('\0') {
@@ -218,12 +209,12 @@ impl Linked {
                     continue;
                 };
                 match from.split_once('*') {
-                    None if from == branch || from == short => own.push(to.to_owned()),
+                    None if from == branch || from == short => same_branch.push(to.to_owned()),
                     None => {}
                     Some((before, after)) => {
                         let middle = branch.strip_prefix(before);
                         if let Some(middle) = middle.and_then(|rest| rest.strip_suffix(after)) {
-                            own.push(to.replacen('*', middle, 1));
+                            same_branch.push(to.replacen('*', middle, 1));
                         }
                     }
                 }
@@ -232,9 +223,9 @@ impl Linked {
             let ends = git(&self.path, &ends)?;
             let (push, pull) = ends.split_once(' ').unwrap_or((&ends, ""));
             if !push.is_empty() && push != pull {
-                own.push(push.to_owned());
+                same_branch.push(push.to_owned());
             }
-            own.push(branch);
+            same_branch.push(branch);
         }
         let listed = [
             "for-each-ref",
@@ -245,14 +236,13 @@ impl Linked {
         let listed = git(&self.path, &listed)?;
         let others = listed.lines().filter_map(|line| {
             let (name, symbolic) = line.split_once(' ').unwrap_or((line, ""));
-            (symbolic.is_empty() && !own.iter().any(|own| own == name)).then_some(name)
+            (symbolic.is_empty() && !same_branch.iter().any(|own| own == name)).then_some(name)
         });
         let mut counted = vec!["rev-list", "--count", "HEAD", "--not"];
         counted.extend(others);
         git(&self.path, &counted)
     }
 
-    /// For the app, which has no call of its own for it.
     pub fn remove(&self, force: bool) -> Result<(), Failure> {
         let path = self.path.to_string_lossy();
         let mut asked = vec!["worktree", "remove"];

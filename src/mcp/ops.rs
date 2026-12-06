@@ -1924,7 +1924,6 @@ fn remove_worktree_tool(call: &mut Call, arguments: Value) -> Done {
     }
     if !args.force {
         let mut reasons = worktree.at_risk()?;
-        // Asked last, so that a turn begun during the checks is seen.
         let listed = call.ask("agent.list", &json!({}), QUICK)?;
         let agents = listed["agents"].as_array().into_iter().flatten();
         let busy = agents

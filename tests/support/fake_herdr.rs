@@ -405,7 +405,6 @@ fn worktree_source(workspaces: &[Value], params: &Value) -> Value {
     json!({"type": "worktree_list", "source": {"repo_root": root}, "worktrees": []})
 }
 
-/// The workspace and its agents go; the folder, which is Herdr's to delete, is left.
 fn remove_worktree(
     agents: &Mutex<Vec<Value>>,
     workspaces: &Mutex<Vec<Value>>,

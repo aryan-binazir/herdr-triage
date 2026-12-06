@@ -2029,7 +2029,6 @@ fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
         }
     }
     if !args.force {
-        // Asked last, so that a turn begun during the checks is seen.
         let mut reasons = Vec::new();
         let local = |place: &Place| place.space.machine.is_none();
         for place in listing.agents().filter(local) {
@@ -2049,8 +2048,6 @@ fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
             return Err(refusal.with("path", args.path.as_str()));
         }
     }
-    // The folder goes first: Git refuses one that turned dirty meanwhile, with every space as
-    // it was.
     worktree.remove(args.force)?;
     let closes = spaces.iter().map(|id| {
         let closed = call.act("space.close", &json!({"id": id, "confirmed": true}));
