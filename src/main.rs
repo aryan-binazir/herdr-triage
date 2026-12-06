@@ -93,10 +93,9 @@ fn run_picker() -> io::Result<()> {
     for signal in [SIGHUP, SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&hung_up))?;
     }
-    // A terminal can go away with no signal sent, and then reads of it end at once for ever.
-    // Keys are read from stdin, or from the controlling terminal when stdin is something else.
+    // crossterm reads keys from stdin, or from the controlling terminal when stdin is not one.
     let stdin = io::stdin();
-    let controlling = if stdin.is_terminal() {
+    let controlling_terminal = if stdin.is_terminal() {
         None
     } else {
         File::open("/dev/tty").ok()
@@ -104,17 +103,17 @@ fn run_picker() -> io::Result<()> {
     let keys = if stdin.is_terminal() {
         Some(stdin.as_fd())
     } else {
-        controlling.as_ref().map(AsFd::as_fd)
+        controlling_terminal.as_ref().map(AsFd::as_fd)
     };
-    let told_to_leave = || {
+    let terminal_gone_unsignalled = || {
         let gone = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
-        hung_up.load(Ordering::Relaxed)
-            || keys.is_some_and(|keys| {
-                let mut terminal = [PollFd::new(&keys, PollFlags::empty())];
-                matches!(rustix::event::poll(&mut terminal, 0), Ok(1..))
-                    && terminal[0].revents().intersects(gone)
-            })
+        keys.is_some_and(|keys| {
+            let mut terminal = [PollFd::new(&keys, PollFlags::empty())];
+            matches!(rustix::event::poll(&mut terminal, 0), Ok(1..))
+                && terminal[0].revents().intersects(gone)
+        })
     };
+    let told_to_leave = || hung_up.load(Ordering::Relaxed) || terminal_gone_unsignalled();
     let session = Session::connect()?;
     let focus = std::env::var(herdr::PICKER_FOCUS).ok();
     let mut screen = Screen::open(session, focus.as_deref())?;
@@ -123,8 +122,8 @@ fn run_picker() -> io::Result<()> {
     }
 
     let mut terminal = match ratatui::try_init().and_then(|terminal| {
-        // A read with nothing to give returns at once, so half an escape sequence does not hold
-        // the picker in a read until the next key.
+        // termios: with VMIN and VTIME both 0 a read with nothing to give returns at once, so
+        // crossterm is not held in one by half an escape sequence.
         if let Some(keys) = keys {
             let mut modes = termios::tcgetattr(keys)?;
             modes.special_codes[SpecialCodeIndex::VMIN] = 0;
@@ -171,9 +170,8 @@ fn run_picker() -> io::Result<()> {
             Err(error) => break Err(error),
         }
     };
-    // Neither restoring a terminal that is gone nor failing to draw on it is worth reporting, and
-    // dropping one whose cursor cannot be shown reports that on the terminal, which panics.
     let _ = ratatui::try_restore();
+    // ratatui's `Terminal` `eprintln!`s on drop when it cannot show the cursor, which panics.
     if terminal.show_cursor().is_err() {
         std::mem::forget(terminal);
     }

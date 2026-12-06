@@ -1725,14 +1725,14 @@ fn two_server_processes_sending_together_to_one_agent_do_not_both_type() {
     );
 }
 
-/// The picker on a terminal of its own. Linux only: the terminal has to be opened so that no
-/// process another test starts inherits it, which only Linux offers in one step.
+// Only Linux lets `posix_openpt` take `O_CLOEXEC`, without which a process another test starts
+// inherits the terminal and keeps it open after this test closes it.
 #[cfg(target_os = "linux")]
 mod on_a_terminal {
     use super::*;
 
-    /// A picker running on a terminal of its own, which is not its controlling terminal: closing it
-    /// sends the picker no signal.
+    const BACK_TO_WAITING_FOR_A_KEY: std::time::Duration = std::time::Duration::from_millis(300);
+
     struct OnATerminal {
         picker: std::process::Child,
         terminal: std::fs::File,
@@ -1744,8 +1744,6 @@ mod on_a_terminal {
             use std::os::unix::fs::OpenOptionsExt;
             use std::process::Stdio;
 
-            // Neither end may be inherited by a process another test starts, which would keep the
-            // terminal open after this test closes it.
             let flags = OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC;
             let terminal = nix::pty::posix_openpt(flags).unwrap();
             nix::pty::grantpt(&terminal).unwrap();
@@ -1777,12 +1775,11 @@ mod on_a_terminal {
             on_a_terminal
         }
 
-        /// Types `keys` and gives the picker time to take them and go back to waiting for a key.
         fn typing(&mut self, keys: &[u8]) {
             use std::io::Write;
 
             self.terminal.write_all(keys).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::thread::sleep(BACK_TO_WAITING_FOR_A_KEY);
         }
 
         fn shows(&mut self, text: &str) {
@@ -1802,9 +1799,7 @@ mod on_a_terminal {
                 let read = self.terminal.read(&mut bytes).unwrap();
                 drawn.extend_from_slice(&bytes[..read]);
             }
-            // Having drawn, it waits for a key a tenth of a second at a time: by now it is
-            // waiting.
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::thread::sleep(BACK_TO_WAITING_FOR_A_KEY);
         }
 
         fn signal(&self, signal: nix::sys::signal::Signal) {
@@ -1812,7 +1807,6 @@ mod on_a_terminal {
             nix::sys::signal::kill(picker, signal).unwrap();
         }
 
-        /// The picker's exit status, once it leaves by itself.
         fn left(&mut self, what: &str) -> std::process::ExitStatus {
             let asked = std::time::Instant::now();
             loop {
