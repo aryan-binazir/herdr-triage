@@ -1,6 +1,6 @@
 [package]
 name = "herdr-triage"
-version = "0.2.48"
+version = "0.2.49"
 edition = "2024"
 description = "Herdr agent picker with T3 Code-style triage"
 license = "MIT"
@@ -13,7 +13,7 @@ ratatui = "0.29"
 crossterm = { version = "0.28", features = ["use-dev-tty"] }
 rustix = { version = "0.38", features = ["event", "termios"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 toml = "0.8"
 toml_edit = "0.22"

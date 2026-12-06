@@ -154,7 +154,9 @@ with a `request_id` goes one of two ways:
   answer to each launch that is the first under its `request_id` carries
   `request_ids_forgotten`, naming the file set aside, and so does the answer its retry gets: a
   `request_id` used before then may be forgotten, so what looks like a first launch may be the
-  retry of one that is already there. Look for it with `herdr_threads`.
+  retry of one that is already there. Look for it with `herdr_threads`. If the record that
+  replaces it then cannot be written, the launch is refused with `state_unavailable` as below,
+  and that refusal carries `request_ids_forgotten` too.
 - **The file or its directory cannot be read or written** (its permissions, a full disk). The
   launch is refused with `state_unavailable` and nothing is launched; the message names the
   file and what was being done to it. Make the directory and its files readable and writable by
@@ -162,6 +164,10 @@ with a `request_id` goes one of two ways:
   away works too, and forgets the `request_id`s in it; leave the `.lock` files where they are.
   A client with no way to do either can still launch without a `request_id`, at the cost that
   a retry launches again.
+  A directory that can be written but not listed refuses only a launch that is the first under
+  its `request_id`, since a record set aside earlier could not be looked for: the retry of a
+  remembered launch still gets its answer, and a record set aside by the launch itself is still
+  reported.
 
 If the state directory cannot be written when a launch ends, the launch is still answered, and
 its retry is told `launch_interrupted`.

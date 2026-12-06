@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -7,7 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::de::{self, DeserializeOwned, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use super::ops::Failure;
@@ -23,27 +27,125 @@ pub struct Ledger {
     now: Box<dyn Fn() -> i64 + Send + Sync>,
 }
 
-#[derive(Serialize, Deserialize)]
+type Unknown = BTreeMap<String, Box<RawValue>>;
+
+#[derive(Serialize)]
 struct Entry {
     arguments: String,
     at: i64,
     branch: Option<String>,
     result: Option<Kept>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     forgotten: Option<String>,
+    #[serde(flatten)]
+    unknown: Unknown,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Kept {
     Launched(Value),
-    Failed {
-        code: String,
-        message: String,
-        detail: Map<String, Value>,
-    },
+    Failed(KeptFailure),
 }
 
-type Entries = BTreeMap<String, Entry>;
+#[derive(Serialize)]
+struct KeptFailure {
+    code: String,
+    message: String,
+    detail: Map<String, Value>,
+    #[serde(flatten)]
+    unknown: Unknown,
+}
+
+#[derive(Default, Serialize)]
+struct Record {
+    #[serde(flatten)]
+    unknown: Unknown,
+    #[serde(flatten)]
+    entries: BTreeMap<String, Entry>,
+}
+
+fn known<T: DeserializeOwned, E: de::Error>(fields: &mut Unknown, name: &str) -> Result<T, E> {
+    let written = fields.remove(name);
+    let read = serde_json::from_str(written.as_deref().map_or("null", RawValue::get));
+    read.map_err(|error| E::custom(format!("{name}: {error}")))
+}
+
+struct Fields(&'static [&'static str]);
+
+impl<'de> Visitor<'de> for Fields {
+    type Value = Unknown;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("fields, those known written once")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Unknown, A::Error> {
+        let mut fields = Unknown::new();
+        while let Some(name) = map.next_key::<String>()? {
+            if self.0.contains(&name.as_str()) && fields.contains_key(&name) {
+                return Err(de::Error::custom(format!("{name} is written twice")));
+            }
+            fields.insert(name, map.next_value()?);
+        }
+        Ok(fields)
+    }
+}
+
+impl<'de> Deserialize<'de> for Entry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let known_fields = &["arguments", "at", "branch", "result", "forgotten"];
+        let mut fields = deserializer.deserialize_map(Fields(known_fields))?;
+        Ok(Self {
+            arguments: known(&mut fields, "arguments")?,
+            at: known(&mut fields, "at")?,
+            branch: known(&mut fields, "branch")?,
+            result: known(&mut fields, "result")?,
+            forgotten: known(&mut fields, "forgotten")?,
+            unknown: fields,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for KeptFailure {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let known_fields = &["code", "message", "detail"];
+        let mut fields = deserializer.deserialize_map(Fields(known_fields))?;
+        Ok(Self {
+            code: known(&mut fields, "code")?,
+            message: known(&mut fields, "message")?,
+            detail: known(&mut fields, "detail")?,
+            unknown: fields,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for Record {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Read;
+
+        impl<'de> Visitor<'de> for Read {
+            type Value = Record;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("the record of launches")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Record, A::Error> {
+                let mut record = Record::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if serde_json::from_str::<[String; 3]>(&key).is_ok() {
+                        record.entries.insert(key, map.next_value()?);
+                    } else {
+                        record.unknown.insert(key, map.next_value()?);
+                    }
+                }
+                Ok(record)
+            }
+        }
+
+        deserializer.deserialize_map(Read)
+    }
+}
 
 pub enum Claim<'a> {
     First(Launching<'a>),
@@ -54,7 +156,7 @@ pub struct Launching<'a> {
     ledger: &'a Ledger,
     key: String,
     arguments: String,
-    forgotten: Option<String>,
+    set_aside: RefCell<Vec<PathBuf>>,
     _running: Held,
 }
 
@@ -94,51 +196,75 @@ impl Ledger {
         }
     }
 
-    fn forgotten(&self) -> Option<String> {
+    fn set_aside_lately(&self) -> io::Result<Option<PathBuf>> {
         let now = (self.now)();
-        let set_aside_at = |path: &PathBuf| {
+        let set_aside_at = |path: &Path| {
             let name = path.file_name()?.to_str()?.strip_suffix(".json")?;
             let (at, nth) = name.strip_prefix(SET_ASIDE)?.split_once('-')?;
             let (at, nth): (i64, u64) = (at.parse().ok()?, nth.parse().ok()?);
             (now - at <= KEPT_SECS).then_some((at, nth))
         };
-        let latest = fs::read_dir(&self.dir)
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| Some(entry.ok()?.path()))
-            .filter_map(|path| Some((set_aside_at(&path)?, path)))
-            .max();
-        let (_, set_aside) = latest?;
-        Some(format!(
-            "the record of earlier launches could not be read as one and was set aside as {} \
-             less than a day ago. A `request_id` used before that may be forgotten: if this is \
-             the retry of an earlier launch, that launch may be there as well, so look for it \
-             with herdr_threads.",
-            set_aside.display()
-        ))
+        let mut latest = None;
+        for entry in fs::read_dir(&self.dir).map_err(naming("list", &self.dir))? {
+            let path = entry.map_err(naming("list", &self.dir))?.path();
+            if let Some(at) = set_aside_at(&path) {
+                latest = latest.max(Some((at, path)));
+            }
+        }
+        Ok(latest.map(|(_, path)| path))
     }
 
     pub fn claim(
+        &self,
+        key: [&str; 3],
+        arguments: &Value,
+        within: Duration,
+        unheard: &AtomicBool,
+    ) -> Result<Claim<'_>, Failure> {
+        let mut set_aside = Vec::new();
+        let claimed = self.claim_noting(key, arguments, within, unheard, &mut set_aside);
+        let Some(forgotten) = says_set_aside(&set_aside) else {
+            return claimed;
+        };
+        match claimed {
+            Ok(Claim::Answered(answer)) => {
+                let named = |told: &str| {
+                    let mut set_aside = set_aside.iter();
+                    set_aside.all(|set_aside| told.contains(&*set_aside.to_string_lossy()))
+                };
+                let forgotten = match told(&answer) {
+                    Some(told) if named(told) => return Ok(Claim::Answered(answer)),
+                    Some(told) => format!("{forgotten} {told}"),
+                    None => forgotten,
+                };
+                Ok(Claim::Answered(told_of(Some(forgotten), answer)))
+            }
+            Ok(first) => Ok(first),
+            Err(failure) => Err(failure.with(FORGOTTEN, forgotten)),
+        }
+    }
+
+    fn claim_noting(
         &self,
         [herdr, asker, request_id]: [&str; 3],
         arguments: &Value,
         within: Duration,
         unheard: &AtomicBool,
+        set_aside: &mut Vec<PathBuf>,
     ) -> Result<Claim<'_>, Failure> {
         let unkept = |error: io::Error| unkept(&self.dir, &error);
         let deadline = Instant::now() + within;
         let key = Value::from(vec![herdr, asker, request_id]).to_string();
         let arguments = digest(arguments);
-        fs::create_dir_all(&self.dir)
-            .map_err(naming("make", &self.dir))
-            .and_then(|()| fs::read_dir(&self.dir).map_err(naming("list", &self.dir)))
-            .map_err(unkept)?;
         loop {
-            let claimed = self.change(|entries| {
+            let claimed = self.change(|record, just_set_aside| {
+                if let Some(just_set_aside) = just_set_aside {
+                    set_aside.push(just_set_aside.to_owned());
+                }
                 let now = (self.now)();
-                self.expire(entries, now);
+                self.expire(&mut record.entries, now);
                 let reused = |entry: &Entry| (entry.arguments != arguments).then(reused);
-                let found = entries.get(&key);
+                let found = record.entries.get(&key);
                 if let Some(result) = found.and_then(|entry| entry.result.as_ref()) {
                     let answer = found.and_then(reused).map_or_else(|| result.answer(), Err);
                     return Ok(Some(Claim::Answered(answer)));
@@ -155,24 +281,33 @@ impl Ledger {
                         .unwrap_or_else(|| interrupted(branch));
                     return Ok(Some(Claim::Answered(told_of(forgotten, Err(told)))));
                 }
-                let forgotten = self.forgotten();
+                let known = if set_aside.is_empty() {
+                    let lately = self.set_aside_lately().inspect_err(|_| {
+                        let _ = fs::remove_file(self.running(&key));
+                    })?;
+                    lately.into_iter().collect()
+                } else {
+                    set_aside.clone()
+                };
+                let unknown = record.entries.remove(&key).map(|begun| begun.unknown);
                 let entry = Entry {
                     arguments: arguments.clone(),
                     at: now,
                     branch: None,
                     result: None,
-                    forgotten: forgotten.clone(),
+                    forgotten: says_set_aside(&known),
+                    unknown: unknown.unwrap_or_default(),
                 };
-                entries.insert(key.clone(), entry);
+                record.entries.insert(key.clone(), entry);
                 Ok(Some(Claim::First(Launching {
                     ledger: self,
                     key: key.clone(),
                     arguments: arguments.clone(),
-                    forgotten,
+                    set_aside: RefCell::new(known),
                     _running: running,
                 })))
             });
-            if let Some(claim) = claimed.and_then(|claimed| claimed).map_err(unkept)? {
+            if let Some(claim) = claimed.map_err(unkept)? {
                 return Ok(claim);
             }
             if unheard.load(Ordering::Relaxed) {
@@ -192,7 +327,7 @@ impl Ledger {
         }
     }
 
-    fn expire(&self, entries: &mut Entries, now: i64) {
+    fn expire(&self, entries: &mut BTreeMap<String, Entry>, now: i64) {
         entries.retain(|key, entry| {
             if now - entry.at <= KEPT_SECS {
                 return true;
@@ -206,27 +341,26 @@ impl Ledger {
         });
     }
 
-    fn change<T>(&self, change: impl FnOnce(&mut Entries) -> T) -> io::Result<T> {
+    fn change<T>(
+        &self,
+        change: impl FnOnce(&mut Record, Option<&Path>) -> io::Result<T>,
+    ) -> io::Result<T> {
         fs::create_dir_all(&self.dir).map_err(naming("make", &self.dir))?;
         let lock = Held(self.open("launches.lock")?);
         let locked = lock.0.lock();
         locked.map_err(naming("lock", &self.dir.join("launches.lock")))?;
         let kept = self.dir.join("launches.json");
-        let mut entries = match fs::read(&kept) {
-            Ok(read) => {
-                if let Ok(entries) = serde_json::from_slice(&read) {
-                    entries
-                } else {
-                    self.set_aside(&kept)?;
-                    Entries::new()
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Entries::new(),
+        let (mut record, set_aside) = match fs::read(&kept) {
+            Ok(read) => match serde_json::from_slice(&read) {
+                Ok(record) => (record, None),
+                Err(_) => (Record::default(), Some(self.set_aside(&kept)?)),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (Record::default(), None),
             Err(error) => return Err(naming("read", &kept)(error)),
         };
-        let before = serde_json::to_vec(&entries)?;
-        let changed = change(&mut entries);
-        let after = serde_json::to_vec(&entries)?;
+        let before = serde_json::to_vec(&record)?;
+        let changed = change(&mut record, set_aside.as_deref())?;
+        let after = serde_json::to_vec(&record)?;
         if after != before {
             let new = self.dir.join("launches.json.new");
             let written = self.open("launches.json.new")?.write_all(&after);
@@ -236,17 +370,19 @@ impl Ledger {
         Ok(changed)
     }
 
-    fn set_aside(&self, kept: &Path) -> io::Result<()> {
+    fn set_aside(&self, kept: &Path) -> io::Result<PathBuf> {
         let now = (self.now)();
         let mut nth = 0;
         let unused = loop {
             let aside = self.dir.join(format!("{SET_ASIDE}{now}-{nth}.json"));
-            if aside.symlink_metadata().is_err() {
-                break aside;
+            match aside.symlink_metadata() {
+                Ok(_) => nth += 1,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break aside,
+                Err(error) => return Err(naming("look for", &aside)(error)),
             }
-            nth += 1;
         };
-        fs::rename(kept, unused).map_err(naming("set aside", kept))
+        fs::rename(kept, &unused).map_err(naming("set aside", kept))?;
+        Ok(unused)
     }
 
     fn open(&self, name: &str) -> io::Result<File> {
@@ -275,24 +411,42 @@ impl Ledger {
 }
 
 impl Launching<'_> {
-    /// What was set aside since this launch began comes first: it is the later of the two.
-    fn forgotten(&self) -> Option<String> {
-        self.ledger.forgotten().or_else(|| self.forgotten.clone())
+    fn learn_of_set_aside(&self, record: &Record, just_set_aside: Option<&Path>) -> io::Result<()> {
+        let later = match just_set_aside {
+            Some(just_set_aside) => Some(just_set_aside.to_owned()),
+            None if record.entries.contains_key(&self.key) => None,
+            None => self.ledger.set_aside_lately()?,
+        };
+        let mut known = self.set_aside.borrow_mut();
+        if let Some(later) = later.filter(|later| !known.contains(later)) {
+            known.push(later);
+        }
+        Ok(())
     }
 
-    fn entry_restored_if_set_aside<'e>(&self, entries: &'e mut Entries) -> &'e mut Entry {
-        entries.entry(self.key.clone()).or_insert_with(|| Entry {
-            arguments: self.arguments.clone(),
-            at: (self.ledger.now)(),
-            branch: None,
-            result: None,
-            forgotten: self.forgotten(),
-        })
+    fn forgotten(&self) -> Option<String> {
+        says_set_aside(&self.set_aside.borrow())
+    }
+
+    fn entry_restored_if_set_aside<'e>(&self, record: &'e mut Record) -> &'e mut Entry {
+        record
+            .entries
+            .entry(self.key.clone())
+            .or_insert_with(|| Entry {
+                arguments: self.arguments.clone(),
+                at: (self.ledger.now)(),
+                branch: None,
+                result: None,
+                forgotten: self.forgotten(),
+                unknown: Unknown::new(),
+            })
     }
 
     pub fn asking_for_worktree(&self, branch: &str) -> Result<(), Failure> {
-        let noted = self.ledger.change(|entries| {
-            self.entry_restored_if_set_aside(entries).branch = Some(branch.to_owned());
+        let noted = self.ledger.change(|record, just_set_aside| {
+            self.learn_of_set_aside(record, just_set_aside)?;
+            self.entry_restored_if_set_aside(record).branch = Some(branch.to_owned());
+            Ok(())
         });
         noted.map_err(|error| unkept(&self.ledger.dir, &error))
     }
@@ -300,20 +454,44 @@ impl Launching<'_> {
     /// The answer to give, which is the one a retry gets when `remembered`.
     pub fn done(self, result: Result<Value, Failure>, remembered: bool) -> Result<Value, Failure> {
         let ledger = self.ledger;
-        let told = ledger.change(|entries| {
+        let told = ledger.change(|record, just_set_aside| {
+            let _ = self.learn_of_set_aside(record, just_set_aside);
             let told = told_of(self.forgotten(), result.clone());
             if remembered {
-                let entry = self.entry_restored_if_set_aside(entries);
+                let entry = self.entry_restored_if_set_aside(record);
                 entry.at = (ledger.now)();
                 entry.result = Some(Kept::of(&told));
             } else {
-                entries.remove(&self.key);
+                record.entries.remove(&self.key);
             }
             let _ = fs::remove_file(ledger.running(&self.key));
-            told
+            Ok(told)
         });
         told.unwrap_or_else(|_| told_of(self.forgotten(), result))
     }
+}
+
+fn told(answer: &Result<Value, Failure>) -> Option<&str> {
+    match answer {
+        Ok(launched) => launched.get(FORGOTTEN)?.as_str(),
+        Err(failure) => failure.detail.get(FORGOTTEN)?.as_str(),
+    }
+}
+
+fn says_set_aside(set_aside: &[PathBuf]) -> Option<String> {
+    let named: Vec<String> = set_aside
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    (!named.is_empty()).then(|| {
+        format!(
+            "the record of earlier launches could not be read as one and was set aside as {} \
+             less than a day ago. A `request_id` used before that may be forgotten: if this is \
+             the retry of an earlier launch, that launch may be there as well, so look for it \
+             with herdr_threads.",
+            named.join(" and ")
+        )
+    })
 }
 
 /// A `request_id` lasts a day, so for a day after the record was set aside a launch that looks
@@ -336,25 +514,22 @@ impl Kept {
     fn of(result: &Result<Value, Failure>) -> Self {
         match result.clone() {
             Ok(launched) => Self::Launched(launched),
-            Err(failure) => Self::Failed {
+            Err(failure) => Self::Failed(KeptFailure {
                 code: failure.code,
                 message: failure.message,
                 detail: failure.detail,
-            },
+                unknown: Unknown::new(),
+            }),
         }
     }
 
     fn answer(&self) -> Result<Value, Failure> {
         match self {
             Self::Launched(launched) => Ok(launched.clone()),
-            Self::Failed {
-                code,
-                message,
-                detail,
-            } => Err(Failure {
-                code: code.clone(),
-                message: message.clone(),
-                detail: detail.clone(),
+            Self::Failed(failed) => Err(Failure {
+                code: failed.code.clone(),
+                message: failed.message.clone(),
+                detail: failed.detail.clone(),
             }),
         }
     }
