@@ -15,7 +15,7 @@ mod wakers;
 mod fake_herdr;
 
 use std::fs::File;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsFd;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -69,7 +69,8 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("herdr-triage: {error}");
+            // Not `eprintln!`, which panics when stderr is a terminal that has gone away.
+            let _ = writeln!(io::stderr(), "herdr-triage: {error}");
             ExitCode::FAILURE
         }
     }
@@ -100,13 +101,19 @@ fn run_picker() -> io::Result<()> {
     } else {
         File::open("/dev/tty").ok()
     };
-    let keys = controlling.as_ref().map_or(stdin.as_fd(), AsFd::as_fd);
+    let keys = if stdin.is_terminal() {
+        Some(stdin.as_fd())
+    } else {
+        controlling.as_ref().map(AsFd::as_fd)
+    };
     let told_to_leave = || {
-        let mut terminal = [PollFd::new(&keys, PollFlags::empty())];
         let gone = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
         hung_up.load(Ordering::Relaxed)
-            || matches!(rustix::event::poll(&mut terminal, 0), Ok(1..))
-                && terminal[0].revents().intersects(gone)
+            || keys.is_some_and(|keys| {
+                let mut terminal = [PollFd::new(&keys, PollFlags::empty())];
+                matches!(rustix::event::poll(&mut terminal, 0), Ok(1..))
+                    && terminal[0].revents().intersects(gone)
+            })
     };
     let session = Session::connect()?;
     let focus = std::env::var(herdr::PICKER_FOCUS).ok();
@@ -118,10 +125,12 @@ fn run_picker() -> io::Result<()> {
     let mut terminal = match ratatui::try_init().and_then(|terminal| {
         // A read with nothing to give returns at once, so half an escape sequence does not hold
         // the picker in a read until the next key.
-        let mut modes = termios::tcgetattr(keys)?;
-        modes.special_codes[SpecialCodeIndex::VMIN] = 0;
-        modes.special_codes[SpecialCodeIndex::VTIME] = 0;
-        termios::tcsetattr(keys, OptionalActions::Now, &modes)?;
+        if let Some(keys) = keys {
+            let mut modes = termios::tcgetattr(keys)?;
+            modes.special_codes[SpecialCodeIndex::VMIN] = 0;
+            modes.special_codes[SpecialCodeIndex::VTIME] = 0;
+            termios::tcsetattr(keys, OptionalActions::Now, &modes)?;
+        }
         Ok(terminal)
     }) {
         Ok(terminal) => terminal,

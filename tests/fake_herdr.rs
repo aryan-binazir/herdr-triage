@@ -1789,12 +1789,13 @@ mod on_a_terminal {
             use rustix::event::{PollFd, PollFlags, poll};
             use std::io::Read;
 
+            let asked = std::time::Instant::now();
             let mut drawn = Vec::new();
             while !String::from_utf8_lossy(&drawn).contains(text) {
                 let mut readable = [PollFd::new(&self.terminal, PollFlags::IN)];
-                assert_ne!(
-                    poll(&mut readable, 10_000).unwrap(),
-                    0,
+                assert!(
+                    poll(&mut readable, 10_000).unwrap() == 1
+                        && asked.elapsed() < std::time::Duration::from_secs(10),
                     "the picker drew no {text} in ten seconds"
                 );
                 let mut bytes = [0; 4096];
