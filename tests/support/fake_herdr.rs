@@ -100,6 +100,8 @@ impl FakeHerdr {
                     }
                     "pane.close" => close_pane(&mut agents.lock().unwrap(), &workspaces, params),
                     "worktree.remove" => remove_worktree(&agents, &workspaces, params),
+                    // Every agent stands for its pane; one whose status is `unknown` is a shell.
+                    "pane.list" => json!({"type": "pane_list", "panes": *agents.lock().unwrap()}),
                     "notification.show" => {
                         let shown = *shown.lock().unwrap();
                         json!({"type": "notification_show", "shown": shown, "reason": (!shown).then_some("rate_limited")})

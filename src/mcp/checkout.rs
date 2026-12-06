@@ -141,8 +141,8 @@ impl Linked {
             reasons.push(Failure::new(
                 "worktree_dirty",
                 format!(
-                    "{changed} modified or untracked file(s) there would be lost: have its agent \
-                     commit them, or ask the user"
+                    "{changed} modified or untracked file(s) there are in no commit, and `force` \
+                     deletes them: have its agent commit them to keep them"
                 ),
             ));
         }
@@ -167,7 +167,7 @@ impl Linked {
                 "worktree_dirty",
                 format!(
                     "{unwatched} file(s) there are marked assume-unchanged or skip-worktree, so \
-                     Git cannot say whether they changed: ask the user"
+                     Git cannot say whether they changed, and `force` deletes them as they are"
                 ),
             ));
         }
@@ -175,12 +175,12 @@ impl Linked {
         if ahead != "0" {
             let said = match &self.branch {
                 Some(branch) => format!(
-                    "`{branch}` has {ahead} commit(s) no other branch holds: merge it first. The \
-                     branch is kept either way, so they stay in the repository"
+                    "`{branch}` has {ahead} commit(s) no other branch holds. `force` loses none of \
+                     them: the branch is kept, with those commits"
                 ),
                 None => format!(
-                    "{ahead} commit(s) at {} are on no branch, so removing the worktree leaves \
-                     nothing pointing at them: put a branch there first",
+                    "{ahead} commit(s) at {} are on no branch: `force` leaves no branch pointing \
+                     at them, so Git can discard them. A branch put there first keeps them",
                     self.head
                 ),
             };
@@ -277,8 +277,8 @@ pub(super) fn refusal(mut reasons: Vec<Failure>) -> Option<Failure> {
         .collect();
     let mut first = (!reasons.is_empty()).then(|| reasons.swap_remove(0))?;
     first.message = format!(
-        "Nothing was removed. {}. `force: true` removes it despite all of that: only when the \
-         user asks.",
+        "Nothing was removed. {}. `force: true` removes it all the same, at the cost named \
+         above and no other: put that to the user, and force once they agree.",
         said.join(". ")
     );
     Some(first.with("reasons", codes))

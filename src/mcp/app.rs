@@ -972,7 +972,7 @@ fn triage_tools() -> Vec<Tool> {
         Tool {
             name: "herdr_remove_worktree",
             title: "Remove a worktree",
-            description: "Delete a linked Git worktree's folder and close every space open on it: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. Never a project's own checkout, nor the worktree you run in. Refused, with nothing removed, while an agent there is working (`agent_working`) or blocked (`agent_blocked`), while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds. `force` removes it anyway, ending those agents and deleting those files: only when the user asks. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
+            description: "Delete a linked Git worktree's folder and close every space open on it: one herdr_launch made, once its thread is done with or its launch failed. The branch and its commits are kept; files Git ignores go with the folder. A space elsewhere with a terminal in that folder is left open and named in `left_open`. Never a project's own checkout, nor a worktree you run in or a terminal of your space is in (`own_workspace`). Refused, with nothing removed, while an agent is working (`agent_working`) or blocked (`agent_blocked`) in any space with a terminal in that folder, while files there are modified or untracked (`worktree_dirty`), and while it has commits no other branch holds (`unmerged_commits`); `reasons` lists every one that holds, and the message says what `force` would cost for each. `force` removes it anyway: it ends those agents and deletes the modified and untracked files, which are in no commit. It loses no commit of a named branch, which is kept, so `unmerged_commits` alone costs nothing there; commits on a detached HEAD are left on no branch, where Git can discard them. Put that cost to the user and force once they agree. One with another Git checkout inside it, a submodule included, is refused even then (`holds_worktrees`).",
             properties: remove_worktree_properties(),
             required: &["path"],
             read_only: false,
@@ -2018,6 +2018,40 @@ fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
     };
     let spaces = listing.spaces.iter().filter(|space| on_it(space));
     let spaces: Vec<&str> = spaces.map(|space| space.id.as_str()).collect();
+    // A space whose folder is elsewhere is on it too while one of its terminals is in there.
+    let mut left: Vec<&str> = Vec::new();
+    let mut threads = Vec::new();
+    for space in listing
+        .spaces
+        .iter()
+        .filter(|space| space.machine.is_none())
+    {
+        let terminals = space.tabs.iter().flat_map(|tab| {
+            let places = tab.terminals.iter();
+            places.map(move |terminal| Place {
+                space,
+                tab,
+                terminal,
+            })
+        });
+        for place in terminals {
+            match call.thread(place) {
+                Ok(thread) => {
+                    let id = space.id.as_str();
+                    if runs_there(&thread.got) && !spaces.contains(&id) && !left.contains(&id) {
+                        left.push(id);
+                    }
+                    threads.push(thread);
+                }
+                Err(gone) if gone.code == "not_found" => {}
+                Err(failure) => return Err(failure),
+            }
+        }
+    }
+    let there = |space: &Space| {
+        let id = space.id.as_str();
+        spaces.contains(&id) || left.contains(&id)
+    };
     if let Some(own) = call.app.caller_terminal.as_deref() {
         let Ok(got) = call.hc(&["get", own, "--json"]) else {
             return Err(Failure::new(
@@ -2026,27 +2060,17 @@ fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
                  could have been your own.",
             ));
         };
-        let shown = listing.space_of(own);
-        if runs_there(&got) || shown.is_some_and(|space| spaces.contains(&space.id.as_str())) {
+        if runs_there(&got) || listing.space_of(own).is_some_and(there) {
             return Err(own_worktree());
         }
     }
     if !args.force {
-        let mut reasons = Vec::new();
-        let local = |place: &Place| place.space.machine.is_none();
-        for place in listing.agents().filter(local) {
-            match call.thread(place) {
-                Ok(thread)
-                    if spaces.contains(&place.space.id.as_str()) || runs_there(&thread.got) =>
-                {
-                    reasons.extend(busy_agent(&place.terminal.address, thread.status()));
-                }
-                Ok(_) => {}
-                Err(gone) if gone.code == "not_found" => {}
-                Err(failure) => return Err(failure),
-            }
-        }
-        reasons.extend(at_risk);
+        let busy = threads
+            .iter()
+            .filter(|thread| there(thread.place.space) || runs_there(&thread.got));
+        let busy =
+            busy.filter_map(|thread| busy_agent(&thread.place.terminal.address, thread.status()));
+        let reasons: Vec<Failure> = busy.chain(at_risk).collect();
         if let Some(refusal) = checkout::refusal(reasons) {
             return Err(refusal.with("path", args.path.as_str()));
         }
@@ -2057,7 +2081,7 @@ fn remove_worktree_tool(call: &Call, arguments: Value) -> Done {
         closed.map_err(|failure| format!("{id}: {}", failure.message))
     });
     let open: Vec<String> = closes.filter_map(Result::err).collect();
-    let removed = removed(&worktree, &spaces);
+    let removed = removed(&worktree, &spaces, &left);
     if open.is_empty() {
         return Ok(removed);
     }
@@ -5634,7 +5658,8 @@ exit 0
         let removed = rig.ok("herdr_remove_worktree", json!({"path": fix}));
         assert_eq!(
             removed,
-            json!({"removed": true, "path": fix, "workspaces": ["sp2", "sp4"], "branch": "fix",
+            json!({"removed": true, "path": fix, "workspaces": ["sp2", "sp4"], "left_open": [],
+                   "branch": "fix",
                    "head": head,
                    "note": "The branch `fix` is kept, with every commit on it."})
         );
@@ -5763,6 +5788,41 @@ exit 0
 
         rig.caller_terminal = Some("t1");
         assert_eq!(rig.ok("herdr_remove_worktree", arguments)["removed"], true);
+    }
+
+    #[test]
+    fn a_space_with_a_terminal_in_the_worktree_is_guarded_whole_and_left_open_by_name() {
+        let mut rig = rig();
+        let (_, fix) = two_spaces_on_a_worktree(&rig);
+        rig.says(
+            "hc get t9",
+            &json!({"address": "t9", "cwd": fix.join("src")}),
+        );
+        rig.core_has("t1", &json!({}), "working");
+
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": fix}));
+        assert_eq!(kept["code"], "agent_working");
+        let said = kept["message"].as_str().unwrap();
+        assert!(said.contains("The agent `t1` there is working"), "{said}");
+
+        rig.caller_terminal = Some("t1");
+        let forced = json!({"path": fix, "force": true});
+        let own = rig.failure("herdr_remove_worktree", forced.clone());
+        assert_eq!(
+            own["code"], "own_workspace",
+            "a terminal elsewhere, in a space with another terminal in the worktree"
+        );
+        assert!(fix.is_dir());
+
+        rig.caller_terminal = Some("t3");
+        let removed = rig.ok("herdr_remove_worktree", forced);
+        assert_eq!(removed["workspaces"], json!(["sp2", "sp4"]));
+        assert_eq!(removed["left_open"], json!(["sp1"]));
+        assert!(
+            removed["note"].as_str().unwrap().contains("`sp1`"),
+            "{removed}"
+        );
+        assert_eq!(closed(&rig).len(), 2);
     }
 
     #[test]

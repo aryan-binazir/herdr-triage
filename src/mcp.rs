@@ -4194,7 +4194,8 @@ mod tests {
         let removed = rig.ok("herdr_remove_worktree", json!({"path": tree}));
         assert_eq!(
             removed,
-            json!({"removed": true, "path": tree, "workspaces": ["w5"], "branch": "fix",
+            json!({"removed": true, "path": tree, "workspaces": ["w5"], "left_open": [],
+                   "branch": "fix",
                    "head": head,
                    "note": "The branch `fix` is kept, with every commit on it."})
         );
@@ -4202,6 +4203,49 @@ mod tests {
             rig.fake.take("worktree.remove"),
             [json!({"workspace_id": "w5", "force": false})]
         );
+    }
+
+    #[test]
+    fn every_workspace_with_a_pane_in_the_worktree_is_guarded_and_named_when_left_open() {
+        let mut rig = rig(vec![], Some("w1:p1"));
+        let (_, tree) = linked_worktree(&rig);
+        let pane = |workspace: &str, pane: &str, status: &str, inside: bool| {
+            let mut pane = in_workspace(workspace, pane, status);
+            if inside {
+                pane["cwd"] = json!(tree);
+            }
+            pane
+        };
+        rig.fake.agents.lock().unwrap().extend([
+            pane("w5", "w5:p1", "unknown", true),
+            pane("w6", "w6:p1", "unknown", true),
+            pane("w6", "w6:p2", "working", false),
+            pane("w7", "w7:p1", "idle", true),
+        ]);
+
+        let kept = rig.failure("herdr_remove_worktree", json!({"path": tree}));
+        assert_eq!(kept["code"], "agent_working");
+        let said = kept["message"].as_str().unwrap();
+        assert!(
+            said.contains("The agent `w6:p2` there is working"),
+            "{said}"
+        );
+
+        rig.server.env.caller_pane = Some("w6:p2".into());
+        let forced = json!({"path": tree, "force": true});
+        let own = rig.failure("herdr_remove_worktree", forced.clone());
+        assert_eq!(
+            own["code"], "own_workspace",
+            "a pane elsewhere, in a second workspace open on the worktree"
+        );
+        assert!(rig.fake.take("worktree.remove").is_empty());
+
+        rig.server.env.caller_pane = Some("w1:p1".into());
+        let removed = rig.ok("herdr_remove_worktree", forced);
+        assert_eq!(removed["workspaces"], json!(["w5"]));
+        assert_eq!(removed["left_open"], json!(["w6", "w7"]));
+        let note = removed["note"].as_str().unwrap();
+        assert!(note.contains("`w6`, `w7`"), "{note}");
     }
 
     fn commit(checkout: &Path, message: &str) {
@@ -4268,7 +4312,7 @@ mod tests {
 
     #[test]
     fn a_worktree_with_busy_agents_loose_files_or_unmerged_commits_is_kept_unless_forced() {
-        let mut elsewhere = in_workspace("w1", "w1:p7", "blocked");
+        let mut elsewhere = in_workspace("w2", "w2:p7", "blocked");
         let mut rig = rig(vec![in_workspace("w5", "w5:p1", "working")], Some("w1:p1"));
         let (_, tree) = linked_worktree(&rig);
         elsewhere["cwd"] = json!(tree.join("src"));
@@ -4292,10 +4336,15 @@ mod tests {
         for part in [
             "Nothing was removed.",
             "The agent `w5:p1` there is working: herdr_wait",
-            "The agent `w1:p7` there is blocked: it waits on the user",
+            "The agent `w2:p7` there is blocked: it waits on the user",
             "1 modified or untracked file(s)",
             "`fix` has 1 commit(s) no other branch holds",
-            "`force: true` removes it despite all of that",
+            "`force` ends it mid-turn",
+            "`force` ends it unanswered",
+            "`force` deletes them",
+            "`force` loses none of them: the branch is kept, with those commits",
+            "`force: true` removes it all the same, at the cost named above and no other: put \
+             that to the user, and force once they agree.",
         ] {
             assert!(said.contains(part), "{part}: {said}");
         }
@@ -4419,6 +4468,10 @@ mod tests {
         let said = kept["message"].as_str().unwrap();
         assert!(
             said.contains(&format!("1 commit(s) at {head} are on no branch")),
+            "{said}"
+        );
+        assert!(
+            said.contains("`force` leaves no branch pointing at them, so Git can discard them"),
             "{said}"
         );
 
