@@ -2745,11 +2745,11 @@ mod tests {
         let clock = Arc::new(AtomicI64::new(NOW));
         let launches = ledger_at(dir.path(), &clock);
         fs::write(dir.path().join("launches.json"), "{not json").unwrap();
-        let lock = dir.path().join("launches.lock");
+        let lock = dir.path().canonicalize().unwrap().join("launches.lock");
         let held = fs::File::create(&lock).unwrap();
         held.lock().unwrap();
         let opened = || {
-            let open = fs::read_dir("/proc/self/fd").unwrap();
+            let open = fs::read_dir("/proc/self/fd").into_iter().flatten();
             let open = open.filter_map(|open| fs::read_link(open.ok()?.path()).ok());
             open.filter(|open| *open == lock).count()
         };
@@ -2760,7 +2760,11 @@ mod tests {
                     Ok(json!({"launch": 1}))
                 })
             });
-            until("the launch come to the lock", || opened() == 2);
+            // Where open files cannot be seen, the launch has most likely come to the lock by then.
+            let asked = Instant::now();
+            while opened() < 2 && asked.elapsed() < Duration::from_secs(2) {
+                thread::sleep(Duration::from_millis(5));
+            }
             let cannot_list = unlistable(dir.path());
             held.unlock().unwrap();
             (cannot_list, waiting.join().unwrap())
@@ -2872,6 +2876,10 @@ mod tests {
                 until("the waiting server set the record aside", || {
                     set_aside(dir.path()).len() == 2
                 });
+                fs::write(&kept, "{not json").unwrap();
+                until("the waiting server set the next record aside", || {
+                    set_aside(dir.path()).len() == 3
+                });
                 cannot_list = unlistable(dir.path());
                 Ok(json!({"launch": 1}))
             });
@@ -2885,14 +2893,9 @@ mod tests {
         let told = |answer: &Value| answer["request_ids_forgotten"].as_str().unwrap().to_owned();
         let (first, waited) = (first.unwrap(), waited.unwrap());
         assert!(told(&first).contains(aside[0].to_str().unwrap()), "{first}");
-        assert!(
-            told(&waited).contains(aside[0].to_str().unwrap()),
-            "{waited}"
-        );
-        assert!(
-            told(&waited).contains(aside[1].to_str().unwrap()),
-            "{waited}"
-        );
+        for aside in aside {
+            assert!(told(&waited).contains(aside.to_str().unwrap()), "{waited}");
+        }
     }
 
     #[test]
@@ -2928,10 +2931,14 @@ mod tests {
         let mut record: Value = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
         let entry = record.as_object_mut().unwrap().values_mut().next().unwrap();
         entry["newer_entry_field"] = json!({"opaque": [1, 2, "1e400"]});
+        entry["newer_twice"] = json!("TWICE");
         entry["result"]["Failed"]["newer_failure_field"] = json!("18446744073709551617");
         record["newer_top_level_field"] = json!({"version": "1e400"});
         let newer = record.to_string().replace("\"1e400\"", "1e400");
         let newer = newer.replace("\"18446744073709551617\"", "18446744073709551617");
+        let twice = r#""newer_twice":1,"newer_twice":2"#;
+        let newer = newer.replace(r#""newer_twice":"TWICE""#, twice);
+        assert!(newer.contains(twice), "{newer}");
         fs::write(&kept, &newer).unwrap();
 
         let unheard = AtomicBool::new(false);

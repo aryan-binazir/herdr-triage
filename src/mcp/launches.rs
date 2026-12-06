@@ -74,19 +74,20 @@ fn known<T: DeserializeOwned, E: de::Error>(fields: &mut Unknown, name: &str) ->
     read.map_err(|error| E::custom(format!("{name}: {error}")))
 }
 
-struct Fields;
+/// Reads the fields of one thing, refusing one of those named that is written twice.
+struct Fields(&'static [&'static str]);
 
 impl<'de> Visitor<'de> for Fields {
     type Value = Unknown;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("fields, each written once")
+        formatter.write_str("fields, those known written once")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Unknown, A::Error> {
         let mut fields = Unknown::new();
         while let Some(name) = map.next_key::<String>()? {
-            if fields.contains_key(&name) {
+            if self.0.contains(&name.as_str()) && fields.contains_key(&name) {
                 return Err(de::Error::custom(format!("{name} is written twice")));
             }
             fields.insert(name, map.next_value()?);
@@ -97,7 +98,8 @@ impl<'de> Visitor<'de> for Fields {
 
 impl<'de> Deserialize<'de> for Entry {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut fields = deserializer.deserialize_map(Fields)?;
+        let known_fields = &["arguments", "at", "branch", "result", "forgotten"];
+        let mut fields = deserializer.deserialize_map(Fields(known_fields))?;
         Ok(Self {
             arguments: known(&mut fields, "arguments")?,
             at: known(&mut fields, "at")?,
@@ -111,7 +113,8 @@ impl<'de> Deserialize<'de> for Entry {
 
 impl<'de> Deserialize<'de> for KeptFailure {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut fields = deserializer.deserialize_map(Fields)?;
+        let known_fields = &["code", "message", "detail"];
+        let mut fields = deserializer.deserialize_map(Fields(known_fields))?;
         Ok(Self {
             code: known(&mut fields, "code")?,
             message: known(&mut fields, "message")?,
@@ -224,17 +227,19 @@ impl Ledger {
         within: Duration,
         unheard: &AtomicBool,
     ) -> Result<Claim<'_>, Failure> {
-        let mut set_aside = None;
+        let mut set_aside = Vec::new();
         let claimed = self.claim_noting(key, arguments, within, unheard, &mut set_aside);
-        let Some(set_aside) = set_aside else {
+        let Some(forgotten) = says_set_aside(&set_aside) else {
             return claimed;
         };
-        let forgotten = says_set_aside(&set_aside);
         match claimed {
             Ok(Claim::Answered(answer)) => {
-                let named = set_aside.to_string_lossy();
+                let named = |told: &str| {
+                    let mut set_aside = set_aside.iter();
+                    set_aside.all(|set_aside| told.contains(&*set_aside.to_string_lossy()))
+                };
                 let forgotten = match told(&answer) {
-                    Some(told) if told.contains(&*named) => return Ok(Claim::Answered(answer)),
+                    Some(told) if named(told) => return Ok(Claim::Answered(answer)),
                     Some(told) => format!("{forgotten} {told}"),
                     None => forgotten,
                 };
@@ -251,7 +256,7 @@ impl Ledger {
         arguments: &Value,
         within: Duration,
         unheard: &AtomicBool,
-        set_aside: &mut Option<PathBuf>,
+        set_aside: &mut Vec<PathBuf>,
     ) -> Result<Claim<'_>, Failure> {
         let unkept = |error: io::Error| unkept(&self.dir, &error);
         let deadline = Instant::now() + within;
@@ -260,7 +265,7 @@ impl Ledger {
         loop {
             let claimed = self.change(|record, just_set_aside| {
                 if let Some(just_set_aside) = just_set_aside {
-                    *set_aside = Some(just_set_aside.to_owned());
+                    set_aside.push(just_set_aside.to_owned());
                 }
                 let now = (self.now)();
                 self.expire(&mut record.entries, now);
@@ -282,13 +287,15 @@ impl Ledger {
                         .unwrap_or_else(|| interrupted(branch));
                     return Ok(Some(Claim::Answered(told_of(forgotten, Err(told)))));
                 }
-                let forgotten = match set_aside.clone() {
-                    None => self.set_aside_lately().inspect_err(|_| {
-                        let _ = fs::remove_file(self.running(&key));
-                    })?,
+                let forgotten = match says_set_aside(set_aside) {
+                    None => {
+                        let lately = self.set_aside_lately().inspect_err(|_| {
+                            let _ = fs::remove_file(self.running(&key));
+                        })?;
+                        says_set_aside(lately.as_slice())
+                    }
                     by_this_call => by_this_call,
                 };
-                let forgotten = forgotten.as_deref().map(says_set_aside);
                 let unknown = record.entries.remove(&key).map(|begun| begun.unknown);
                 let entry = Entry {
                     arguments: arguments.clone(),
@@ -421,8 +428,8 @@ impl Launching<'_> {
             None if record.entries.contains_key(&self.key) => None,
             None => self.ledger.set_aside_lately()?,
         };
-        if let Some(later) = later {
-            self.forgotten.replace(Some(says_set_aside(&later)));
+        if let Some(later) = says_set_aside(later.as_slice()) {
+            self.forgotten.replace(Some(later));
         }
         Ok(())
     }
@@ -478,14 +485,20 @@ fn told(answer: &Result<Value, Failure>) -> Option<&str> {
     }
 }
 
-fn says_set_aside(set_aside: &Path) -> String {
-    format!(
-        "the record of earlier launches could not be read as one and was set aside as {} less \
-         than a day ago. A `request_id` used before that may be forgotten: if this is the retry \
-         of an earlier launch, that launch may be there as well, so look for it with \
-         herdr_threads.",
-        set_aside.display()
-    )
+fn says_set_aside(set_aside: &[PathBuf]) -> Option<String> {
+    let named: Vec<String> = set_aside
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    (!named.is_empty()).then(|| {
+        format!(
+            "the record of earlier launches could not be read as one and was set aside as {} \
+             less than a day ago. A `request_id` used before that may be forgotten: if this is \
+             the retry of an earlier launch, that launch may be there as well, so look for it \
+             with herdr_threads.",
+            named.join(" and ")
+        )
+    })
 }
 
 /// A `request_id` lasts a day, so for a day after the record was set aside a launch that looks
